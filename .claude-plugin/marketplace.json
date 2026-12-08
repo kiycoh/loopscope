@@ -1,0 +1,14 @@
+{
+  "name": "kiycoh",
+  "description": "Claude Code mods by kiycoh: loopscope, an oscilloscope for the agent loop",
+  "owner": {
+    "name": "kiycoh",
+    "url": "https://github.com/kiycoh"
+  },
+  "plugins": [
+    {
+      "name": "loopscope",
+      "source": "./"
+    }
+  ]
+}
