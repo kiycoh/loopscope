@@ -269,7 +269,8 @@ test('a narrow, short pane keeps every line inside its width', async ($, on) => 
     ...PANE, surface: 'terminal',
     props: { ...PANE.props, bodyColumns: 30, scroll: { offset: 0, bodyRows: 12 } },
   })
-  const texts = (await ui.findAll({ type: 'Text' })).map(found => found.text)
+  // the temporary sizes probe wraps on purpose
+  const texts = (await ui.findAll({ type: 'Text' })).map(found => found.text).filter(text => !text.startsWith('sizes ·'))
   expect(texts.length).toBeGreaterThan(5)
   for (const text of texts) expect(text.length).toBeLessThanOrEqual(30)
   await ui.unmount()

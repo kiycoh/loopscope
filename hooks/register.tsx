@@ -41,6 +41,18 @@ let cacheExpiresAt: number | undefined
 // Bookkeeping never breaks the session: its failures are dropped.
 const quiet = (work: Promise<unknown>) => work.catch(() => undefined)
 
+// shortcut: temporary probe of the real window, pane and footer sizes, shown on the pane's first line;
+// delete once the 0.2 layout is calibrated.
+const sizes: { window?: string; pane?: string; footer?: string } = {}
+function recordSize(part: 'window' | 'pane' | 'footer', text: string): boolean {
+  if (sizes[part] === text) return false
+  sizes[part] = text
+  return true
+}
+const windowText = (viewport?: { columns: number; rows: number; isFullscreen?: boolean }) =>
+  viewport === undefined ? 'unknown'
+  : `${viewport.columns}×${viewport.rows}${viewport.isFullscreen === undefined ? '' : viewport.isFullscreen ? ' fullscreen' : ' main screen'}`
+
 const SUMMARY_KEYS = [
   'command', 'file_path', 'notebook_path', 'path', 'pattern', 'url', 'query', 'skill', 'description', 'prompt',
 ] as const
@@ -441,6 +453,17 @@ export const register: Register = on => {
     return next(e)
   }).catch(($, e, next) => next(e))
 
+  // Probe only: the status line is drawn exactly as the engine would.
+  on('ui.render', { component: 'StatusLine' }, async ($, e, next) => {
+    try {
+      const isWindowNew = recordSize('window', windowText(e.viewport))
+      const isFooterNew = recordSize('footer', `${e.props.columns} cols · ${e.props.maxRows} rows${e.props.isManaged ? ' · managed' : ''}${e.props.text === null ? ' · no command output' : ''}`)
+      // the pane shows the footer's size: redraw it when that changes
+      if (isWindowNew || isFooterNew) void quiet(update($, tick, n => n + 1))
+    } catch {}
+    return next(e)
+  })
+
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text } = $.ui.resolve(e)
     const a = await read($, activity)
@@ -449,6 +472,9 @@ export const register: Register = on => {
     const width = Math.max(30, e.props.bodyColumns)
     const height = Math.max(12, e.props.scroll.bodyRows)
     const isRoomy = height >= 30
+    recordSize('window', windowText(e.viewport))
+    recordSize('pane', `${e.props.bodyColumns}×${e.props.scroll.bodyRows} ${e.props.placement}`)
+    const sizesLine = `sizes · window ${sizes.window} · pane ${sizes.pane} · footer ${sizes.footer ?? 'not drawn yet'}`
 
     const agentById = new Map(a.agents.filter(ag => ag.agentId).map(ag => [ag.agentId!, ag]))
     const who = (agentId?: string) =>
@@ -544,6 +570,7 @@ export const register: Register = on => {
 
     return (
       <Box flexDirection="column">
+        <Text dimColor wrap="wrap">{sizesLine}</Text>
         <Text bold>{clip(turnLine, width)}</Text>
         {cache && <Text color={cache.color}>{clip(cache.text, width)}</Text>}
         {title('Now')}
