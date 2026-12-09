@@ -261,10 +261,11 @@ test('a tool row says who allowed or refused it, and how long it waited before r
 
   const ui = await $.ui.mount(pane())
   const notes = (await linesOf(ui)).filter(line => line.includes('└ ')).map(line => line.replace(/ + $/, ''))
+  // newest call first
   expect(notes).toEqual([
-    '   └ auto: builds only touch dist/ · waited 5.0s',
-    '   └ blocked by Bash(git push:*)',
     '   └ refused when asked: Bash needs approval',
+    '   └ blocked by Bash(git push:*)',
+    '   └ auto: builds only touch dist/ · waited 5.0s',
   ])
   expect((await linesOf(ui)).filter(line => line.startsWith(' ⊘ '))).toHaveLength(2)
 

@@ -719,16 +719,17 @@ function toolsSection(v: View, room: number): Section {
     ? [{ line: [seg(`→ allow ${rule}? `, { color: 'suggestion' }), dim(`approved ${approvals}×`)] }]
     : []
 
+  // Newest call first; the suggestion goes last, beside the time waited on you it would save.
   const rows: Row[] = []
-  let left = Math.max(3, room - suggestion.length)
+  let left = Math.max(3, room - suggestion.length * (v.isRoomy ? 2 : 1))
   for (const t of [...a.tools].reverse()) {
-    if (left <= 0) break
+    const gap = v.isRoomy && rows.length > 0 ? 1 : 0
+    if (left < 1 + gap) break
     const note = toolNote(t, now)
     const key = `tool:${t.id}`
     const details = toolDetails(t)
-    const gap = v.isRoomy && rows.length > 0 ? 1 : 0
     const rowCost = 1 + gap + (note && left >= 2 + gap ? 1 : 0)
-    rows.unshift({
+    rows.push({
       key,
       line: [
         seg(`${STATUS_ICON[t.status]} `, { color: statusColor(t.status) }),
@@ -753,7 +754,7 @@ function toolsSection(v: View, room: number): Section {
     topRight: count,
     bottomLeft: friction,
     ruleRight: [...count, ...(f.waitedOnPersonMs > 0 ? [dim(` · waited on you ${secs(f.waitedOnPersonMs)}`)] : [])],
-    rows: [...suggestion, ...(rows.length > 0 ? rows : [{ line: [dim('no tools yet')] }])],
+    rows: [...(rows.length > 0 ? rows : [{ line: [dim('no tools yet')] }]), ...suggestion],
     isSpaced: v.isRoomy,
   }
 }
@@ -1132,7 +1133,8 @@ export const register: Register = (on, options) => {
     const sections = [turnSection(v), agentsSection(v), requestsSection(v), contextSection(v)]
       .filter((section): section is Section => section !== undefined)
     const used = sections.reduce((n, section) => n + sectionRows(section, isFramed, open), 0)
-    sections.push(toolsSection(v, height - used - (isFramed ? 2 : 1)))
+    // Frames stand one blank line apart.
+    sections.push(toolsSection(v, height - used - (isFramed ? 2 + sections.length : 1)))
 
     const lineElement = (line: Line, key: number) => (
       <Text key={`line${key}`}>{line.map((s, i) => <Text key={`seg${i}`} color={s.color} dimColor={s.dim} bold={s.bold}>{s.text}</Text>)}</Text>
@@ -1158,7 +1160,7 @@ export const register: Register = (on, options) => {
         return [...gap, isButton ? <Button key={row.key} plain onPress={toggle(row.key!)}>{drawn}</Button> : drawn]
       })
       return (
-        <Box key={`section${index}`} flexDirection="column">
+        <Box key={`section${index}`} flexDirection="column" marginTop={isFramed && index > 0 ? 1 : 0}>
           {lineElement(top, 0)}
           {rows}
           {isFramed && lineElement(borderLine('╰', '─', section.bottomLeft ?? [], [], width), 1)}

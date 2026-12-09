@@ -9,10 +9,12 @@ It is a [mod](https://code.claude.com/docs/en/plugins/mods/overview): it runs in
   between requests
   ▲ stuck? Bash npm test -- auth · same error 3×
 ╰─ cache ━━━━━━━━━━━━━━━━━━━━━━━━╌╌╌╌╌╌╌╌╌╌╌╌╌╌ 37m left ──
+
 ╭─ Agents ──────────────────────────────────────────── 1 ──
   ◆ main                                   3 req · out 3k
   ✓ Explore  map the auth flow               ~$0.31  6.9s
 ╰──────────────────────────────────────────────────────────
+
 ╭─ Requests ────────────────────────────── t/s ▅▃█▅▃ 117 ──
   #1 opus-5-5  ttft 1.3s  620 out  124 t/s           6.3s
   Explore #0 sonnet-5-5  ttft 0.9s  2k out  367 t/s  6.9s
@@ -20,22 +22,24 @@ It is a [mod](https://code.claude.com/docs/en/plugins/mods/overview): it runs in
     ▲ cache miss · rewrote 18k
   #2 opus-5-5  ttft 1.3s  410 out  117 t/s           4.8s
 ╰─ hit ▁▇▁▁█ 96% ──────────────────────────────────────────
+
 ╭─ Context ──────────────────────────────── 124k of 200k ──
   messages 72k · tools 21k · system 9k · memory 3k
    +14k  Read auth/session.ts
 ╰─ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌ 62% ───
-╭─ Tools ────────────────────────────────── 6 · 3 failed ──
-  ✓ Read  auth/session.ts                            0.2s
 
-  ✓ Bash  npm run build                              3.5s
-    └ auto: builds only touch dist/ · waited 2.3s
+╭─ Tools ────────────────────────────────── 6 · 3 failed ──
+  ✗ Bash  npm test -- auth                           3.4s
+    └ Error: 2 tests failed in auth/session.test.ts.
+  …
 
   ⊘ Bash  git push --force                           0.0s
     └ blocked by Bash(git push:*)
 
-  ✗ Bash  npm test -- auth                           3.4s
-    └ Error: 2 tests failed in auth/session.test.ts.
-  …
+  ✓ Bash  npm run build                              3.5s
+    └ auto: builds only touch dist/ · waited 2.3s
+
+  ✓ Read  auth/session.ts                            0.2s
 ╰─ tools ran 12s ──────────────────────────────────────────
 ```
 
@@ -45,7 +49,7 @@ The footer, when turned on:
 ▲ stuck Bash ×3   opus-5-5   ctx ━━━━━━━╌╌╌╌╌ 62% 124k   cache ● 37m   ~$1.87   5h ━━━╌╌╌╌╌ 34% 2h8m   7d ━━━━━╌╌╌ 61% 2d
 ```
 
-Both samples were drawn by the mod itself through Claude Code's test kit, from scripted events, at the 59 columns of a docked pane. The last two repeated test runs are cut for length.
+Both samples were drawn by the mod itself through Claude Code's test kit, from scripted events, at the 59 columns of a docked pane. Two of the three repeated test runs are cut for length.
 
 ## What it shows
 

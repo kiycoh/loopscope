@@ -64,6 +64,8 @@ the agent loop can make: a stalled loop, what fills the context, and the cost of
 - Frames are open: top `╭─ … ──` and bottom `╰─ … ──` lines only, no `│ ╮ ╯`. A pressable row is drawn one cell
   narrower (the terminal keeps the Button's left column for the focus bar). From 30 rows, a blank line separates
   tool calls; a call and its `└` note stay together. Requests are not spaced.
+- Frames stand one blank line apart (framed mode only). Tools lists the newest call first; the allow rule
+  suggestion is the last row, above the waited-on-you line it relates to (0.2.1).
 - Alert band: only for a stuck loop; a cold cache shows in the Turn frame and the footer, not the band.
 - Footer order: stuck loop, cold cache, model, ctx, warm cache, cost, 5h, 7d. The model box was added.
 - Stall: Bash's `description` is left out of the call hash (a reworded retry is the same call), and a command
