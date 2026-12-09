@@ -61,11 +61,11 @@ const NO_TOTALS: Totals = {
 }
 const NO_FRICTION: Friction = { waitedOnPersonMs: 0, ranMs: 0, approvals: {} }
 const EMPTY: Activity = {
-  turn: 0, billing: 'unknown', notified: [], reqCounts: {}, live: [], steps: [], tools: [], agents: [], main: NO_TOTALS, loops: [], rateLimits: [], friction: NO_FRICTION,
+  turn: 0, billing: 'unknown', notified: [], reqCounts: {}, live: [], steps: [], tools: [], stations: {}, agents: [], main: NO_TOTALS, loops: [], rateLimits: [], friction: NO_FRICTION,
   compactions: [], hooks: [], turns: [],
 }
 // Change the tag when Activity's fields change: an old stored value is declined.
-const activity = atom({ plugin: 'loopscope', key: 'activity' } as const, EMPTY, { shape: 'activity-10' })
+const activity = atom({ plugin: 'loopscope', key: 'activity' } as const, EMPTY, { shape: 'activity-11' })
 const tick = atom({ plugin: 'loopscope', key: 'tick' } as const, 0)
 const expanded = atom({ plugin: 'loopscope', key: 'expanded' } as const, '')
 const chatRefusal = atom({ plugin: 'loopscope', key: 'chatRefusal' } as const, '')
@@ -437,8 +437,22 @@ function toolRow(tool: string, args: unknown, id: string, agentId: string | unde
   }
 }
 
-const addCall = (a: Activity, row: ToolRow): Activity =>
-  withTurn({ ...a, tools: [...a.tools, row].slice(-MAX_TOOLS) }, row.turn, t => ({ ...t, calls: t.calls + 1 }))
+// Where a call's work went, by the tool's name alone: a shell command is shell whatever it runs.
+const STATION_OF: Record<string, string> = {
+  Read: 'files', Write: 'files', Edit: 'files', NotebookEdit: 'files', Grep: 'files', Glob: 'files', LSP: 'files',
+  Bash: 'shell', PowerShell: 'shell', Monitor: 'shell',
+  WebFetch: 'web', WebSearch: 'web',
+  Agent: 'agents', Workflow: 'agents', SendMessage: 'agents', TaskStop: 'agents',
+  Skill: 'skills', ToolSearch: 'skills',
+}
+const STATIONS = ['files', 'shell', 'web', 'mcp', 'agents', 'skills', 'other']
+const stationOf = (tool: string) => (tool.startsWith('mcp__') ? 'mcp' : STATION_OF[tool] ?? 'other')
+
+const addCall = (a: Activity, row: ToolRow): Activity => {
+  const station = stationOf(row.tool)
+  const stations = row.agentId === undefined ? { ...a.stations, [station]: (a.stations[station] ?? 0) + 1 } : a.stations
+  return withTurn({ ...a, tools: [...a.tools, row].slice(-MAX_TOOLS), stations }, row.turn, t => ({ ...t, calls: t.calls + 1 }))
+}
 
 type ToolEnd = {
   status: 'ok' | 'err' | 'deny'
@@ -1240,7 +1254,7 @@ export function requestsUntilCompaction(a: Activity): number | undefined {
 
 const clockTime = (at: number) => new Date(at).toTimeString().slice(0, 5)
 
-/** What fills the main conversation's context: the fixed part by source, the results that grew it, compactions. */
+/** What fills the main conversation's context: the fixed part by source, its calls by station, the results that grew it, compactions. */
 function contextSection(v: View): Section | undefined {
   const { a } = v
   const context = a.context
@@ -1256,7 +1270,9 @@ function contextSection(v: View): Section | undefined {
     .filter(r => r.tokens >= HOG_MIN_TOKENS)
     .sort((x, y) => y.tokens - x.tokens)
     .slice(0, v.isRoomy ? 3 : v.isFramed ? 2 : 0)
-  if (context === undefined && results.length === 0 && a.compactions.length === 0) return undefined
+  // Only in a framed layout, as the results and the compactions: the tightest one keeps its rows for Turns.
+  const stations = v.isFramed ? STATIONS.filter(station => (a.stations[station] ?? 0) > 0) : []
+  if (context === undefined && results.length === 0 && a.compactions.length === 0 && stations.length === 0) return undefined
 
   const rows: Row[] = []
   const sources = context?.sources ?? []
@@ -1266,6 +1282,15 @@ function contextSection(v: View): Section | undefined {
       line: [seg(`fixed ${k(context?.baselineTokens ?? 0)}`), dim(`  ${sources.map(x => `${x.name} ${k(x.tokens)}`).join(' · ')}`)],
       right: [dim('▸')],
       details: sources.map(x => [seg(k(x.tokens).padStart(5)), dim(`  ${x.name}`)]),
+    })
+  }
+  if (stations.length > 0) {
+    const running = new Set(a.tools.filter(t => t.status === 'run' && t.agentId === undefined).map(t => stationOf(t.tool)))
+    rows.push({
+      line: [seg('stations'), ...stations.flatMap((station, i) => [
+        dim(`${i === 0 ? '  ' : ' · '}${station} ${a.stations[station]}`),
+        ...(running.has(station) ? [seg('●', { color: 'claude' })] : []),
+      ])],
     })
   }
   for (const r of results) {

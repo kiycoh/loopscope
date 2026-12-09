@@ -269,6 +269,8 @@ export type Activity = {
   live: LiveStep[]
   steps: StepRow[]
   tools: ToolRow[]
+  /** The main thread's calls of the whole session by station (stationOf), past the rows kept in `tools`. */
+  stations: Record<string, number>
   agents: AgentRow[]
   main: Totals
   loops: LoopTotals[]

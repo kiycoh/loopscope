@@ -581,12 +581,12 @@ test('a loop repeating one identical call is flagged, a command that sleeps to p
 const storedActivity = (tools: unknown[], turns: unknown[] = []) => ({
   turn: turns.length, billing: 'unknown', notified: [], reqCounts: {}, live: [], steps: [], agents: [], loops: [], rateLimits: [], compactions: [], hooks: [], turns,
   main: { requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, tools: 3, toolErrors: 0, lastPromptTokens: 0, lastOutputTokens: 0, thinkMs: 0, writeMs: 0, toolsMs: 0 },
-  tools,
+  tools, stations: { shell: tools.length },
   friction: { waitedOnPersonMs: 24_000, ranMs: 6000, approvals: { 'Bash(npm test:*)': 3, 'Bash(ls)': 1 } },
 })
 type SeedOn = (event: 'state.get', hook: (_: unknown, e: { key: string }, next: (e: unknown) => unknown) => unknown) => void
 const seed = (on: SeedOn, stored: unknown) =>
-  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-10', value: stored }, version: 1 } } : next(e)))
+  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-11', value: stored }, version: 1 } } : next(e)))
 
 test('approvals stored earlier draw the allow suggestion and the time you answered in', async ($, on) => {
   mock.clock(on)
@@ -675,6 +675,26 @@ test('context shows the fixed part by source, merged results and each compaction
   await ui.press({ key: 'sources' })
   expect(await lineWith(ui, /├ +4k {2}skills ecc/)).toBeDefined()
   expect(await lineWith(ui, /docs/)).toBeUndefined()
+  await ui.unmount()
+})
+
+test("context counts the main thread's calls by station, marks a running one, and leaves a subagent's out", async ($, on) => {
+  mock.clock(on)
+  on('tool.call', () => ({ result: {} }))
+  on('classic.PostToolUse', () => ({}))
+  on('classic.PostToolUseFailure', () => ({}))
+  await callTool($, { tool: 'Read', file_path: '/repo/a.ts' })
+  await callTool($, { tool: 'Grep', pattern: 'x' })
+  // a shell command is shell whatever it runs
+  await callTool($, { tool: 'Bash', command: 'curl https://example.com' }, { error: 'exit 7' })
+  await callTool($, { tool: 'mcp__docs__query', q: 'x' })
+  await callTool($, { tool: 'TodoWrite', todos: [] })
+  await callTool($, { tool: 'Read', file_path: '/repo/b.ts', agentId: 'a1' })
+  // checked, not yet ended: it runs
+  await $.tool.call({ tool: 'WebFetch', url: 'https://example.com', tool_use_id: 'tu-open' } as never)
+
+  const ui = await $.ui.mount(pane())
+  expect(await lineWith(ui, /stations/)).toMatch(/^ {2}stations {2}files 2 · shell 1 · web 1● · mcp 1 · other 1 *$/)
   await ui.unmount()
 })
 
