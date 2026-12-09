@@ -19,6 +19,11 @@ export type LiveStep = {
   thinkingChars: number
   textChars: number
   inputChars: number
+  /** When the current phase began. */
+  phaseSince: number
+  /** Time spent so far thinking, and writing text or tool calls. */
+  thinkMs: number
+  writeMs: number
 }
 
 /** A model request that finished, with what the API reported. */
@@ -36,6 +41,9 @@ export type StepRow = {
   durationMs: number
   /** Time to the first streamed piece; absent when nothing streamed. */
   ttftMs?: number
+  /** Time spent thinking, and writing text or tool calls: what is left of durationMs is the wait. */
+  thinkMs?: number
+  writeMs?: number
   input: number
   output: number
   cacheRead: number
@@ -225,6 +233,9 @@ export type TurnRow = {
   tokensOut: number
   /** Where the main thread's time went: its requests, its tools running, waiting on your answer, hooks. */
   modelMs: number
+  /** The parts of modelMs spent thinking, and writing text or tool calls. */
+  thinkMs: number
+  writeMs: number
   toolsMs: number
   youMs: number
   hooksMs: number

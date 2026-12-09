@@ -173,6 +173,39 @@ test('an empty session draws no Now section', async ($, on) => {
   await ui.unmount()
 })
 
+test('a turn splits its model time into think and write', { timeoutMs: 20_000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.step', async function* (_, e) {
+    if (e.index === 0) {
+      await clock.advance(1000) // the wait for the first token
+      yield { kind: 'thinking', index: 0, text: 'hmm' }
+      await clock.advance(2000)
+      // writing a tool call is output too
+      yield { kind: 'tool', index: 1, name: 'Read', id: 'tu-read' }
+      await clock.advance(1000)
+      yield { kind: 'text', index: 2, text: 'ok' }
+      await clock.advance(2000)
+    } else {
+      // no thinking streamed: the time before the text is the wait
+      await clock.advance(500)
+      yield { kind: 'text', index: 0, text: 'ok' }
+      await clock.advance(1500)
+    }
+    return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: usage(10, 5, 0, 900) }
+  })
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  for (const index of [0, 1]) {
+    const stream = $.turn.step({ turnId: 't1', index, model: 'claude-opus-5-5', messageCount: 1 })
+    while (!(await stream.next()).done) {}
+  }
+  const ui = await $.ui.mount(pane())
+  await ui.press({ key: 'turn:1' })
+  expect(await lineWith(ui, /model .* · tools/)).toMatch(/model 8\.0s · tools /)
+  expect(await lineWith(ui, /model: think/)).toMatch(/model: think 2\.0s · write 4\.5s/)
+  await ui.unmount()
+})
+
 test('the main thread live shows its model, phase and time in Now; the model only with the footer off', async ($, on) => {
   mock.clock(on, { now: 1_000_000 })
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
@@ -544,7 +577,7 @@ const storedActivity = (tools: unknown[], turns: unknown[] = []) => ({
 })
 type SeedOn = (event: 'state.get', hook: (_: unknown, e: { key: string }, next: (e: unknown) => unknown) => unknown) => void
 const seed = (on: SeedOn, stored: unknown) =>
-  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-9', value: stored }, version: 1 } } : next(e)))
+  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-10', value: stored }, version: 1 } } : next(e)))
 
 test('approvals stored earlier draw the allow suggestion and the time you answered in', async ($, on) => {
   mock.clock(on)
@@ -557,7 +590,7 @@ test('approvals stored earlier draw the allow suggestion and the time you answer
 
 test('the allow suggestion waits while a loop is stuck', async ($, on) => {
   mock.clock(on)
-  const running = { turn: 1, title: 'go', startedAt: 0, tokensIn: 0, tokensOut: 0, modelMs: 0, toolsMs: 0, youMs: 0, hooksMs: 0, requests: 0, calls: 3, agents: 0 }
+  const running = { turn: 1, title: 'go', startedAt: 0, tokensIn: 0, tokensOut: 0, modelMs: 0, thinkMs: 0, writeMs: 0, toolsMs: 0, youMs: 0, hooksMs: 0, requests: 0, calls: 3, agents: 0 }
   seed(on as never, storedActivity([0, 1, 2].map(i => ({ id: `t${i}`, tool: 'Bash', summary: 'npm test', callHash: 'same', turn: 1, startedAt: i, status: 'err', error: 'E.', durationMs: 10 })), [running]))
   const ui = await $.ui.mount(pane())
   expect(await lineWith(ui, /▲ stuck/)).toBeDefined()
@@ -1046,7 +1079,7 @@ const agentSeed = (billing: string, hasRow = true, tools: unknown[] = [
   { id: 'tu-a1', tool: 'Agent', summary: 'map the auth flow', callHash: 'h-a1', turn: 1, startedAt: 0, status: 'run' },
   { id: 'tu-run', tool: 'Bash', summary: 'npm test', callHash: 'h-run', turn: 1, startedAt: 0, status: 'run', agentId: 'a1' },
 ]) => ({
-  ...storedActivity(tools, [{ turn: 1, title: 'go', startedAt: 0, tokensIn: 0, tokensOut: 0, modelMs: 0, toolsMs: 0, youMs: 0, hooksMs: 0, requests: 0, calls: tools.length, agents: 1 }]),
+  ...storedActivity(tools, [{ turn: 1, title: 'go', startedAt: 0, tokensIn: 0, tokensOut: 0, modelMs: 0, thinkMs: 0, writeMs: 0, toolsMs: 0, youMs: 0, hooksMs: 0, requests: 0, calls: tools.length, agents: 1 }]),
   billing,
   agents: [{ toolUseId: 'tu-a1', agentId: 'a1', type: 'Explore', description: 'map the auth flow', isBackground: false, turn: 1, startedAt: 0, status: 'run', costUsd: 0.31, hasRow, tokens: 34_200 }],
 })

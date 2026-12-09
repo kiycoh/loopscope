@@ -65,7 +65,7 @@ const EMPTY: Activity = {
   compactions: [], hooks: [], turns: [],
 }
 // Change the tag when Activity's fields change: an old stored value is declined.
-const activity = atom({ plugin: 'loopscope', key: 'activity' } as const, EMPTY, { shape: 'activity-9' })
+const activity = atom({ plugin: 'loopscope', key: 'activity' } as const, EMPTY, { shape: 'activity-10' })
 const tick = atom({ plugin: 'loopscope', key: 'tick' } as const, 0)
 const expanded = atom({ plugin: 'loopscope', key: 'expanded' } as const, '')
 const chatRefusal = atom({ plugin: 'loopscope', key: 'chatRefusal' } as const, '')
@@ -316,6 +316,16 @@ function observe(live: LiveStep, chunk: TurnStepChunk): boolean {
   }
 }
 
+const PHASE_OF_CHUNK: Partial<Record<TurnStepChunk['kind'], Phase>> = { thinking: 'thinking', text: 'writing', tool: 'calling' }
+
+/** Ends the live step's phase at `at`: thinking counts as think, text and tool calls as write, the rest as the wait. */
+function closePhase(live: LiveStep, at: number): void {
+  const ms = Math.max(0, at - live.phaseSince)
+  if (live.phase === 'thinking') live.thinkMs += ms
+  else if (live.phase === 'writing' || live.phase === 'calling') live.writeMs += ms
+  live.phaseSince = at
+}
+
 function loopTotals(a: Activity, agentId?: string): Totals {
   if (agentId === undefined) return a.main
   return a.loops.find(l => l.agentId === agentId) ?? NO_TOTALS
@@ -352,6 +362,8 @@ function recordStep(a: Activity, row: StepRow, hasUsage: boolean): Activity {
     tokensIn: t.tokensIn + (hasUsage ? row.input + row.cacheRead + row.cacheWrite : 0),
     tokensOut: t.tokensOut + (hasUsage ? row.output : 0),
     modelMs: t.modelMs + (row.agentId === undefined ? row.durationMs : 0),
+    thinkMs: t.thinkMs + (row.agentId === undefined ? row.thinkMs ?? 0 : 0),
+    writeMs: t.writeMs + (row.agentId === undefined ? row.writeMs ?? 0 : 0),
   }))
 }
 
@@ -1484,6 +1496,8 @@ function turnChildren(v: View, t: TurnRow): Row[] {
   const rows: Row[] = [{
     line: [dim(`${GROUP}model ${secs(t.modelMs)} · tools ${secs(t.toolsMs)} · you ${secs(t.youMs)} · hooks ${secs(t.hooksMs)}`)],
   }]
+  // A row of its own: on the split's row it would pass the 60 columns of a docked pane.
+  if (t.thinkMs + t.writeMs > 0) rows.push({ line: [dim(`${GROUP}model: think ${secs(t.thinkMs)} · write ${secs(t.writeMs)}`)] })
   for (const group of groups.filter(g => g.count > 0)) {
     const key = `${base}/${group.name}`
     rows.push({ key, opens: true, line: [seg(`${GROUP}${group.name} `), dim(`(${group.label})`)] })
@@ -1676,7 +1690,7 @@ export const register: Register = (on, options) => {
         const turn = a.turn + 1
         const started: TurnRow = {
           turn, title: turnTitle(e.text), startedAt: now, startCostUsd: a.sessionCostUsd,
-          tokensIn: 0, tokensOut: 0, modelMs: 0, toolsMs: 0, youMs: 0, requests: 0, calls: 0, agents: 0,
+          tokensIn: 0, tokensOut: 0, modelMs: 0, thinkMs: 0, writeMs: 0, toolsMs: 0, youMs: 0, requests: 0, calls: 0, agents: 0,
           // Hooks heard before the turn began (UserPromptSubmit) are its own.
           hooksMs: a.hooks.filter(h => h.turn === turn).reduce((ms, h) => ms + h.ms, 0),
         }
@@ -1747,9 +1761,11 @@ export const register: Register = (on, options) => {
       key, index: e.index, agentId: e.agentId, model: e.model,
       effort: e.effort === undefined ? undefined : String(e.effort),
       startedAt: 0, turn: 0, reqNo: 0, phase: 'waiting', thinkingChars: 0, textChars: 0, inputChars: 0,
+      phaseSince: 0, thinkMs: 0, writeMs: 0,
     }
     try {
       live.startedAt = await $.clock.now()
+      live.phaseSince = live.startedAt
       liveSteps.add(key)
       const now = live.startedAt
       const loop = e.agentId ?? 'main'
@@ -1777,6 +1793,11 @@ export const register: Register = (on, options) => {
         if (live.firstTokenAt === undefined && isContent(step.value)) {
           try { live.firstTokenAt = await $.clock.now() } catch {}
         }
+        // Read before the piece is passed on, as the first token is: the clock once a phase.
+        const entered = PHASE_OF_CHUNK[step.value.kind]
+        if (entered !== undefined && entered !== live.phase) {
+          try { closePhase(live, await $.clock.now()) } catch {}
+        }
         yield step.value // untouched: this mod only watches
         try {
           const isPhaseChange = observe(live, step.value)
@@ -1794,6 +1815,7 @@ export const register: Register = (on, options) => {
       try {
         const usage = result.usage
         const endedAt = await $.clock.now()
+        closePhase(live, endedAt)
         const row: StepRow = {
           key, index: e.index, agentId: e.agentId, turn: live.turn, reqNo: live.reqNo,
           model: usage?.model ?? e.model, effort: live.effort,
@@ -1801,6 +1823,8 @@ export const register: Register = (on, options) => {
           startedAt,
           durationMs: endedAt - startedAt,
           ttftMs: live.firstTokenAt === undefined ? undefined : live.firstTokenAt - startedAt,
+          thinkMs: live.thinkMs,
+          writeMs: live.writeMs,
           input: usage?.input_tokens ?? 0,
           output: usage?.output_tokens ?? 0,
           cacheRead: usage?.cache_read_input_tokens ?? 0,
