@@ -124,6 +124,10 @@ export type Totals = {
   lastOutputTokens: number
   /** The loop's share of the session's estimated cost when its last request began or ended. */
   pricedUsd?: number
+  /** Its requests' time thinking, and writing text or tool calls; its tools' time running (the main thread's only). */
+  thinkMs: number
+  writeMs: number
+  toolsMs: number
 }
 
 export type LoopTotals = Totals & { agentId: string }

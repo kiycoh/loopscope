@@ -571,7 +571,7 @@ test('a loop repeating one identical call is flagged, a command that sleeps to p
 
 const storedActivity = (tools: unknown[], turns: unknown[] = []) => ({
   turn: turns.length, billing: 'unknown', notified: [], reqCounts: {}, live: [], steps: [], agents: [], loops: [], rateLimits: [], compactions: [], hooks: [], turns,
-  main: { requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, tools: 3, toolErrors: 0, lastPromptTokens: 0, lastOutputTokens: 0 },
+  main: { requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, tools: 3, toolErrors: 0, lastPromptTokens: 0, lastOutputTokens: 0, thinkMs: 0, writeMs: 0, toolsMs: 0 },
   tools,
   friction: { waitedOnPersonMs: 24_000, ranMs: 6000, approvals: { 'Bash(npm test:*)': 3, 'Bash(ls)': 1 } },
 })
@@ -1061,6 +1061,57 @@ test('on a plan the footer reads model, ctx, 5h, 7d, both resets, cache, then a 
   const boxes = ['opus-5-5', 'ctx ━━━━━━━╌╌╌╌╌ 62% 124k', '5h ━━━╌╌╌╌╌ 34% used', '7d ━━━━━╌╌╌ 61% used', 'resets 5h 2h10m · 7d 2d', 'cache ● 38m', '▲ stuck Bash ×3']
   // a one-segment box is found twice, as the box and as its segment
   expect([...new Set(texts.filter(text => boxes.includes(text)))]).toEqual(boxes)
+  await footer.unmount()
+})
+
+test("the footer totals the main thread's think, tool and write time, without its agents", { options: { footer: true }, timeoutMs: 40_000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: 'ok' }))
+  on('tool.call', async () => {
+    await clock.advance(4000)
+    return { result: {} }
+  })
+  on('classic.PostToolUse', () => ({}))
+  on('classic.PostToolUseFailure', () => ({}))
+  on('session.measure', () => ({ changed: ['promptCache'] }))
+  // think 2 s, write 3 s: a tool call written, then text
+  on('turn.step', async function* (_, e) {
+    await clock.advance(1000)
+    yield { kind: 'thinking', index: 0, text: 'hmm' }
+    await clock.advance(2000)
+    yield { kind: 'tool', index: 1, name: 'Bash', id: `tu-${e.agentId ?? 'main'}-${e.turnId}` }
+    await clock.advance(1000)
+    yield { kind: 'text', index: 2, text: 'ok' }
+    await clock.advance(2000)
+    return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: usage(10, 5, 0, 900) }
+  })
+  const step = async (turnId: string, agentId?: string) => {
+    const stream = $.turn.step({ turnId, index: 0, model: 'claude-opus-5-5', messageCount: 1, agentId })
+    while (!(await stream.next()).done) {}
+  }
+  for (const turnId of ['t1', 't2']) {
+    await $.turn.start({ text: 'go', turnId })
+    await step(turnId)
+    await callTool($, { tool: 'Bash', command: 'npm test' }, { ms: 4000 })
+    // a subagent's thinking and writing are inside the main thread's Agent call already
+    if (turnId === 't1') await step(turnId, 'agent-aaaa')
+    await $.turn.complete({ turnId, answer: 'ok', durationMs: 1, reason: 'answer' } as never)
+  }
+  // the clock moved 6 s a request and 4 s a call: three requests and two calls
+  const now = 1_000_000 + 3 * 6000 + 2 * 4000
+  await $.session.measure({
+    changed: ['promptCache'], context: { window: 200_000 }, rateLimits: [],
+    promptCache: { isWarm: true, expiresAt: now + 38 * 60_000, ttl: '1h' },
+  } as never)
+  const footer = await $.ui.mount({
+    plugin: 'loopscope', component: 'StatusLine', requestId: 'status', surface: 'terminal',
+    props: { text: null, isManaged: false, isWorking: false, maxRows: 5, columns: 234 },
+  } as never)
+  const texts = (await footer.findAll({ type: 'Text' })).map(found => found.text ?? '')
+  expect(texts).toContain('tt 4.0s · ttu 8.0s · ot 6.0s')
+  expect(texts.indexOf('cache ● 38m')).toBeGreaterThan(-1)
+  expect(texts.indexOf('cache ● 38m')).toBeLessThan(texts.indexOf('tt 4.0s · ttu 8.0s · ot 6.0s'))
   await footer.unmount()
 })
 

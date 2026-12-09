@@ -57,7 +57,7 @@ const WARM_CACHE_SHOWN_MS = 300_000
 
 const NO_TOTALS: Totals = {
   requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, tools: 0, toolErrors: 0,
-  lastPromptTokens: 0, lastOutputTokens: 0,
+  lastPromptTokens: 0, lastOutputTokens: 0, thinkMs: 0, writeMs: 0, toolsMs: 0,
 }
 const NO_FRICTION: Friction = { waitedOnPersonMs: 0, ranMs: 0, approvals: {} }
 const EMPTY: Activity = {
@@ -356,7 +356,11 @@ function attributeGrowth(a: Activity, row: StepRow, before: Totals): ToolRow[] {
 
 // A request is counted in the turn it began in: its tokens, and for the main thread its time.
 function recordStep(a: Activity, row: StepRow, hasUsage: boolean): Activity {
-  return withTurn(recordRequest(a, row, hasUsage), row.turn, t => ({
+  // With usage or not, as the turn counts it: the footer's totals are the turns' sum.
+  const timed = withLoop(recordRequest(a, row, hasUsage), row.agentId, t => ({
+    ...t, thinkMs: t.thinkMs + (row.thinkMs ?? 0), writeMs: t.writeMs + (row.writeMs ?? 0),
+  }))
+  return withTurn(timed, row.turn, t => ({
     ...t,
     requests: t.requests + 1,
     tokensIn: t.tokensIn + (hasUsage ? row.input + row.cacheRead + row.cacheWrite : 0),
@@ -469,9 +473,10 @@ function endTool(a: Activity, id: string, now: number, end: ToolEnd): Activity {
   // The main thread's time split: a subagent's own calls count inside its Agent call.
   if (before.agentId !== undefined || ranAt === undefined) return ended
   const waitedMs = ranAt - before.startedAt
-  return withTurn(ended, before.turn, t => ({
+  const ranMs = Math.max(0, durationMs - waitedMs)
+  return withTurn(withLoop(ended, undefined, t => ({ ...t, toolsMs: t.toolsMs + ranMs })), before.turn, t => ({
     ...t,
-    toolsMs: t.toolsMs + Math.max(0, durationMs - waitedMs),
+    toolsMs: t.toolsMs + ranMs,
     youMs: t.youMs + (isPersonApproval(done) && !done.isWaitCounted ? waitedMs : 0),
   }))
 }
@@ -1603,7 +1608,7 @@ function turnsSection(v: View, room: number): Section {
   return { title: 'Turns', topRight: head, ruleRight: head, rows: fitRows(rows, room, open, block) }
 }
 
-/** The footer's instruments: model, ctx, the windows, spend, their resets in one box, cache, then a stuck loop. */
+/** The footer's instruments: model, ctx, the windows, spend, their resets in one box, cache, the main thread's time, then a stuck loop. */
 function footerBoxes(a: Activity, now: number, who: (agentId?: string) => string): Line[] {
   // Last, so the steady boxes keep their places when it comes and goes.
   const stuck: Line[] = activeStalls(a).slice(0, 1).map(stall => [
@@ -1623,6 +1628,8 @@ function footerBoxes(a: Activity, now: number, who: (agentId?: string) => string
     dim(`${nameOf(limit.kind)} `), ...gaugeSegs(limit.percentUsed / 100, 8, heat(limit.percentUsed)), seg(` ${Math.round(limit.percentUsed)}% used`),
   ])
   // Each reset is named, so a window without one leaves no gap to misread.
+  // The main thread's since the session began: a subagent's time is inside its Agent call.
+  const time = a.main
   const resets = a.rateLimits.flatMap(limit => (limit.resetsAt === undefined ? [] : [`${nameOf(limit.kind)} ${span(limit.resetsAt - now)}`]))
   return [
     ...(lastModel ? [[dim(shortModel(lastModel))]] : []),
@@ -1634,6 +1641,9 @@ function footerBoxes(a: Activity, now: number, who: (agentId?: string) => string
     ...(a.sessionCostUsd === undefined || !isBilledInDollars(a.billing) ? [] : [[seg(usd(a.sessionCostUsd))]]),
     ...(resets.length === 0 ? [] : [[dim(`resets ${resets.join(' · ')}`)]]),
     ...(cacheBox ? [cacheBox] : []),
+    ...(time.thinkMs + time.toolsMs + time.writeMs === 0 ? [] : [[
+      dim('tt '), seg(secs(time.thinkMs)), dim(' · ttu '), seg(secs(time.toolsMs)), dim(' · ot '), seg(secs(time.writeMs)),
+    ]]),
     ...stuck,
   ]
 }
