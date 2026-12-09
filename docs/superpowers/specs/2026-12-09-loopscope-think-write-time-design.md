@@ -39,3 +39,12 @@ token, the thinking and the writing together. Claude Code's own agent row (the "
 - Whether Claude Code streams thinking as it comes for every model: when it does not, the time falls into the wait
   and tt reads 0.
 - A server tool that runs inside a request (web search) counts in the phase it falls in.
+
+## As built
+
+- The turn's parts are on a row of their own under the split, `model: think 1.2s · write 0.8s`, shown when either is
+  over 0: on the split's row they would pass the 60 columns of a docked pane and cut `hooks`.
+- Thinking and writing are timed with usage or not, as `model` is, so the footer's totals are the turns' sum. A
+  subagent's requests are timed on its own loop too; nothing shows them.
+- The README sample streams a wait, thinking and text in each request (1.5 s as before), so its opened turn shows the
+  `model:` row.

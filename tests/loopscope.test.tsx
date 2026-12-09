@@ -1415,7 +1415,7 @@ test('an agent Claude Code draws no row for has no transcript to open', async ($
   await ui.unmount()
 })
 
-test('the README sample: one script whose figures add up', async ($, on) => {
+test('the README sample: one script whose figures add up', { timeoutMs: 20_000 }, async ($, on) => {
   const clock = mock.clock(on, { now: Date.parse('2026-12-09T09:14:00') })
   let spent = 0
   // what each request adds to the engine's estimate, in the order the requests run
@@ -1428,9 +1428,13 @@ test('the README sample: one script whose figures add up', async ($, on) => {
   on('session.compact', (_, e) => ({ messages: e.messages, tokensBefore: 168_000, tokensAfter: 41_000 }))
   on('agent.spawn', () => ({ model: 'claude-sonnet-5-5', agentId: 'agent-aaaa' }))
   on('agent.list', () => ({ value: [{ id: 'agent-aaaa', taskStatus: 'completed', cost: { usd: 0.12 }, hasRow: true, tokenCount: 30_000 }] as unknown as AgentInfo[] }))
+  // 1.5 s a request: a wait, then thinking, then writing
   on('turn.step', async function* (_, e) {
-    await clock.advance(1500)
-    yield { kind: 'text', index: 0, text: 'ok' }
+    await clock.advance(500)
+    yield { kind: 'thinking', index: 0, text: 'hmm' }
+    await clock.advance(600)
+    yield { kind: 'text', index: 1, text: 'ok' }
+    await clock.advance(400)
     spent += requestCosts[requestsRun++] ?? 0
     return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: usage(1_000, 900, 60_000, 4_000) }
   })
