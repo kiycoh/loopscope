@@ -1,7 +1,7 @@
 {
   "name": "loopscope",
   "version": "0.2.0",
-  "description": "An oscilloscope for Claude Code's agent loop: a live pane with every request's tokens, time to first token and cache misses, the subagent tree with cost, and why each tool call was allowed or refused",
+  "description": "An oscilloscope for Claude Code's agent loop: a live pane with every request's tokens, time to first token and cache use, the subagent tree with cost, what fills the context, why each tool call was allowed or refused, a stuck-loop alert, and an optional footer",
   "author": {
     "name": "kiycoh",
     "url": "https://github.com/kiycoh"
@@ -17,7 +17,9 @@
     "subagents",
     "permissions",
     "mod",
-    "pane"
+    "pane",
+    "context",
+    "footer"
   ],
   "types": "./types/index.d.ts",
   "userConfig": {
