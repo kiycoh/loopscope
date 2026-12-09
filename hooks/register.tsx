@@ -701,10 +701,15 @@ async function refreshCategories($: EngineInterface) {
 export const k = (n: number) =>
   n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e4 ? `${Math.round(n / 1e3)}k`
   : n >= 1e3 ? `${(n / 1e3).toFixed(1).replace(/\.0$/, '')}k` : `${n}`
-export const secs = (ms: number) =>
-  ms < 10_000 ? `${(ms / 1000).toFixed(1)}s`
-  : ms < 60_000 ? `${Math.round(ms / 1000)}s`
-  : `${Math.floor(ms / 60_000)}m${Math.round((ms % 60_000) / 1000)}s`
+// Rounded before it is split, so 119.6 s reads 2m0s and not 1m60s; from an hour, in hours and minutes.
+export function secs(ms: number): string {
+  if (ms < 9_950) return `${(ms / 1000).toFixed(1)}s`
+  const s = Math.round(ms / 1000)
+  if (s < 60) return `${s}s`
+  if (s < 3600) return `${Math.floor(s / 60)}m${s % 60}s`
+  const m = Math.round(s / 60)
+  return `${Math.floor(m / 60)}h${m % 60}m`
+}
 const countdown = (ms: number) => (ms >= 120_000 ? `${Math.floor(ms / 60_000)}m` : `${Math.ceil(ms / 1000)}s`)
 const span = (ms: number) =>
   ms >= 86_400_000 ? `${Math.floor(ms / 86_400_000)}d`

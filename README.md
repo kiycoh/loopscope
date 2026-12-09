@@ -117,7 +117,7 @@ loopscope reads how the session is paid for from the limit windows Claude Code r
 | `412k in · 3.1k out` | On a subscription, a turn's tokens summed over its requests: in = input + cache read + cache write; out = output. |
 | `≈$ at API list price, not billed` | The engine's estimate on a subscription, in details only. |
 | `model: think 1.2s · write 0.8s` | A turn's model time spent thinking, and writing text or tool calls; the rest is the wait for the first token. Zero thinking when Claude Code streams none. |
-| `tt · ttu · ot` | The main thread's time since the session began: thinking, tools running, output written (text and tool calls). Without the wait for the first token, your answers and hooks; a subagent's time is inside its Agent call. |
+| `tt · ttu · ot` | The main thread's time since the session began: thinking, tools running, output written (text and tool calls). Without the wait for the first token, your answers and hooks; a subagent's time is inside its Agent call. Like a turn's `tools`, ttu adds each call's time: calls that run side by side each count. |
 | `5h 34% used` | A limit window: used, not left. |
 | `resets 5h 2h8m · 7d 1d` | When each window starts over. |
 | `+3k chars` | Text a hook handed the model. In characters, because the engine gives no tokens for it. |

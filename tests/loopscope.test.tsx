@@ -1,7 +1,7 @@
 import type { AgentInfo, TurnUsage } from 'claude-code'
 import { expect, mock, test, type TestBody } from 'claude-code/testing'
 
-import { addFriction, agentRowLabel, billingOf, overLimit, cells, contextSources, findChurn, findStalls, hashCall, listPriceDetail, parentPath, requestsUntilCompaction, spendText, suggestRule, turnTitle, wrap } from '../hooks/register'
+import { addFriction, agentRowLabel, billingOf, overLimit, cells, contextSources, findChurn, findStalls, hashCall, listPriceDetail, parentPath, requestsUntilCompaction, secs, spendText, suggestRule, turnTitle, wrap } from '../hooks/register'
 import type { Activity } from '../types'
 
 // The README's samples are printed by its sample test: the kit passes console output through.
@@ -171,6 +171,15 @@ test('an empty session draws no Now section', async ($, on) => {
   const ui = await $.ui.mount(pane())
   expect(await lineWith(ui, /^╭─ Now/)).toBeUndefined()
   await ui.unmount()
+})
+
+test('a time rounds before it splits, and a session-long one reads in hours', () => {
+  expect(secs(9_400)).toBe('9.4s')
+  expect(secs(59_600)).toBe('1m0s')
+  expect(secs(119_600)).toBe('2m0s')
+  expect(secs(252_000)).toBe('4m12s')
+  expect(secs(3_600_000)).toBe('1h0m')
+  expect(secs(15_000_000)).toBe('4h10m')
 })
 
 test('a turn splits its model time into think and write', { timeoutMs: 20_000 }, async ($, on) => {
