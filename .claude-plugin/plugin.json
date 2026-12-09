@@ -1,6 +1,6 @@
 {
   "name": "loopscope",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "An oscilloscope for Claude Code's agent loop: a live pane with every request's tokens, time to first token and cache misses, the subagent tree with cost, and why each tool call was allowed or refused",
   "author": {
     "name": "kiycoh",
@@ -19,5 +19,13 @@
     "mod",
     "pane"
   ],
-  "types": "./types/index.d.ts"
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "footer": {
+      "type": "boolean",
+      "title": "Footer",
+      "description": "Draw the context, cache, rate limits and cost under the prompt, after your own status line if you have one.",
+      "default": false
+    }
+  }
 }
