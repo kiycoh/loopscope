@@ -198,6 +198,9 @@ export type Stall = {
   error?: string
   /** When the first of the repeated calls began. */
   firstAt: number
+  /** The turn of its latest call and what repeats (the input or the error): what a notification is keyed on. */
+  turn: number
+  sameAs: string
 }
 
 const trailing = (rows: readonly ToolRow[], isSame: (t: ToolRow) => boolean) => {
@@ -222,6 +225,8 @@ export function findStalls(tools: readonly ToolRow[]): Stall[] {
     stalls.push({
       agentId, tool: last.tool, summary: last.summary, count, error: sameError >= sameCall ? last.error : undefined,
       firstAt: calls[calls.length - count]!.startedAt,
+      turn: last.turn,
+      sameAs: sameError >= sameCall ? `error:${hashText(last.error!)}` : last.callHash,
     })
   }
   return stalls
@@ -459,27 +464,43 @@ function endTool(a: Activity, id: string, now: number, end: ToolEnd): Activity {
   }))
 }
 
+const openAsks = (a: Activity) =>
+  a.tools.filter(t => t.status === 'run' && t.permission?.decision === 'ask' && t.ranAt === undefined)
 // The call a permission prompt is about: the newest one asked and not yet answered.
-const openAsk = (a: Activity) =>
-  a.tools.filter(t => t.status === 'run' && t.permission?.decision === 'ask' && t.ranAt === undefined).pop()
+const openAsk = (a: Activity) => openAsks(a).pop()
+
+// Every ask open across a wait is counted through the wait alone; whether one of them is the main thread's.
+function markAsks(a: Activity): { marked: Activity; hasMainAsk: boolean } {
+  const asks = openAsks(a)
+  const ids = new Set(asks.map(t => t.id))
+  return {
+    marked: asks.length === 0 ? a : { ...a, tools: a.tools.map(t => (ids.has(t.id) ? { ...t, isWaitCounted: true } : t)) },
+    hasMainAsk: asks.length === 0 || asks.some(t => t.agentId === undefined),
+  }
+}
 
 /**
  * The session waits on a permission prompt, or stops waiting: the wait, timed exactly, goes to the person's total and,
- * for a main-thread call, to the running turn's `you`; the call is marked so its own figure is not added again.
+ * when a main-thread call was among those asked, to the running turn's `you`. Prompts that overlap are one wait, and
+ * the calls asked are marked so their own figures are not added again.
  */
 function trackWaiting(a: Activity, isPermissionWait: boolean, now: number): Activity {
-  if (isPermissionWait) return a.waiting === undefined ? { ...a, waiting: { since: now } } : a
+  if (isPermissionWait) {
+    if (a.waiting !== undefined) return a
+    const { marked, hasMainAsk } = markAsks(a)
+    return { ...marked, waiting: { since: now, hasMainAsk } }
+  }
   if (a.waiting === undefined) return a
   const waitedMs = Math.max(0, now - a.waiting.since)
-  const asked = openAsk(a)
-  const marked = asked === undefined ? a : changeTool(a, asked.id, t => ({ ...t, isWaitCounted: true }))
+  const { marked, hasMainAsk } = markAsks(a)
   const counted: Activity = {
     ...marked,
     waiting: undefined,
     friction: { ...marked.friction, waitedOnPersonMs: marked.friction.waitedOnPersonMs + waitedMs },
   }
   const turn = runningTurn(counted)
-  return turn !== undefined && asked?.agentId === undefined ? withTurn(counted, turn.turn, t => ({ ...t, youMs: t.youMs + waitedMs })) : counted
+  const isMain = hasMainAsk || a.waiting.hasMainAsk === true
+  return turn !== undefined && isMain ? withTurn(counted, turn.turn, t => ({ ...t, youMs: t.youMs + waitedMs })) : counted
 }
 
 // A loop asks the model again, or ends its turn, only once its calls are back: one still open then ended unheard
@@ -950,6 +971,8 @@ const hasVisibleRow = (ag: AgentRow | undefined) =>
   ag?.agentId !== undefined && ag.hasRow === true && hiddenAgentRows.get(ag.agentId) !== true
 
 const MAX_ROW_CALL_CHARS = 40
+// An agent's call shows how long it has run once it has run this long.
+const ROW_CALL_SHOWN_AFTER_MS = 60_000
 
 // The engine shows an agent's transcript in the main view only for one its tasks list holds: one with a row.
 const viewableAgent = (ag: AgentRow | undefined) => (ag?.hasRow === true ? ag.agentId : undefined)
@@ -987,7 +1010,8 @@ async function notifyNew($: EngineInterface) {
   await update($, activity, a => {
     const candidates = [
       ...activeStalls(a).map(stall => ({
-        key: `stall:${stall.agentId ?? 'main'}:${stall.firstAt}`,
+        // not firstAt: the session keeps 120 calls, and a long stall's first repeats leave
+        key: `stall:${stall.agentId ?? 'main'}:${stall.turn}:${stall.sameAs}`,
         text: `${nameOf(a, stall.agentId)} is stuck: ${stall.tool} ${stall.summary} ×${stall.count}`,
       })),
       ...agentsOverLimit(a, notifySettings.limits).map(ag => ({
@@ -997,15 +1021,19 @@ async function notifyNew($: EngineInterface) {
     due = candidates.filter(n => !a.notified.includes(n.key))
     return due.length === 0 ? a : { ...a, notified: [...a.notified, ...due.map(n => n.key)].slice(-MAX_NOTIFIED) }
   })
-  // A notification the person's Notification hook denies rejects: the rest still go, and the caller's bookkeeping too.
-  for (const n of due) await quiet($.ui.notify(n.text, { title: 'loopscope', key: n.key }))
+  // Not awaited: the person's Notification hooks run first, and the event that set it off must not wait on them.
+  // One they deny rejects alone.
+  for (const n of due) void quiet($.ui.notify(n.text, { title: 'loopscope', key: n.key }))
 }
 
 /** What loopscope adds to the engine's label on an agent's row: its open call, its stuck mark, its spend in dollars. */
-export function agentRowLabel(a: Activity, agentId: string, engineLabel: string, limits: AgentLimits = NO_LIMITS): string {
+export function agentRowLabel(a: Activity, agentId: string, engineLabel: string, now: number, limits: AgentLimits = NO_LIMITS): string {
   const open = a.tools.filter(t => t.agentId === agentId && t.status === 'run').pop()
   const callText = open && `${open.tool.replace(/^mcp__/, '')} ${open.summary}`
-  const call = callText && (cells(callText) > MAX_ROW_CALL_CHARS ? cutTo(callText, MAX_ROW_CALL_CHARS) : callText)
+  const cut = callText && (cells(callText) > MAX_ROW_CALL_CHARS ? cutTo(callText, MAX_ROW_CALL_CHARS) : callText)
+  // From a minute, in minutes: the label changes at most once a minute.
+  const runMs = open === undefined ? 0 : now - open.startedAt
+  const call = cut && (runMs >= ROW_CALL_SHOWN_AFTER_MS ? `${cut} for ${span(runMs)}` : cut)
   const stall = activeStalls(a).find(s => s.agentId === agentId)
   const ag = a.agents.find(x => x.agentId === agentId)
   return [
@@ -1018,10 +1046,12 @@ export function agentRowLabel(a: Activity, agentId: string, engineLabel: string,
 }
 
 function activeStalls(a: Activity): Stall[] {
-  const isTurnRunning = runningTurn(a) !== undefined
+  const turn = runningTurn(a)
+  const isTurnRunning = turn !== undefined
   const agentById = new Map(a.agents.filter(ag => ag.agentId).map(ag => [ag.agentId!, ag]))
   return findStalls(a.tools).filter(stall => {
-    if (stall.agentId === undefined) return isTurnRunning
+    // A main-thread stall ends with its turn: the next prompt starts clean.
+    if (stall.agentId === undefined) return stall.turn === turn?.turn
     const agent = agentById.get(stall.agentId)
     return agent ? agent.status === 'run' : isTurnRunning
   })
@@ -1592,6 +1622,13 @@ export const register: Register = (on, options) => {
     isOn: options.notify !== false,
     limits: { usd: limitOf(options.agentLimitUsd), tokens: limitOf(options.agentLimitTokens) },
   }
+  // A /clear or a resume in this process starts another conversation: its turns, and the pane's, start over.
+  on('session.end', async ($, e, next) => {
+    const answered = await next(e)
+    if (e.reason === 'clear' || e.reason === 'resume') await quiet(update($, activity, () => EMPTY))
+    return answered
+  })
+
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'loopscope', description: 'Open the loopscope pane: the agent loop, request by request' })
     void $.ui.open({ id: PANE, title: 'loopscope' })
@@ -1910,8 +1947,13 @@ export const register: Register = (on, options) => {
   // Every surface: the label is plain words.
   on('ui.render', { component: 'AgentRow' }, async ($, e, next) => {
     hiddenAgentRows.set(e.props.id, e.props.isHidden)
-    const a = await read($, activity)
-    return next({ ...e, props: { ...e.props, label: agentRowLabel(a, e.props.id, e.props.label, notifySettings.limits) } })
+    try {
+      // the tick is read so the row is drawn again as its call's time passes
+      const [a, now] = await Promise.all([read($, activity), $.clock.now(), read($, tick)])
+      return next({ ...e, props: { ...e.props, label: agentRowLabel(a, e.props.id, e.props.label, now, notifySettings.limits) } })
+    } catch {
+      return next(e)
+    }
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {

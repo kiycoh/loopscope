@@ -1043,13 +1043,13 @@ test('an agent row gets its current call, stuck mark and spend beside the engine
   const row = await $.ui.mount(agentRow('terminal'))
   expect(labelOf()).toBe('map the auth flow · Bash npm test · ~$0.31')
   await row.unmount()
-  expect(agentRowLabel(agentSeed('plan') as never, 'a1', 'map the auth flow')).toBe('map the auth flow · Bash npm test')
+  expect(agentRowLabel(agentSeed('plan') as never, 'a1', 'map the auth flow', 0)).toBe('map the auth flow · Bash npm test')
   // three failures in a row: stuck, and no call open
   const failed = [0, 1, 2].map(i => ({ id: `tu-${i}`, tool: 'Bash', summary: 'npm test', callHash: 'h', turn: 1, startedAt: i, status: 'err', error: 'exit 1', agentId: 'a1' }))
-  expect(agentRowLabel(agentSeed('api', true, failed) as never, 'a1', 'map the auth flow')).toBe('map the auth flow · ▲ stuck ×3 · ~$0.31')
+  expect(agentRowLabel(agentSeed('api', true, failed) as never, 'a1', 'map the auth flow', 0)).toBe('map the auth flow · ▲ stuck ×3 · ~$0.31')
   // a long call is cut to 40 characters
   const long = [{ id: 'tu-run', tool: 'Bash', summary: 'x'.repeat(60), callHash: 'h-run', turn: 1, startedAt: 0, status: 'run', agentId: 'a1' }]
-  expect(cells(agentRowLabel(agentSeed('plan', true, long) as never, 'a1', '').replace(/^ · /, ''))).toBeLessThanOrEqual(40)
+  expect(cells(agentRowLabel(agentSeed('plan', true, long) as never, 'a1', '', 0).replace(/^ · /, ''))).toBeLessThanOrEqual(40)
 })
 
 test('an agent row on mobile gets the same plain label', async ($, on) => {
@@ -1201,7 +1201,7 @@ test('a stuck loop and an agent over its limit each notify once', { options: { n
   expect(sent).toHaveLength(2)
   expect(await lineWith(ui, /over limit/)).toMatch(/▲ Explore over limit {2}map the auth flow +~\$0\.60 {2}$/)
   await ui.unmount()
-  expect(agentRowLabel(stateOf(), 'agent-aaaa', 'map the auth flow', { usd: 0.5, tokens: 0 })).toBe('map the auth flow · ▲ over limit · ~$0.60')
+  expect(agentRowLabel(stateOf(), 'agent-aaaa', 'map the auth flow', 0, { usd: 0.5, tokens: 0 })).toBe('map the auth flow · ▲ over limit · ~$0.60')
 })
 
 test('a refused notification does not keep the next one from being sent', { options: { notify: true, agentLimitUsd: 0.5 } }, async ($, on) => {
@@ -1518,4 +1518,126 @@ test('pressing a tool row shows its whole command, and says why the conversation
   expect(parentPath('turn:3')).toBe('')
   expect(wrap('abcdefgh', 3, 2)).toEqual(['abc', 'de…'])
   expect(wrap('世界世界', 4, 5)).toEqual(['世界', '世界'])
+})
+
+// ── final review ────────────────────────────────────────────────────────────
+
+declare const setTimeout: (callback: () => void, ms: number) => unknown
+
+test('a stall notifies once, even after its first repeats leave the kept rows', { options: { notify: true } }, async ($, on) => {
+  const clock = mock.clock(on)
+  const sent: string[] = []
+  on('ui.notify', (_, e) => {
+    sent.push(e.text)
+    return { value: { isSent: true, channel: 'terminal_bell' } as const }
+  })
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('tool.call', () => ({ result: {} }))
+  on('classic.PostToolUse', () => ({}))
+  on('classic.PostToolUseFailure', () => ({}))
+  await $.turn.start({ text: 'watch the run', turnId: 't1' })
+  // more calls than the 120 the session keeps
+  for (let i = 0; i < 125; i += 1) {
+    await callTool($, { tool: 'Bash', command: 'gh run view 42 --exit-status' }, { error: 'exit 1' })
+    await clock.advance(1000)
+  }
+  expect(sent.filter(text => /is stuck/.test(text))).toEqual(['main is stuck: Bash gh run view 42 --exit-status ×3'])
+})
+
+test('two prompts in a row count the time the session waited on them, once', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('session.state', (_, e) => ({ status: e.status }))
+  on('tool.check', () => ({ decision: 'ask', reason: 'needs approval' }))
+  on('classic.PostToolUse', () => ({}))
+  await $.turn.start({ text: 'fetch both', turnId: 't1' })
+  // a background agent asks; 2 s into its prompt the main thread asks too
+  await $.tool.check({ tool: 'WebFetch', input: { url: 'https://a.example' }, tool_use_id: 'tu-agent', agentId: 'agent-aaaa', approver: 'person' } as never)
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  await clock.advance(2_000)
+  await $.tool.check({ tool: 'WebFetch', input: { url: 'https://b.example' }, tool_use_id: 'tu-main', approver: 'person' } as never)
+  await clock.advance(8_000)
+  // the agent's prompt is answered; the main thread's shows for 4 s more
+  await $.session.state({ status: 'busy' })
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  await clock.advance(4_000)
+  await $.session.state({ status: 'busy' })
+  await $.classic.PostToolUse({ tool_name: 'WebFetch', tool_input: { url: 'https://a.example' }, tool_use_id: 'tu-agent', agent_id: 'agent-aaaa', duration_ms: 10, tool_response: '' } as never)
+  await $.classic.PostToolUse({ tool_name: 'WebFetch', tool_input: { url: 'https://b.example' }, tool_use_id: 'tu-main', duration_ms: 10, tool_response: '' } as never)
+  const ui = await $.ui.mount(pane())
+  expect(await lineWith(ui, /you answered in/)).toMatch(/you answered in 14s/)
+  await ui.press({ key: 'turn:1' })
+  expect(await lineWith(ui, /model .* · you /)).toMatch(/ · you 14s · /)
+  await ui.unmount()
+})
+
+test('a stall in one turn is not stuck in the next', async ($, on) => {
+  mock.clock(on)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: '' }))
+  on('tool.call', () => ({ result: {} }))
+  on('classic.PostToolUse', () => ({}))
+  on('classic.PostToolUseFailure', () => ({}))
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  for (let i = 0; i < 3; i += 1) await callTool($, { tool: 'Bash', command: 'npm test' }, { error: 'exit 1' })
+  // Esc, then a new prompt
+  await $.turn.complete({ turnId: 't1', answer: '', durationMs: 1, isAborted: true } as never)
+  await $.turn.start({ text: 'try something else', turnId: 't2' })
+  const ui = await $.ui.mount(pane())
+  expect(await lineWith(ui, /stuck/)).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a notification does not hold up the result of the call that set it off', { options: { notify: true } }, async ($, on) => {
+  mock.clock(on)
+  let releaseNotification = () => {}
+  const notificationDone = new Promise<void>(resolve => { releaseNotification = resolve })
+  let hasResultPassed = false
+  // the person's Notification hook is slow
+  on('ui.notify', async () => {
+    await notificationDone
+    return { value: { isSent: true, channel: 'terminal_bell' } as const }
+  })
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('tool.call', () => ({ result: {} }))
+  on('classic.PostToolUseFailure', () => {
+    hasResultPassed = true
+    return {}
+  })
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  for (let i = 0; i < 2; i += 1) await callTool($, { tool: 'Bash', command: 'npm test' }, { error: 'exit 1' })
+  hasResultPassed = false
+  // the third failure makes the stall, and its notification
+  const third = callTool($, { tool: 'Bash', command: 'npm test' }, { error: 'exit 1' })
+  try {
+    await Promise.race([third, new Promise(resolve => setTimeout(() => resolve(undefined), 500))])
+    expect(hasResultPassed).toBe(true)
+  } finally {
+    releaseNotification()
+    await third
+  }
+})
+
+test('an agent row says how long its call has run, from a minute', async ($, on) => {
+  mock.clock(on, { now: 125_000 })
+  const labelOf = watchAgentLabel(on as never)
+  const sleeping = [{ id: 'tu-run', tool: 'Bash', summary: 'sleep 300', callHash: 'h-run', turn: 1, startedAt: 0, status: 'run', agentId: 'a1' }]
+  seed(on as never, agentSeed('plan', true, sleeping))
+  const row = await $.ui.mount(agentRow('terminal'))
+  expect(labelOf()).toBe('map the auth flow · Bash sleep 300 for 2m')
+  await row.unmount()
+  expect(agentRowLabel(agentSeed('plan', true, sleeping) as never, 'a1', 'map the auth flow', 59_000)).toBe('map the auth flow · Bash sleep 300')
+})
+
+test('a /clear starts the pane over', async ($, on) => {
+  mock.clock(on)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: 'ok' }))
+  on('session.end', () => ({ sessionId: 's1' }))
+  await $.turn.start({ text: 'before the clear', turnId: 't1' })
+  await $.turn.complete({ turnId: 't1', answer: 'ok', durationMs: 1, reason: 'answer' } as never)
+  await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } } as never)
+  const ui = await $.ui.mount(pane())
+  expect(await lineWith(ui, /before the clear/)).toBeUndefined()
+  await ui.unmount()
 })

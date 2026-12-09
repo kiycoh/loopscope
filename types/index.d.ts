@@ -247,7 +247,8 @@ export type Activity = {
   /** The notifications sent, by key: each is sent once. The last 50 are kept. */
   notified: string[]
   /** Since when the session has waited on a person's answer to a permission prompt; absent while it does not. */
-  waiting?: { since: number }
+  /** A permission prompt is open: since when, and whether a main-thread call was among those asked when it opened. */
+  waiting?: { since: number; hasMainAsk?: boolean }
   /** Requests begun so far by each agent (`main` for the main thread). */
   reqCounts: Record<string, number>
   live: LiveStep[]
