@@ -227,9 +227,13 @@ export type TurnRow = {
   error?: string
 }
 
+/** How the session is paid for, read from its limit windows: see `billingOf`. */
+export type Billing = 'plan' | 'gateway' | 'api' | 'unknown'
+
 export type Activity = {
   /** The last main turn begun; 0 before any. */
   turn: number
+  billing: Billing
   /** Requests begun so far by each agent (`main` for the main thread). */
   reqCounts: Record<string, number>
   live: LiveStep[]

@@ -1,7 +1,7 @@
 import type { AgentInfo, TurnUsage } from 'claude-code'
-import { expect, mock, test } from 'claude-code/testing'
+import { expect, mock, test, type TestBody } from 'claude-code/testing'
 
-import { addFriction, cells, contextSources, findChurn, findStalls, hashCall, parentPath, requestsUntilCompaction, suggestRule, turnTitle, wrap } from '../hooks/register'
+import { addFriction, billingOf, cells, contextSources, findChurn, findStalls, hashCall, listPriceDetail, parentPath, requestsUntilCompaction, spendText, suggestRule, turnTitle, wrap } from '../hooks/register'
 import type { Activity } from '../types'
 
 const WIDTH = 60
@@ -157,7 +157,7 @@ test('a streamed request shows ttft and generation speed, tool calls show, chunk
 
   await ui.press({ key: 'turn:1/requests' })
   await ui.press({ key: 'turn:1/requests/main:t1:0' })
-  expect(await lineWith(ui, /prompt/)).toMatch(/├ prompt {3}212k · new 1k · read 208k · wrote 3k/)
+  expect(await lineWith(ui, /prompt/)).toMatch(/├ prompt {3}212k · new 1\.2k · read 208k · wrote 3\.1k/)
   expect(await lineWith(ui, /output/)).toMatch(/└ output {3}800 · stop end_turn/)
   expect(await lineWith(ui, /took/)).toMatch(/├ took {5}3\.0s · ttft 1\.0s · 400 t\/s/)
   await ui.unmount()
@@ -366,6 +366,7 @@ test('a cold cache is left to the footer when it is on', { options: { footer: tr
 
 test('agents spawned in a turn are listed in its details with their cost, status and handoff', async ($, on) => {
   mock.clock(on)
+  on('session.measure', () => ({ changed: ['cost'] }))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   const agentIds: Record<string, string> = { 'find auth': 'agent-aaaa', 'read docs': 'agent-bbbb' }
   on('agent.spawn', (_, e) => ({ model: 'claude-sonnet-5-5', agentId: agentIds[e.description]! }))
@@ -392,6 +393,8 @@ test('agents spawned in a turn are listed in its details with their cost, status
   }
   await $.agent.report({ agentId: 'agent-aaaa', subagentType: 'Explore', status: 'completed', text: 'found it' } as never)
 
+  // a session with a key: no window once a response is in
+  await $.session.measure({ changed: ['cost'], context: { window: 200_000 }, rateLimits: [], cost: { usd: 0.3 } } as never)
   const ui = await $.ui.mount(pane())
   await ui.press({ key: 'turn:1' })
   await ui.press({ key: 'turn:1/agents' })
@@ -535,7 +538,7 @@ const storedActivity = (tools: unknown[], turns: unknown[] = []) => ({
 })
 type SeedOn = (event: 'state.get', hook: (_: unknown, e: { key: string }, next: (e: unknown) => unknown) => unknown) => void
 const seed = (on: SeedOn, stored: unknown) =>
-  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-7', value: stored }, version: 1 } } : next(e)))
+  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-8', value: stored }, version: 1 } } : next(e)))
 
 test('approvals stored earlier draw the allow suggestion and the time you answered in', async ($, on) => {
   mock.clock(on)
@@ -616,7 +619,7 @@ test('context shows the fixed part by source, merged results and each compaction
   // the per-category row is gone: what fills the context is the fixed part, the results and the compactions
   expect(await lineWith(ui, /messages \d+k/)).toBeUndefined()
   // the fixed part is every used category but the messages, itemized by source; a tool not yet loaded costs nothing
-  expect(await lineWith(ui, /fixed/)).toMatch(/^ fixed 12k {2}skills ecc 4k · mcp chrome 4k · .*▸ {2}$/)
+  expect(await lineWith(ui, /fixed/)).toMatch(/^ fixed 12k {2}skills ecc 4k · mcp chrome 3\.5k · .*▸ {2}$/)
   expect(await lineWith(ui, /\+39k/)).toMatch(/^ ▲ \+39k {2}Read auth\/session\.ts +×3 {2}$/)
   expect((await linesOf(ui)).filter(line => /⇣ compacted \d\d:\d\d {2}168k → 41k/.test(line))).toHaveLength(2)
   expect(await lineWith(ui, /^╰─ ━/)).toMatch(/^╰─ ━+╌+ ─+$/)
@@ -633,7 +636,7 @@ test('the footer draws its instruments only when turned on, most important first
   on('session.measure', () => ({ changed: ['promptCache', 'cost', 'context', 'rateLimits'] }))
   await $.session.measure({
     changed: ['promptCache', 'cost', 'context', 'rateLimits'], context: { window: 200_000, tokens: 124_000, percent: 62 },
-    rateLimits: [{ kind: 'five_hour', percentUsed: 34, resetsAt: '2026-12-08T12:10:00Z' }],
+    rateLimits: [{ kind: 'spend_limit', percentUsed: 34, resetsAt: '2026-12-08T12:10:00Z' }],
     cost: { usd: 1.234 },
     promptCache: { isWarm: true, expiresAt: NOW + 38 * 60_000, ttl: '1h' },
   } as never)
@@ -642,7 +645,8 @@ test('the footer draws its instruments only when turned on, most important first
     props: { text: null, isManaged: false, isWorking: false, maxRows: 5, columns: 234 },
   } as never)
   const texts = (await footer.findAll({ type: 'Text' })).map(found => found.text ?? '')
-  const boxes = ['ctx ━━━━━━━╌╌╌╌╌ 62% 124k', 'cache ● 38m', '~$1.23', '5h ━━━╌╌╌╌╌ 34% used · resets 2h10m']
+  // a gateway's spend window: dollars stay, and the window reads like the others
+  const boxes = ['ctx ━━━━━━━╌╌╌╌╌ 62% 124k', 'cache ● 38m', '~$1.23', 'spend ━━━╌╌╌╌╌ 34% used · resets 2h10m']
   expect(boxes.map(box => texts.indexOf(box))).toEqual([...boxes.map(box => texts.indexOf(box))].sort((x, y) => x - y))
   for (const box of boxes) expect(texts).toContain(box)
   await footer.unmount()
@@ -855,7 +859,7 @@ test('hook runs get a group in their turn, and a compaction a row; work done ahe
   await ui.press({ key: 'turn:1' })
   expect(await lineWith(ui, /hooks \(/)).toMatch(/hooks \(2 runs · 0\.4s\)/)
   await ui.press({ key: 'turn:1/hooks' })
-  expect(await lineWith(ui, /UserPromptSubmit/)).toMatch(/ UserPromptSubmit {2}1× {2}\+1k chars +0\.4s {2}$/)
+  expect(await lineWith(ui, /UserPromptSubmit/)).toMatch(/ UserPromptSubmit {2}1× {2}\+1\.2k chars +0\.4s {2}$/)
   expect(await lineWith(ui, /Stop {2}/)).toMatch(/ Stop {2}1× {2}blocked 1× +0\.0s {2}$/)
   expect(await lineWith(ui, /SubagentStart/)).toBeUndefined()
   await ui.unmount()
@@ -913,6 +917,89 @@ test('pure helpers: churn tells ranges and edits apart, sources sum by origin, t
   // a prompt that shrank was compacted: one growth is not a trend
   expect(requestsUntilCompaction(session([150_000, 40_000, 50_000], 170_000))).toBeUndefined()
   expect(requestsUntilCompaction(session([100_000, 110_000, 120_000]))).toBeUndefined()
+})
+
+test('billing: windows mean a plan for good, none after a response mean an API key', () => {
+  expect(billingOf('unknown', [{ kind: 'five_hour' }], false)).toBe('plan')
+  expect(billingOf('unknown', [{ kind: 'seven_day' }], true)).toBe('plan')
+  expect(billingOf('plan', [], true)).toBe('plan')
+  expect(billingOf('unknown', [], false)).toBe('unknown')
+  expect(billingOf('unknown', [], true)).toBe('api')
+  expect(billingOf('unknown', [{ kind: 'spend_limit' }], true)).toBe('gateway')
+  expect(spendText('api', 0.31, 1, 1)).toBe('~$0.31')
+  expect(spendText('gateway', undefined, 1, 1)).toBe('?')
+  expect(spendText('plan', 0.31, 412_000, 3_100)).toBe('412k in · 3.1k out')
+  expect(spendText('unknown', 0.31, 412_000, 3_100)).toBe('')
+  expect(listPriceDetail(0.31)).toBe('≈$0.31 at API list price, not billed')
+  expect(listPriceDetail(undefined)).toBe('?')
+})
+
+const PLAN_WINDOWS = [
+  { kind: 'five_hour', percentUsed: 34, resetsAt: '2026-12-08T12:10:00Z' },
+  { kind: 'seven_day', percentUsed: 61, resetsAt: '2026-12-10T10:00:00Z' },
+]
+
+// Two turns of one request each on a plan, priced by the engine at list price: 0.31 a request.
+async function planSession($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], beforeFirstTurn = false) {
+  mock.clock(on, { now: Date.parse('2026-12-08T10:00:00Z') })
+  let spent = 0
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: 'ok' }))
+  on('session.measure', () => ({ changed: ['cost', 'rateLimits'] }))
+  on('agent.list', () => ({ value: [] }))
+  on('session.usage', () => ({ value: { startedAt: 0, rateLimits: PLAN_WINDOWS, context: { window: 200_000 }, cost: { usd: spent } } as never }))
+  on('turn.step', async function* (_, e) {
+    yield { kind: 'text', index: 0, text: 'ok' }
+    spent += 0.31
+    return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: usage(1_000, 3_100, 400_000, 11_000) }
+  })
+  const measure = () => $.session.measure({ changed: ['cost', 'rateLimits'], context: { window: 200_000 }, rateLimits: PLAN_WINDOWS, cost: { usd: spent } } as never)
+  const step = async (turnId: string) => {
+    const stream = $.turn.step({ turnId, index: 0, model: 'claude-opus-5-5', messageCount: 1 })
+    while (!(await stream.next()).done) {}
+  }
+  await measure()
+  // a request before any turn this mod saw: it lands in earlier
+  if (beforeFirstTurn) await step('t0')
+  for (const turnId of ['t1', 't2']) {
+    await $.turn.start({ text: `work ${turnId}`, turnId })
+    await step(turnId)
+    await $.turn.complete({ turnId, answer: 'ok', durationMs: 1, reason: 'answer' } as never)
+    await measure()
+  }
+}
+
+test('a plan session never draws ~$ in the pane or the footer, and turns read in and out tokens', { options: { footer: true } }, async ($, on) => {
+  await planSession($, on)
+  const ui = await $.ui.mount(pane())
+  expect(await lineWith(ui, /work t2/)).toMatch(/ 412k in · 3\.1k out {2}$/)
+  expect(await lineWith(ui, /^╭─ Turns/)).toMatch(/ 2 turns ──$/)
+  await ui.press({ key: 'turn:2' })
+  await ui.press({ key: 'turn:2/requests' })
+  // the row carries what went in; out is on the row already
+  expect(await lineWith(ui, /main req 2/)).toMatch(/ 3\.1k out .* 412k in {2}$/)
+  await ui.press({ key: 'turn:2/requests/main:t2:0' })
+  expect(await lineWith(ui, /└ cost/)).toMatch(/└ cost {5}≈\$0\.31 at API list price, not billed/)
+  for (const line of await linesOf(ui)) expect(line).not.toMatch(/~\$/)
+  await ui.unmount()
+
+  const footer = await $.ui.mount({
+    plugin: 'loopscope', component: 'StatusLine', requestId: 'status', surface: 'terminal',
+    props: { text: null, isManaged: false, isWorking: false, maxRows: 5, columns: 234 },
+  } as never)
+  const texts = (await footer.findAll({ type: 'Text' })).map(found => found.text ?? '')
+  expect(texts).toContain('5h ━━━╌╌╌╌╌ 34% used · resets 2h10m')
+  for (const text of texts) expect(text).not.toMatch(/~\$/)
+  await footer.unmount()
+})
+
+test('on a plan with the footer off, the Turns header shows the windows and earlier is in tokens', async ($, on) => {
+  await planSession($, on, true)
+  const ui = await $.ui.mount(pane())
+  expect(await lineWith(ui, /^╭─ Turns/)).toMatch(/ 5h 34% · 7d 61% ──$/)
+  expect(await lineWith(ui, /earlier/)).toMatch(/earlier +412k in · 3\.1k out {2}$/)
+  for (const line of await linesOf(ui)) expect(line).not.toMatch(/~\$/)
+  await ui.unmount()
 })
 
 test('each turn has its spend and the session total adds up, with earlier for spend before the first turn', async ($, on) => {

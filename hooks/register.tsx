@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionContextBreakdown, TurnStepChunk } from 'claude-code'
 
 import type {
-  Activity, AgentRow, CacheState, Compaction, ContextState, Friction, HookCost, LiveStep, LoopTotals, Permission, Phase,
+  Activity, AgentRow, Billing, CacheState, Compaction, ContextState, Friction, HookCost, LiveStep, LoopTotals, Permission, Phase,
   StepRow, ToolRow, Totals, TurnRow,
 } from '../types'
 
@@ -61,11 +61,11 @@ const NO_TOTALS: Totals = {
 }
 const NO_FRICTION: Friction = { waitedOnPersonMs: 0, ranMs: 0, approvals: {} }
 const EMPTY: Activity = {
-  turn: 0, reqCounts: {}, live: [], steps: [], tools: [], agents: [], main: NO_TOTALS, loops: [], rateLimits: [], friction: NO_FRICTION,
+  turn: 0, billing: 'unknown', reqCounts: {}, live: [], steps: [], tools: [], agents: [], main: NO_TOTALS, loops: [], rateLimits: [], friction: NO_FRICTION,
   compactions: [], hooks: [], turns: [],
 }
 // Change the tag when Activity's fields change: an old stored value is declined.
-const activity = atom({ plugin: 'loopscope', key: 'activity' } as const, EMPTY, { shape: 'activity-7' })
+const activity = atom({ plugin: 'loopscope', key: 'activity' } as const, EMPTY, { shape: 'activity-8' })
 const tick = atom({ plugin: 'loopscope', key: 'tick' } as const, 0)
 const expanded = atom({ plugin: 'loopscope', key: 'expanded' } as const, '')
 const chatRefusal = atom({ plugin: 'loopscope', key: 'chatRefusal' } as const, '')
@@ -624,7 +624,8 @@ async function refreshCategories($: EngineInterface) {
 // ── text ────────────────────────────────────────────────────────────────────
 
 export const k = (n: number) =>
-  n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : `${n}`
+  n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e4 ? `${Math.round(n / 1e3)}k`
+  : n >= 1e3 ? `${(n / 1e3).toFixed(1).replace(/\.0$/, '')}k` : `${n}`
 export const secs = (ms: number) =>
   ms < 10_000 ? `${(ms / 1000).toFixed(1)}s`
   : ms < 60_000 ? `${Math.round(ms / 1000)}s`
@@ -637,6 +638,33 @@ const span = (ms: number) =>
   : '<1m'
 const usd = (n: number) =>
   n > 0 && n < 0.0005 ? '<$0.001' : `~$${n >= 10 ? n.toFixed(1) : n >= 0.1 || n === 0 ? n.toFixed(2) : n.toFixed(3)}`
+
+/**
+ * How the session is paid for. Plan windows mean a subscription, for the rest of the session: a later empty reading
+ * cannot bring dollars back. A spend window alone means a gateway; no window once a response is in, an API key.
+ */
+export function billingOf(previous: Billing, rateLimits: readonly { kind: string }[], hasResponded: boolean): Billing {
+  if (previous === 'plan') return 'plan'
+  const kinds = new Set(rateLimits.map(limit => limit.kind))
+  if (kinds.has('five_hour') || kinds.has('seven_day')) return 'plan'
+  if (kinds.has('spend_limit')) return 'gateway'
+  return rateLimits.length === 0 && hasResponded ? 'api' : previous
+}
+
+/** A spend in the unit the session is billed in: dollars with a key, tokens on a plan, nothing until that is known. */
+export function spendText(billing: Billing, usdAmount: number | undefined, tokensIn: number, tokensOut: number): string {
+  if (billing === 'plan') return `${k(tokensIn)} in · ${k(tokensOut)} out`
+  if (billing === 'unknown') return ''
+  return usdAmount === undefined ? '?' : usd(usdAmount)
+}
+
+/** On a plan, the engine's dollar estimate is no charge: said so wherever it shows. */
+export const listPriceDetail = (usdAmount: number | undefined) =>
+  usdAmount === undefined ? '?' : `${usd(usdAmount).replace(/^~/, '≈')} at API list price, not billed`
+
+const isBilledInDollars = (billing: Billing) => billing === 'api' || billing === 'gateway'
+const tokensIn = (s: { input: number, cacheRead: number, cacheWrite: number }) => s.input + s.cacheRead + s.cacheWrite
+
 const firstSentence = (text: string) => (text.split(/(?<=\.)\s/)[0] ?? text).replace(/\s+/g, ' ')
 const shortModel = (model: string) => model.replace(/^claude-/, '').replace(/-\d{8}$/, '')
 const pct = (part: number, whole: number) => (whole > 0 ? Math.round((part / whole) * 100) : 0)
@@ -924,13 +952,19 @@ function nowSection(v: View): Section | undefined {
   }
 
   const stuck: Row[] = v.stalls.slice(0, 2).map((stall, i) => {
-    const since = a.steps.filter(s => s.agentId === stall.agentId && s.startedAt >= stall.firstAt && s.costUsd !== undefined)
+    const since = a.steps.filter(s => s.agentId === stall.agentId && s.startedAt >= stall.firstAt)
+    const spent = since.length === 0 ? '' : spendText(
+      a.billing,
+      since.some(s => s.costUsd === undefined) ? undefined : since.reduce((n, s) => n + s.costUsd!, 0),
+      since.reduce((n, s) => n + tokensIn(s), 0),
+      since.reduce((n, s) => n + s.output, 0),
+    )
     return {
       key: `stall:${i}`,
       line: [seg('▲ stuck', warning), seg(`  ${v.who(stall.agentId)}  `), seg(`${stall.tool} ${stall.summary}`)],
       right: [
         seg(`×${stall.count}`, warning),
-        ...(since.length > 0 ? [dim(`  ${usd(since.reduce((n, s) => n + s.costUsd!, 0))}`)] : []),
+        ...(spent === '' ? [] : [dim(`  ${spent}`)]),
         seg(`  ${secs(now - stall.firstAt)}`),
       ],
       details: [
@@ -1187,13 +1221,14 @@ function requestItem(v: View, s: StepRow, key: string): Row {
       s.stop === NO_RESPONSE ? seg('  ✗ no response', warning)
       : seg(`${s.ttftMs === undefined ? '' : `  ttft ${secs(s.ttftMs)}`}  ${k(s.output)} out${rate === undefined ? '' : `  ${rate} t/s`}`),
     ],
-    right: s.costUsd === undefined ? [] : [dim(usd(s.costUsd))],
+    // On a plan out is on the row already: the right side says what went in.
+    right: v.a.billing === 'plan' ? [dim(`${k(prompt)} in`)] : isBilledInDollars(v.a.billing) ? [dim(s.costUsd === undefined ? '?' : usd(s.costUsd))] : [],
     notes,
     details: [
       detail('took', `${secs(s.durationMs)}${s.ttftMs === undefined ? '' : ` · ttft ${secs(s.ttftMs)}`}${rate === undefined ? '' : ` · ${rate} t/s`}`),
       detail('prompt', `${k(prompt)} · new ${k(s.input)} · read ${k(s.cacheRead)} · wrote ${k(s.cacheWrite)}`),
       detail('output', `${k(s.output)} · stop ${s.stop}${s.effort ? ` · effort ${s.effort}` : ''}`),
-      ...(s.costUsd === undefined ? [] : [detail('cost', usd(s.costUsd))]),
+      ...(s.costUsd === undefined ? [] : [detail('cost', v.a.billing === 'plan' ? listPriceDetail(s.costUsd) : usd(s.costUsd))]),
     ],
   }
 }
@@ -1225,13 +1260,14 @@ function agentItem(v: View, ag: AgentRow, key: string): Row {
       seg(ag.description, { dim: ag.status !== 'run' }),
     ],
     right: [
-      ...(ag.costUsd === undefined ? [] : [dim(`${usd(ag.costUsd)}  `)]),
+      ...(ag.costUsd === undefined || !isBilledInDollars(v.a.billing) ? [] : [dim(`${usd(ag.costUsd)}  `)]),
       seg(secs(ag.durationMs ?? v.now - ag.startedAt), { dim: ag.status !== 'run' }),
     ],
     details: [
       detail('model', `${ag.model ? shortModel(ag.model) : '?'}${ag.isBackground ? ' · background' : ''}`),
       spent && detail('requests', `${spent.requests} · out ${k(spent.output)} · prompt ${k(prompt)} (${pct(spent.cacheRead, prompt)}% cached)`),
       spent && spent.tools > 0 && detail('tools', `${spent.tools}${spent.toolErrors > 0 ? `, ${spent.toolErrors} failed` : ''}`),
+      v.a.billing === 'plan' && ag.costUsd !== undefined && detail('cost', listPriceDetail(ag.costUsd)),
       ag.briefChars !== undefined && detail('handoff', `brief ${k(ag.briefChars)} chars${ag.reportChars === undefined ? '' : ` · report ${k(ag.reportChars)} chars`}`),
       detail('status', ag.status),
     ].filter((line): line is Line => Array.isArray(line)),
@@ -1247,6 +1283,8 @@ const hookItem = (h: HookCost): Row => ({
   ],
   right: [seg(secs(h.ms))],
 })
+
+const withGap = (text: string) => (text === '' ? [] : [seg(`  ${text}`)])
 
 const isOnPath = (key: string, open: string) => open === key || open.startsWith(`${key}/`)
 
@@ -1343,18 +1381,29 @@ function turnsSection(v: View, room: number): Section {
       key,
       opens: true,
       line: [seg(isLive ? '▶ ' : '  ', { color: 'warning' }), seg(`${t.turn}  `), seg(t.title, { dim: !isLive })],
-      right: [...end, dim(`${secs(t.durationMs ?? now - t.startedAt)}  `), seg(spent === undefined ? '?' : usd(spent))],
+      right: [...end, dim(secs(t.durationMs ?? now - t.startedAt)), ...withGap(spendText(a.billing, spent, t.tokensIn, t.tokensOut))],
     })
     if (isOnPath(key, open)) {
       rows.push(...turnChildren(v, t))
       block = [start, rows.length]
     }
   }
-  // Spend before the oldest turn listed: turns this mod never saw, or past the ones kept.
-  const earlier = a.turns[0]?.startCostUsd
-  if (earlier !== undefined && earlier >= 0.0005) rows.push({ line: [dim(`${GROUP}earlier`)], right: [seg(usd(earlier))] })
+  // Spend before the oldest turn listed: turns this mod never saw, or past the ones kept. In dollars, from where the
+  // engine's estimate stood; in tokens, what the loops counted beyond the listed turns.
+  const earlierUsd = a.turns[0]?.startCostUsd
+  const counted = [a.main, ...a.loops].reduce((n, l) => ({ in: n.in + tokensIn(l), out: n.out + l.output }), { in: 0, out: 0 })
+  const listed = a.turns.reduce((n, t) => ({ in: n.in + t.tokensIn, out: n.out + t.tokensOut }), { in: 0, out: 0 })
+  const earlier = a.billing === 'plan'
+    ? (counted.in > listed.in || counted.out > listed.out ? spendText('plan', undefined, counted.in - listed.in, counted.out - listed.out) : '')
+    : earlierUsd !== undefined && earlierUsd >= 0.0005 ? spendText(a.billing, earlierUsd, 0, 0) : ''
+  if (earlier !== '') rows.push({ line: [dim(`${GROUP}earlier`)], right: [seg(earlier)] })
   if (rows.length === 0) rows.push({ line: [dim('no turns yet')] })
-  const head = v.isFooterOn ? [seg(`${a.turn} turns`)] : a.sessionCostUsd === undefined ? [] : [dim('session '), seg(usd(a.sessionCostUsd))]
+  const windows = a.rateLimits.filter(limit => limit.kind !== 'spend_limit')
+    .map(limit => `${RATE_LIMIT_NAMES[limit.kind] ?? limit.kind} ${Math.round(limit.percentUsed)}%`).join(' · ')
+  const head = v.isFooterOn ? [seg(`${a.turn} turns`)]
+    : a.billing === 'plan' ? (windows === '' ? [] : [seg(windows)])
+    : isBilledInDollars(a.billing) && a.sessionCostUsd !== undefined ? [dim('session '), seg(usd(a.sessionCostUsd))]
+    : []
   return { title: 'Turns', topRight: head, ruleRight: head, rows: fitRows(rows, room, open, block) }
 }
 
@@ -1385,7 +1434,7 @@ function footerBoxes(a: Activity, now: number, who: (agentId?: string) => string
       seg(` ${Math.round(context.percent)}%`), ...(context.tokens === undefined ? [] : [dim(` ${k(context.tokens)}`)]),
     ]]),
     ...(cacheBox ? [cacheBox] : []),
-    ...(a.sessionCostUsd === undefined ? [] : [[seg(usd(a.sessionCostUsd))]]),
+    ...(a.sessionCostUsd === undefined || !isBilledInDollars(a.billing) ? [] : [[seg(usd(a.sessionCostUsd))]]),
     ...limits,
   ]
 }
@@ -1477,6 +1526,8 @@ export const register: Register = (on, options) => {
         // What fills it is kept until the next breakdown.
         context: { ...a.context, ...context },
         rateLimits,
+        // A positive estimate is a response billed already: a resumed session with a key is known at once.
+        billing: billingOf(a.billing, rateLimits, a.steps.length > 0 || (e.cost?.usd ?? 0) > 0),
         sessionCostUsd: e.cost?.usd ?? a.sessionCostUsd,
       }))
       if (e.changed.includes('context')) void quiet(refreshCategories($))
