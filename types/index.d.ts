@@ -69,6 +69,8 @@ export type Permission = {
 }
 
 export type ToolRow = {
+  /** Its wait on a person was timed exactly by the session's waiting state: the call's own figure is not added again. */
+  isWaitCounted?: boolean
   id: string
   tool: string
   summary: string
@@ -208,6 +210,10 @@ export type Friction = {
 /** A main-thread turn: the live one has no duration yet. */
 export type TurnRow = {
   turn: number
+  /** Who stopped it, from the engine's Interrupt: a person, another session's Claude, or Claude Code itself. */
+  stoppedBy?: 'user' | 'session' | 'system'
+  /** What stopped it: a stop, a denied permission, a rewind, or anything else. */
+  stopReason?: 'stop' | 'permission_denied' | 'rewind' | 'other'
   /** The prompt's first line. */
   title: string
   startedAt: number
@@ -238,6 +244,10 @@ export type Activity = {
   /** The last main turn begun; 0 before any. */
   turn: number
   billing: Billing
+  /** The notifications sent, by key: each is sent once. The last 50 are kept. */
+  notified: string[]
+  /** Since when the session has waited on a person's answer to a permission prompt; absent while it does not. */
+  waiting?: { since: number }
   /** Requests begun so far by each agent (`main` for the main thread). */
   reqCounts: Record<string, number>
   live: LiveStep[]

@@ -1,7 +1,7 @@
 import type { AgentInfo, TurnUsage } from 'claude-code'
 import { expect, mock, test, type TestBody } from 'claude-code/testing'
 
-import { addFriction, agentRowLabel, billingOf, cells, contextSources, findChurn, findStalls, hashCall, listPriceDetail, parentPath, requestsUntilCompaction, spendText, suggestRule, turnTitle, wrap } from '../hooks/register'
+import { addFriction, agentRowLabel, billingOf, overLimit, cells, contextSources, findChurn, findStalls, hashCall, listPriceDetail, parentPath, requestsUntilCompaction, spendText, suggestRule, turnTitle, wrap } from '../hooks/register'
 import type { Activity } from '../types'
 
 const WIDTH = 60
@@ -478,6 +478,9 @@ test('only approvals by a person count as time waited on you and toward a sugges
   expect(addFriction(friction, asked('person', 'ask'), 10_000).approvals).toEqual({ 'Bash(npm test:*)': 4 })
   // a call that never ran adds nothing
   expect(addFriction(friction, { ...asked('person'), ranAt: undefined }, 10_000)).toBe(friction)
+  // a wait the session's waiting state timed already is not added again; the approval still counts toward the rule
+  expect(addFriction(friction, { ...asked('person'), isWaitCounted: true }, 10_000))
+    .toEqual({ waitedOnPersonMs: 24_000, ranMs: 8000, approvals: { 'Bash(npm test:*)': 4 } })
 })
 
 test('a loop repeating one failing call is stuck in Now and in the band, until the turn ends', async ($, on) => {
@@ -531,14 +534,14 @@ test('a loop repeating one identical call is flagged, a command that sleeps to p
 })
 
 const storedActivity = (tools: unknown[], turns: unknown[] = []) => ({
-  turn: turns.length, billing: 'unknown', reqCounts: {}, live: [], steps: [], agents: [], loops: [], rateLimits: [], compactions: [], hooks: [], turns,
+  turn: turns.length, billing: 'unknown', notified: [], reqCounts: {}, live: [], steps: [], agents: [], loops: [], rateLimits: [], compactions: [], hooks: [], turns,
   main: { requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, tools: 3, toolErrors: 0, lastPromptTokens: 0, lastOutputTokens: 0 },
   tools,
   friction: { waitedOnPersonMs: 24_000, ranMs: 6000, approvals: { 'Bash(npm test:*)': 3, 'Bash(ls)': 1 } },
 })
 type SeedOn = (event: 'state.get', hook: (_: unknown, e: { key: string }, next: (e: unknown) => unknown) => unknown) => void
 const seed = (on: SeedOn, stored: unknown) =>
-  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-8', value: stored }, version: 1 } } : next(e)))
+  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-9', value: stored }, version: 1 } } : next(e)))
 
 test('approvals stored earlier draw the allow suggestion and the time you answered in', async ($, on) => {
   mock.clock(on)
@@ -1084,6 +1087,179 @@ test('an agent the engine draws no row for is listed live in Now', async ($, on)
   seed(on as never, agentSeed('api', false))
   const ui = await $.ui.mount(pane())
   expect(await lineWith(ui, /⟳ Explore/)).toMatch(/⟳ Explore {2}calling Bash npm test/)
+  await ui.unmount()
+})
+
+test('a permission prompt shows as waiting on you in Now, and its exact wait counts once', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('session.state', (_, e) => ({ status: e.status }))
+  on('tool.check', () => ({ decision: 'ask', reason: 'Bash needs approval' }))
+  on('classic.PostToolUse', () => ({}))
+  await $.turn.start({ text: 'clean', turnId: 't1' })
+  // the engine's check answers ask on a call a person can answer, then the session waits on the prompt
+  await $.tool.check({ tool: 'Bash', input: { command: 'rm -rf build' }, tool_use_id: 'tu-rm', approver: 'person' } as never)
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  await clock.advance(47_000)
+  const waiting = await $.ui.mount(pane())
+  expect(await lineWith(waiting, /◷/)).toMatch(/◷ waiting on you +Bash rm -rf build +47s {2}$/)
+  await waiting.unmount()
+  // the person says yes; the call runs a second
+  await $.session.state({ status: 'busy' })
+  await clock.advance(1000)
+  await $.classic.PostToolUse({ tool_name: 'Bash', tool_input: { command: 'rm -rf build' }, tool_use_id: 'tu-rm', duration_ms: 1000, tool_response: '' } as never)
+  const answered = await $.ui.mount(pane())
+  expect(await lineWith(answered, /◷/)).toBeUndefined()
+  expect(await lineWith(answered, /you answered in/)).toMatch(/you answered in 47s/)
+  await answered.press({ key: 'turn:1' })
+  expect(await lineWith(answered, /model .* · you /)).toMatch(/ · you 47s · /)
+  await answered.unmount()
+})
+
+test('a wait with no open ask still shows, and a dialog is not a wait on a permission', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('session.state', (_, e) => ({ status: e.status }))
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  await clock.advance(5000)
+  const dialog = await $.ui.mount(pane())
+  expect(await lineWith(dialog, /◷/)).toBeUndefined()
+  await dialog.unmount()
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  await clock.advance(12_000)
+  const ui = await $.ui.mount(pane())
+  expect(await lineWith(ui, /◷/)).toMatch(/◷ waiting on you +12s {2}$/)
+  await ui.unmount()
+})
+
+test('an interrupt marks the turn with who stopped it', async ($, on) => {
+  mock.clock(on)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: '' }))
+  on('classic.Interrupt', () => ({}))
+  const stops = [
+    { source: 'user', reason: 'stop' }, { source: 'system', reason: 'stop' }, { source: 'session', reason: 'other' },
+    { source: 'user', reason: 'rewind' }, { source: 'system', reason: 'permission_denied' },
+  ]
+  for (const [i, stop] of stops.entries()) {
+    await $.turn.start({ text: `turn ${i + 1}`, turnId: `t${i}` })
+    await $.classic.Interrupt({ ...stop, via: 'terminal' } as never)
+    await $.turn.complete({ turnId: `t${i}`, answer: '', durationMs: 1, reason: 'aborted' } as never)
+  }
+  // a stop no interrupt explained
+  await $.turn.start({ text: 'turn 6', turnId: 't5' })
+  await $.turn.complete({ turnId: 't5', answer: '', durationMs: 1, reason: 'aborted' } as never)
+  const ui = await $.ui.mount(pane())
+  expect(await lineWith(ui, / 1 {2}turn 1 /)).toMatch(/■ you stopped it/)
+  expect(await lineWith(ui, / 2 {2}turn 2 /)).toMatch(/■ Claude Code stopped it/)
+  expect(await lineWith(ui, / 3 {2}turn 3 /)).toMatch(/■ another session stopped it/)
+  expect(await lineWith(ui, / 4 {2}turn 4 /)).toMatch(/↶ rewind/)
+  expect(await lineWith(ui, / 5 {2}turn 5 /)).toMatch(/⊘ permission denied/)
+  expect(await lineWith(ui, / 6 {2}turn 6 /)).toMatch(/■ stopped/)
+  await ui.unmount()
+})
+
+// A session with a key: four failed `npm test` in a row on the main thread, then an Explore agent at ~$0.60.
+async function stuckAndOverLimit($: Parameters<TestBody>[0], on: Parameters<TestBody>[1]) {
+  mock.clock(on)
+  const stateOf = watchState(on as never)
+  const sent: string[] = []
+  on('ui.notify', (_, e) => {
+    sent.push(e.text)
+    return { value: { isSent: true, channel: 'terminal_bell' } as const }
+  })
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: 'ok' }))
+  on('tool.call', () => ({ result: {} }))
+  on('classic.PostToolUse', () => ({}))
+  on('classic.PostToolUseFailure', () => ({}))
+  on('session.measure', () => ({ changed: ['cost'] }))
+  on('agent.spawn', () => ({ model: 'claude-sonnet-5-5', agentId: 'agent-aaaa' }))
+  on('agent.list', () => ({
+    value: [{ id: 'agent-aaaa', taskStatus: 'running', cost: { usd: 0.6 }, hasRow: true, tokenCount: 40_000 }] as unknown as AgentInfo[],
+  }))
+  await $.session.measure({ changed: ['cost'], context: { window: 200_000 }, rateLimits: [], cost: { usd: 1 } } as never)
+  await $.turn.start({ text: 'fix the tests', turnId: 't1' })
+  for (let i = 0; i < 4; i += 1) await callTool($, { tool: 'Bash', command: 'npm test' }, { error: 'exit 1' })
+  const stuckSent = sent.filter(text => /is stuck/.test(text))
+  await $.agent.spawn({ tool_use_id: 'tu-a', prompt: 'look', description: 'map the auth flow', subagentType: 'Explore', parentModel: 'claude-opus-5-5', background: true, fork: false } as never)
+  // the turn's end asks the engine for its agents: the agent's ledger is read there
+  await $.turn.complete({ turnId: 't1', answer: 'ok', durationMs: 1, reason: 'answer' } as never)
+  return { sent, stuckSent, stateOf }
+}
+
+test('a stuck loop and an agent over its limit each notify once', { options: { notify: true, agentLimitUsd: 0.5 } }, async ($, on) => {
+  const { sent, stuckSent, stateOf } = await stuckAndOverLimit($, on)
+  // sent when it got stuck, at the third; the fourth sends nothing more
+  expect(stuckSent).toEqual(['main is stuck: Bash npm test ×3'])
+  const ui = await $.ui.mount(pane())
+  expect(sent.filter(text => /passed its limit/.test(text))).toEqual(['Explore passed its limit: ~$0.60'])
+  expect(sent).toHaveLength(2)
+  expect(await lineWith(ui, /over limit/)).toMatch(/▲ Explore over limit {2}map the auth flow +~\$0\.60 {2}$/)
+  await ui.unmount()
+  expect(agentRowLabel(stateOf(), 'agent-aaaa', 'map the auth flow', { usd: 0.5, tokens: 0 })).toBe('map the auth flow · ▲ over limit · ~$0.60')
+})
+
+test('notifications stay off when the option is off', { options: { notify: false, agentLimitUsd: 0.5 } }, async ($, on) => {
+  const { sent } = await stuckAndOverLimit($, on)
+  const ui = await $.ui.mount(pane())
+  expect(sent).toEqual([])
+  // the mark in Now does not depend on notifications
+  expect(await lineWith(ui, /over limit/)).toBeDefined()
+  await ui.unmount()
+})
+
+test('over limit: tokens on a plan, dollars with a key, nothing while billing is unknown or the limit is 0', () => {
+  const ag = { toolUseId: 'tu', agentId: 'a', type: 'Explore', description: '', isBackground: false, turn: 1, startedAt: 0, status: 'run' as const, costUsd: 0.6, tokens: 40_000 }
+  const limits = { usd: 0.5, tokens: 30_000 }
+  const with_ = (billing: string) => ({ billing }) as never
+  expect(overLimit(with_('api'), ag, limits)).toBe(true)
+  expect(overLimit(with_('gateway'), { ...ag, costUsd: 0.4 }, limits)).toBe(false)
+  expect(overLimit(with_('plan'), ag, limits)).toBe(true)
+  expect(overLimit(with_('plan'), ag, { ...limits, tokens: 0 })).toBe(false)
+  expect(overLimit(with_('unknown'), ag, limits)).toBe(false)
+})
+
+test('pressing a stuck subagent opens its transcript, and a refusal is shown', async ($, on) => {
+  mock.clock(on)
+  const viewed: unknown[] = []
+  on('ui.view', (_, e) => {
+    viewed.push(e)
+    return { value: { deny: 'no agent under that id' } }
+  })
+  const failed = [0, 1, 2].map(i => ({ id: `tu-${i}`, tool: 'Bash', summary: 'npm test', callHash: 'h', turn: 1, startedAt: i, status: 'err', error: 'exit 1', agentId: 'a1' }))
+  seed(on as never, agentSeed('api', true, failed))
+  const ui = await $.ui.mount(pane())
+  await ui.press({ key: 'stall:0' })
+  expect(viewed).toEqual([{ agentId: 'a1' }])
+  expect(await lineWith(ui, /chat/)).toMatch(/└ chat {5}not moved: no agent under that id/)
+  // a second press closes the row and asks nothing
+  await ui.press({ key: 'stall:0' })
+  expect(viewed).toHaveLength(1)
+  // the agent's row in its turn opens the same transcript
+  await ui.press({ key: 'turn:1' })
+  await ui.press({ key: 'turn:1/agents' })
+  await ui.press({ key: 'turn:1/agents/tu-a1' })
+  expect(viewed).toEqual([{ agentId: 'a1' }, { agentId: 'a1' }])
+  await ui.unmount()
+})
+
+test('an agent Claude Code draws no row for has no transcript to open', async ($, on) => {
+  mock.clock(on)
+  const viewed: unknown[] = []
+  on('ui.view', (_, e) => {
+    viewed.push(e)
+    return { value: {} }
+  })
+  seed(on as never, agentSeed('api', false))
+  const ui = await $.ui.mount(pane())
+  await ui.press({ key: 'turn:1' })
+  await ui.press({ key: 'turn:1/agents' })
+  await ui.press({ key: 'turn:1/agents/tu-a1' })
+  expect(viewed).toEqual([])
+  // the row still opens its details
+  expect(await lineWith(ui, /├ model/)).toBeDefined()
   await ui.unmount()
 })
 

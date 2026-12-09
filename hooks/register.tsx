@@ -61,11 +61,11 @@ const NO_TOTALS: Totals = {
 }
 const NO_FRICTION: Friction = { waitedOnPersonMs: 0, ranMs: 0, approvals: {} }
 const EMPTY: Activity = {
-  turn: 0, billing: 'unknown', reqCounts: {}, live: [], steps: [], tools: [], agents: [], main: NO_TOTALS, loops: [], rateLimits: [], friction: NO_FRICTION,
+  turn: 0, billing: 'unknown', notified: [], reqCounts: {}, live: [], steps: [], tools: [], agents: [], main: NO_TOTALS, loops: [], rateLimits: [], friction: NO_FRICTION,
   compactions: [], hooks: [], turns: [],
 }
 // Change the tag when Activity's fields change: an old stored value is declined.
-const activity = atom({ plugin: 'loopscope', key: 'activity' } as const, EMPTY, { shape: 'activity-8' })
+const activity = atom({ plugin: 'loopscope', key: 'activity' } as const, EMPTY, { shape: 'activity-9' })
 const tick = atom({ plugin: 'loopscope', key: 'tick' } as const, 0)
 const expanded = atom({ plugin: 'loopscope', key: 'expanded' } as const, '')
 const chatRefusal = atom({ plugin: 'loopscope', key: 'chatRefusal' } as const, '')
@@ -399,7 +399,7 @@ export function addFriction(f: Friction, t: ToolRow, durationMs: number): Fricti
   const isPerson = isPersonApproval(t)
   const rule = isPerson ? t.suggestedRule : undefined
   return {
-    waitedOnPersonMs: f.waitedOnPersonMs + (isPerson ? waitedMs : 0),
+    waitedOnPersonMs: f.waitedOnPersonMs + (isPerson && !t.isWaitCounted ? waitedMs : 0),
     ranMs: f.ranMs + Math.max(0, durationMs - waitedMs),
     approvals: rule === undefined ? f.approvals : { ...f.approvals, [rule]: (f.approvals[rule] ?? 0) + 1 },
   }
@@ -455,8 +455,31 @@ function endTool(a: Activity, id: string, now: number, end: ToolEnd): Activity {
   return withTurn(ended, before.turn, t => ({
     ...t,
     toolsMs: t.toolsMs + Math.max(0, durationMs - waitedMs),
-    youMs: t.youMs + (isPersonApproval(done) ? waitedMs : 0),
+    youMs: t.youMs + (isPersonApproval(done) && !done.isWaitCounted ? waitedMs : 0),
   }))
+}
+
+// The call a permission prompt is about: the newest one asked and not yet answered.
+const openAsk = (a: Activity) =>
+  a.tools.filter(t => t.status === 'run' && t.permission?.decision === 'ask' && t.ranAt === undefined).pop()
+
+/**
+ * The session waits on a permission prompt, or stops waiting: the wait, timed exactly, goes to the person's total and,
+ * for a main-thread call, to the running turn's `you`; the call is marked so its own figure is not added again.
+ */
+function trackWaiting(a: Activity, isPermissionWait: boolean, now: number): Activity {
+  if (isPermissionWait) return a.waiting === undefined ? { ...a, waiting: { since: now } } : a
+  if (a.waiting === undefined) return a
+  const waitedMs = Math.max(0, now - a.waiting.since)
+  const asked = openAsk(a)
+  const marked = asked === undefined ? a : changeTool(a, asked.id, t => ({ ...t, isWaitCounted: true }))
+  const counted: Activity = {
+    ...marked,
+    waiting: undefined,
+    friction: { ...marked.friction, waitedOnPersonMs: marked.friction.waitedOnPersonMs + waitedMs },
+  }
+  const turn = runningTurn(counted)
+  return turn !== undefined && asked?.agentId === undefined ? withTurn(counted, turn.turn, t => ({ ...t, youMs: t.youMs + waitedMs })) : counted
 }
 
 // A loop asks the model again, or ends its turn, only once its calls are back: one still open then ended unheard
@@ -478,6 +501,7 @@ type ClassicEvent = {
   duration_ms?: number
   error?: unknown
   reason?: string
+  source?: string
 }
 
 const sizeOf = (value: unknown) => (typeof value === 'string' ? value : JSON.stringify(value) ?? '').length
@@ -509,6 +533,14 @@ async function watchHooks<R>($: EngineInterface, e: ClassicEvent, next: (e: neve
         const known = a.tools.some(t => t.id === id) ? a : addCall(a, row)
         return endTool(known, id, now, end)
       })
+      await notifyNew($)
+      startedAt = await $.clock.now()
+    }
+    // An interrupt ends the main conversation's turn: who did it, and why, mark the turn.
+    if (e.hook_event_name === 'Interrupt') {
+      const stoppedBy = e.source as TurnRow['stoppedBy']
+      const stopReason = e.reason as TurnRow['stopReason']
+      await update($, activity, a => withTurn(a, a.turn, t => ({ ...t, stoppedBy, stopReason })))
       startedAt = await $.clock.now()
     }
   } catch {}
@@ -572,6 +604,7 @@ async function refreshAgents($: EngineInterface) {
       }
     }),
   }))
+  await notifyNew($)
 }
 
 // The engine prices no single request. A request's cost is what its loop's share of the session's estimate grew by
@@ -815,6 +848,8 @@ type Row = {
   details?: Line[]
   /** The tool call whose row in the transcript a press of this row brings into view. */
   transcriptId?: string
+  /** The agent whose transcript a press of this row shows in the main view. */
+  viewAgentId?: string
 }
 
 type Section = {
@@ -882,7 +917,7 @@ function toolDetails(t: ToolRow, width: number, chatRefusal = ''): Line[] {
     : t.resultChars !== undefined && detail('result', `${k(t.resultChars)} chars`),
     t.error && detail('error', t.error),
     t.denied && detail('refusal', t.denied),
-    chatRefusal !== '' && detail('chat', `not moved: ${chatRefusal}`),
+    ...chatDetail(chatRefusal),
   ].filter((line): line is Line => Array.isArray(line))
 }
 
@@ -902,6 +937,7 @@ type View = {
   chatRefusal: string
   /** The footer shows the session's glance values: the pane leaves them out. */
   isFooterOn: boolean
+  limits: AgentLimits
 }
 
 // Stalls of loops still at work: the main thread while a turn runs, a subagent while it runs.
@@ -915,8 +951,57 @@ const hasVisibleRow = (ag: AgentRow | undefined) =>
 
 const MAX_ROW_CALL_CHARS = 40
 
+// The engine shows an agent's transcript in the main view only for one its tasks list holds: one with a row.
+const viewableAgent = (ag: AgentRow | undefined) => (ag?.hasRow === true ? ag.agentId : undefined)
+const chatDetail = (chatRefusal: string) => (chatRefusal === '' ? [] : [detail('chat', `not moved: ${chatRefusal}`)])
+const MAX_NOTIFIED = 50
+
+/** The per-agent limits the person set: 0 is off. */
+export type AgentLimits = { usd: number; tokens: number }
+const NO_LIMITS: AgentLimits = { usd: 0, tokens: 0 }
+
+/** An agent past its limit, in the unit the session is billed in: tokens as its row counts them on a plan, dollars with a key. */
+export function overLimit(a: Pick<Activity, 'billing'>, ag: AgentRow, limits: AgentLimits): boolean {
+  if (a.billing === 'plan') return limits.tokens > 0 && (ag.tokens ?? 0) > limits.tokens
+  if (isBilledInDollars(a.billing)) return limits.usd > 0 && (ag.costUsd ?? 0) > limits.usd
+  return false
+}
+
+const agentSpend = (a: Activity, ag: AgentRow) =>
+  a.billing === 'plan' ? (ag.tokens === undefined ? '' : `${k(ag.tokens)} tokens`) : ag.costUsd === undefined ? '' : usd(ag.costUsd)
+
+const nameOf = (a: Activity, agentId?: string) =>
+  agentId === undefined ? 'main' : (a.agents.find(ag => ag.agentId === agentId)?.type ?? agentId.slice(0, 6))
+
+/** Running agents past their limit. */
+const agentsOverLimit = (a: Activity, limits: AgentLimits) =>
+  a.agents.filter(ag => ag.status === 'run' && ag.agentId !== undefined && overLimit(a, ag, limits))
+
+// Set by register from the person's options; module functions that end calls or read agents read it.
+let notifySettings = { isOn: false, limits: NO_LIMITS }
+
+/** A stuck loop or an agent past its limit, notified once each: the key is claimed in the same write. */
+async function notifyNew($: EngineInterface) {
+  if (!notifySettings.isOn) return
+  let due: { key: string; text: string }[] = []
+  await update($, activity, a => {
+    const candidates = [
+      ...activeStalls(a).map(stall => ({
+        key: `stall:${stall.agentId ?? 'main'}:${stall.firstAt}`,
+        text: `${nameOf(a, stall.agentId)} is stuck: ${stall.tool} ${stall.summary} ×${stall.count}`,
+      })),
+      ...agentsOverLimit(a, notifySettings.limits).map(ag => ({
+        key: `limit:${ag.agentId}`, text: `${ag.type} passed its limit: ${agentSpend(a, ag)}`,
+      })),
+    ]
+    due = candidates.filter(n => !a.notified.includes(n.key))
+    return due.length === 0 ? a : { ...a, notified: [...a.notified, ...due.map(n => n.key)].slice(-MAX_NOTIFIED) }
+  })
+  for (const n of due) await $.ui.notify(n.text, { title: 'loopscope', key: n.key })
+}
+
 /** What loopscope adds to the engine's label on an agent's row: its open call, its stuck mark, its spend in dollars. */
-export function agentRowLabel(a: Activity, agentId: string, engineLabel: string): string {
+export function agentRowLabel(a: Activity, agentId: string, engineLabel: string, limits: AgentLimits = NO_LIMITS): string {
   const open = a.tools.filter(t => t.agentId === agentId && t.status === 'run').pop()
   const callText = open && `${open.tool.replace(/^mcp__/, '')} ${open.summary}`
   const call = callText && (cells(callText) > MAX_ROW_CALL_CHARS ? cutTo(callText, MAX_ROW_CALL_CHARS) : callText)
@@ -926,6 +1011,7 @@ export function agentRowLabel(a: Activity, agentId: string, engineLabel: string)
     engineLabel,
     call,
     stall && `▲ stuck ×${stall.count}`,
+    ag !== undefined && overLimit(a, ag, limits) && '▲ over limit',
     ag?.costUsd !== undefined && isBilledInDollars(a.billing) && usd(ag.costUsd),
   ].filter(part => typeof part === 'string' && part !== '').join(' · ')
 }
@@ -999,7 +1085,9 @@ function nowSection(v: View): Section | undefined {
         detail('agent', v.who(stall.agentId)),
         detail('call', `${stall.tool} ${stall.summary}`),
         stall.error === undefined ? detail('repeats', `the same input ${stall.count}× in a row`) : detail('error', stall.error),
+        ...(stall.agentId === undefined ? [] : chatDetail(v.chatRefusal)),
       ],
+      viewAgentId: stall.agentId === undefined ? undefined : viewableAgent(v.agentById.get(stall.agentId)),
     }
   })
 
@@ -1052,7 +1140,25 @@ function nowSection(v: View): Section | undefined {
     }
   }
 
-  const rows = [...live.slice(0, cap), ...stuck, ...cacheRows, ...events.slice(0, cap)]
+  const limitRows: Row[] = agentsOverLimit(a, v.limits).map(ag => ({
+    key: `limit:${ag.agentId}`,
+    line: [seg('▲ ', warning), seg(`${ag.type} over limit`), dim(`  ${ag.description}`)],
+    right: [seg(agentSpend(a, ag))],
+    details: chatDetail(v.chatRefusal),
+    viewAgentId: viewableAgent(ag),
+  }))
+  const waitingRows: Row[] = []
+  if (a.waiting !== undefined) {
+    const asked = openAsk(a)
+    waitingRows.push({
+      line: [
+        seg('◷ waiting on you', warning),
+        ...(asked === undefined ? [] : [seg(`  ${asked.agentId === undefined ? '' : `${v.who(asked.agentId)}: `}${asked.tool.replace(/^mcp__/, '')} ${asked.summary}`)]),
+      ],
+      right: [seg(secs(now - a.waiting.since))],
+    })
+  }
+  const rows = [...live.slice(0, cap), ...stuck, ...limitRows, ...waitingRows, ...cacheRows, ...events.slice(0, cap)]
   if (rows.length === 0) return undefined
   const head = turn === undefined ? [dim('idle')] : [seg(`turn ${turn.turn} · ${secs(now - turn.startedAt)}`)]
   return { title: 'Now', topRight: head, ruleRight: head, rows }
@@ -1299,7 +1405,9 @@ function agentItem(v: View, ag: AgentRow, key: string): Row {
       v.a.billing === 'plan' && ag.costUsd !== undefined && detail('cost', listPriceDetail(ag.costUsd)),
       ag.briefChars !== undefined && detail('handoff', `brief ${k(ag.briefChars)} chars${ag.reportChars === undefined ? '' : ` · report ${k(ag.reportChars)} chars`}`),
       detail('status', ag.status),
+      ...(viewableAgent(ag) === undefined ? [] : chatDetail(v.chatRefusal)),
     ].filter((line): line is Line => Array.isArray(line)),
+    viewAgentId: viewableAgent(ag),
   }
 }
 
@@ -1391,6 +1499,8 @@ function fitRows(rows: Row[], room: number, open: string, block?: [number, numbe
   })
 }
 
+const STOPPED_BY = { user: 'you', session: 'another session', system: 'Claude Code' } as const
+
 /** Each main-thread turn, newest first, with its spend; an open turn shows where its time went and what it did. */
 function turnsSection(v: View, room: number): Section {
   const { a, now, open } = v
@@ -1403,6 +1513,9 @@ function turnsSection(v: View, room: number): Section {
     const spent = costs.get(t.turn)
     const end = t.end === 'error' ? [seg(`✗ ${t.error ?? 'error'}  `, { color: 'error' })]
       : t.end === 'refusal' ? [seg('⊘ refusal  ', { color: 'error' })]
+      : t.stopReason === 'rewind' ? [seg('↶ rewind  ')]
+      : t.stopReason === 'permission_denied' ? [seg('⊘ permission denied  ', { color: 'error' })]
+      : t.stoppedBy !== undefined ? [seg(`■ ${STOPPED_BY[t.stoppedBy]} stopped it  `)]
       : t.end === 'aborted' ? [seg('■ stopped  ')]
       : []
     const start = rows.length
@@ -1473,6 +1586,11 @@ const sectionRows = (section: Section, isFramed: boolean, open: string) =>
   + section.rows.reduce((n, row) => n + 1 + (row.notes?.length ?? 0) + (row.key === open ? row.details?.length ?? 0 : 0), 0)
 
 export const register: Register = (on, options) => {
+  const limitOf = (value: unknown) => (typeof value === 'number' && value > 0 ? value : 0)
+  notifySettings = {
+    isOn: options.notify !== false,
+    limits: { usd: limitOf(options.agentLimitUsd), tokens: limitOf(options.agentLimitTokens) },
+  }
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'loopscope', description: 'Open the loopscope pane: the agent loop, request by request' })
     void $.ui.open({ id: PANE, title: 'loopscope' })
@@ -1534,6 +1652,15 @@ export const register: Register = (on, options) => {
     if (e.agentId === undefined) void quiet(refreshAgents($))
     return next(e)
   }).catch(($, e, next) => next(e))
+
+  on('session.state', async ($, e, next) => {
+    try {
+      const now = await $.clock.now()
+      const isPermissionWait = e.status === 'waiting' && e.waitingFor === 'permission prompt'
+      await update($, activity, a => trackWaiting(a, isPermissionWait, now))
+    } catch {}
+    return next(e)
+  })
 
   on('session.measure', async ($, e, next) => {
     try {
@@ -1765,6 +1892,7 @@ export const register: Register = (on, options) => {
   on('classic.PermissionDenied', watchHooks)
   on('classic.Stop', watchHooks)
   on('classic.StopFailure', watchHooks)
+  on('classic.Interrupt', watchHooks)
   on('classic.SubagentStart', watchHooks)
   on('classic.SubagentStop', watchHooks)
   on('classic.PreCompact', watchHooks)
@@ -1782,7 +1910,7 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'AgentRow' }, async ($, e, next) => {
     hiddenAgentRows.set(e.props.id, e.props.isHidden)
     const a = await read($, activity)
-    return next({ ...e, props: { ...e.props, label: agentRowLabel(a, e.props.id, e.props.label) } })
+    return next({ ...e, props: { ...e.props, label: agentRowLabel(a, e.props.id, e.props.label, notifySettings.limits) } })
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
@@ -1856,9 +1984,9 @@ export const register: Register = (on, options) => {
     let isFramed = false
     let sections: Section[] = []
     for (const layout of layouts) {
-      const v: View = { a, now, width, ...layout, who, agentById, stalls, churn, open, chatRefusal: refusal, isFooterOn: options.footer === true }
+      const v: View = { a, now, width, ...layout, who, agentById, stalls, churn, open, chatRefusal: refusal, isFooterOn: options.footer === true, limits: notifySettings.limits }
       isFramed = layout.isFramed
-      sections = [nowSection(v), contextSection(v), permissionsSection(v, stalls.length > 0)]
+      sections = [nowSection(v), contextSection(v), permissionsSection(v, stalls.length > 0 || a.waiting !== undefined)]
         .filter((section): section is Section => section !== undefined)
       const rowsOf = (openKey: string) => sections.reduce((n, section) => n + sectionRows(section, isFramed, openKey), 0)
       // Frames stand one blank line apart.
@@ -1879,9 +2007,12 @@ export const register: Register = (on, options) => {
       void update($, expanded, current => (current === path ? parentPath(path) : path))
       // The person's own press may move the transcript to the call's row. Where none scrolls, or the row is in
       // another view (a subagent's), the engine says no and nothing moves.
-      if (isOpen || row.transcriptId === undefined) return
-      // Called in the press itself: the engine moves a transcript row only as the answer to the person's own input.
-      const moving = $.ui.scroll({ to: { requestId: row.transcriptId }, block: 'center' })
+      if (isOpen) return
+      // Called in the press itself: the engine moves the view only as the answer to the person's own input.
+      const moving = row.viewAgentId !== undefined ? $.ui.view({ agentId: row.viewAgentId })
+        : row.transcriptId !== undefined ? $.ui.scroll({ to: { requestId: row.transcriptId }, block: 'center' })
+        : undefined
+      if (moving === undefined) return
       void update($, chatRefusal, () => '')
       const refused = moving.then(moved => moved.deny ?? '', error => (error instanceof Error ? error.message : String(error)))
       void quiet(refused.then(reason => update($, chatRefusal, () => reason)))
@@ -1892,7 +2023,8 @@ export const register: Register = (on, options) => {
         ? borderLine('╭', '─', title(section.title), section.topRight ?? [], width)
         : borderLine('', '', title(section.title), section.ruleRight ?? section.topRight ?? [], width)
       const rows = section.rows.flatMap((row, i) => {
-        const isButton = row.key !== undefined && ((row.details?.length ?? 0) > 0 || row.target !== undefined || row.opens === true)
+        const isButton = row.key !== undefined
+          && ((row.details?.length ?? 0) > 0 || row.target !== undefined || row.opens === true || row.viewAgentId !== undefined)
         const isOpen = isButton && row.key === open
         const details = isOpen ? row.details ?? [] : []
         const lines = [

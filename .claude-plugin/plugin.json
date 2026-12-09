@@ -28,6 +28,24 @@
       "title": "Footer",
       "description": "Draw the context, cache, rate limits and cost under the prompt, after your own status line if you have one.",
       "default": false
+    },
+    "notify": {
+      "type": "boolean",
+      "title": "Notifications",
+      "description": "A desktop notification when a loop gets stuck or an agent passes its limit.",
+      "default": true
+    },
+    "agentLimitUsd": {
+      "type": "number",
+      "title": "Agent limit (USD)",
+      "description": "With an API key: mark an agent that passes this estimate at list price. 0 is off.",
+      "default": 0
+    },
+    "agentLimitTokens": {
+      "type": "number",
+      "title": "Agent limit (tokens)",
+      "description": "On a subscription: mark an agent whose row passes this many tokens (its latest request's input and all its output, as Claude Code's agent row counts them). 0 is off.",
+      "default": 0
     }
   }
 }
