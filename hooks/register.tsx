@@ -566,6 +566,8 @@ async function refreshAgents($: EngineInterface) {
       return {
         ...ag,
         costUsd: info.cost?.usd ?? ag.costUsd,
+        hasRow: info.hasRow,
+        tokens: info.tokenCount,
         ...(isEnding ? { status: finished, durationMs: now - ag.startedAt } : {}),
       }
     }),
@@ -903,6 +905,31 @@ type View = {
 }
 
 // Stalls of loops still at work: the main thread while a turn runs, a subagent while it runs.
+// Whether each agent's row under the prompt is hidden, as its last AgentRow render said: the person's settings can
+// hide a row the engine still holds. Kept in memory; a reload asks every row again.
+const hiddenAgentRows = new Map<string, boolean>()
+
+// An agent is shown live in Now only where Claude Code draws no row of its own for it.
+const hasVisibleRow = (ag: AgentRow | undefined) =>
+  ag?.agentId !== undefined && ag.hasRow === true && hiddenAgentRows.get(ag.agentId) !== true
+
+const MAX_ROW_CALL_CHARS = 40
+
+/** What loopscope adds to the engine's label on an agent's row: its open call, its stuck mark, its spend in dollars. */
+export function agentRowLabel(a: Activity, agentId: string, engineLabel: string): string {
+  const open = a.tools.filter(t => t.agentId === agentId && t.status === 'run').pop()
+  const callText = open && `${open.tool.replace(/^mcp__/, '')} ${open.summary}`
+  const call = callText && (cells(callText) > MAX_ROW_CALL_CHARS ? cutTo(callText, MAX_ROW_CALL_CHARS) : callText)
+  const stall = activeStalls(a).find(s => s.agentId === agentId)
+  const ag = a.agents.find(x => x.agentId === agentId)
+  return [
+    engineLabel,
+    call,
+    stall && `▲ stuck ×${stall.count}`,
+    ag?.costUsd !== undefined && isBilledInDollars(a.billing) && usd(ag.costUsd),
+  ].filter(part => typeof part === 'string' && part !== '').join(' · ')
+}
+
 function activeStalls(a: Activity): Stall[] {
   const isTurnRunning = runningTurn(a) !== undefined
   const agentById = new Map(a.agents.filter(ag => ag.agentId).map(ag => [ag.agentId!, ag]))
@@ -935,6 +962,7 @@ function nowSection(v: View): Section | undefined {
   for (const t of a.tools) if (t.status === 'run') loops.add(t.agentId)
   const live: Row[] = []
   for (const agentId of [...loops].sort((x, y) => (x === undefined ? -1 : y === undefined ? 1 : 0))) {
+    if (agentId !== undefined && hasVisibleRow(v.agentById.get(agentId))) continue
     const step = a.live.filter(l => l.agentId === agentId).pop()
     const call = a.tools.filter(t => t.status === 'run' && t.agentId === agentId).pop()
     if (step === undefined && call === undefined) continue
@@ -1260,7 +1288,8 @@ function agentItem(v: View, ag: AgentRow, key: string): Row {
       seg(ag.description, { dim: ag.status !== 'run' }),
     ],
     right: [
-      ...(ag.costUsd === undefined || !isBilledInDollars(v.a.billing) ? [] : [dim(`${usd(ag.costUsd)}  `)]),
+      ...(v.a.billing === 'plan' && ag.tokens !== undefined ? [dim(`${k(ag.tokens)} tokens  `)]
+        : ag.costUsd === undefined || !isBilledInDollars(v.a.billing) ? [] : [dim(`${usd(ag.costUsd)}  `)]),
       seg(secs(ag.durationMs ?? v.now - ag.startedAt), { dim: ag.status !== 'run' }),
     ],
     details: [
@@ -1749,6 +1778,13 @@ export const register: Register = (on, options) => {
   }
 
   // Only while a loop looks stuck: one row above the prompt, with a way to the pane.
+  // Every surface: the label is plain words.
+  on('ui.render', { component: 'AgentRow' }, async ($, e, next) => {
+    hiddenAgentRows.set(e.props.id, e.props.isHidden)
+    const a = await read($, activity)
+    return next({ ...e, props: { ...e.props, label: agentRowLabel(a, e.props.id, e.props.label) } })
+  })
+
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) return next(e)
     const a = await read($, activity)

@@ -1,7 +1,7 @@
 import type { AgentInfo, TurnUsage } from 'claude-code'
 import { expect, mock, test, type TestBody } from 'claude-code/testing'
 
-import { addFriction, billingOf, cells, contextSources, findChurn, findStalls, hashCall, listPriceDetail, parentPath, requestsUntilCompaction, spendText, suggestRule, turnTitle, wrap } from '../hooks/register'
+import { addFriction, agentRowLabel, billingOf, cells, contextSources, findChurn, findStalls, hashCall, listPriceDetail, parentPath, requestsUntilCompaction, spendText, suggestRule, turnTitle, wrap } from '../hooks/register'
 import type { Activity } from '../types'
 
 const WIDTH = 60
@@ -531,7 +531,7 @@ test('a loop repeating one identical call is flagged, a command that sleeps to p
 })
 
 const storedActivity = (tools: unknown[], turns: unknown[] = []) => ({
-  turn: turns.length, reqCounts: {}, live: [], steps: [], agents: [], loops: [], rateLimits: [], compactions: [], hooks: [], turns,
+  turn: turns.length, billing: 'unknown', reqCounts: {}, live: [], steps: [], agents: [], loops: [], rateLimits: [], compactions: [], hooks: [], turns,
   main: { requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, tools: 3, toolErrors: 0, lastPromptTokens: 0, lastOutputTokens: 0 },
   tools,
   friction: { waitedOnPersonMs: 24_000, ranMs: 6000, approvals: { 'Bash(npm test:*)': 3, 'Bash(ls)': 1 } },
@@ -999,6 +999,91 @@ test('on a plan with the footer off, the Turns header shows the windows and earl
   expect(await lineWith(ui, /^╭─ Turns/)).toMatch(/ 5h 34% · 7d 61% ──$/)
   expect(await lineWith(ui, /earlier/)).toMatch(/earlier +412k in · 3\.1k out {2}$/)
   for (const line of await linesOf(ui)) expect(line).not.toMatch(/~\$/)
+  await ui.unmount()
+})
+
+// An Explore agent a1 spawned in the running turn 1, with a Bash call open; its rows as the engine last listed them.
+const agentSeed = (billing: string, hasRow = true, tools: unknown[] = [
+  // the main thread waits on the Agent call
+  { id: 'tu-a1', tool: 'Agent', summary: 'map the auth flow', callHash: 'h-a1', turn: 1, startedAt: 0, status: 'run' },
+  { id: 'tu-run', tool: 'Bash', summary: 'npm test', callHash: 'h-run', turn: 1, startedAt: 0, status: 'run', agentId: 'a1' },
+]) => ({
+  ...storedActivity(tools, [{ turn: 1, title: 'go', startedAt: 0, tokensIn: 0, tokensOut: 0, modelMs: 0, toolsMs: 0, youMs: 0, hooksMs: 0, requests: 0, calls: tools.length, agents: 1 }]),
+  billing,
+  agents: [{ toolUseId: 'tu-a1', agentId: 'a1', type: 'Explore', description: 'map the auth flow', isBackground: false, turn: 1, startedAt: 0, status: 'run', costUsd: 0.31, hasRow, tokens: 34_200 }],
+})
+const agentRow = (surface: string, isHidden = false) => ({
+  plugin: 'loopscope', surface, component: 'AgentRow', requestId: 'a1',
+  props: {
+    id: 'a1', description: 'map the auth flow', type: 'Explore', status: 'running', kind: 'local_agent', taskStatus: 'running',
+    label: 'map the auth flow', startTime: 0, cwd: '/', tokenCount: 34_200, tokenSamples: [], hasRow: true, rowIds: ['a1'], isHidden,
+  },
+} as never)
+type RenderOn = (event: 'ui.render', hook: (_: unknown, e: { component: string; props: { label?: string } }, next: (e: unknown) => unknown) => unknown) => void
+// The label the mod hands the engine's row.
+const watchAgentLabel = (on: RenderOn) => {
+  let label: string | undefined
+  on('ui.render', (_, e, next) => {
+    if (e.component === 'AgentRow') label = e.props.label
+    return next(e)
+  })
+  return () => label
+}
+
+test('an agent row gets its current call, stuck mark and spend beside the engine label', async ($, on) => {
+  mock.clock(on)
+  const labelOf = watchAgentLabel(on as never)
+  seed(on as never, agentSeed('api'))
+  const row = await $.ui.mount(agentRow('terminal'))
+  expect(labelOf()).toBe('map the auth flow · Bash npm test · ~$0.31')
+  await row.unmount()
+  expect(agentRowLabel(agentSeed('plan') as never, 'a1', 'map the auth flow')).toBe('map the auth flow · Bash npm test')
+  // three failures in a row: stuck, and no call open
+  const failed = [0, 1, 2].map(i => ({ id: `tu-${i}`, tool: 'Bash', summary: 'npm test', callHash: 'h', turn: 1, startedAt: i, status: 'err', error: 'exit 1', agentId: 'a1' }))
+  expect(agentRowLabel(agentSeed('api', true, failed) as never, 'a1', 'map the auth flow')).toBe('map the auth flow · ▲ stuck ×3 · ~$0.31')
+  // a long call is cut to 40 characters
+  const long = [{ id: 'tu-run', tool: 'Bash', summary: 'x'.repeat(60), callHash: 'h-run', turn: 1, startedAt: 0, status: 'run', agentId: 'a1' }]
+  expect(cells(agentRowLabel(agentSeed('plan', true, long) as never, 'a1', '').replace(/^ · /, ''))).toBeLessThanOrEqual(40)
+})
+
+test('an agent row on mobile gets the same plain label', async ($, on) => {
+  mock.clock(on)
+  const labelOf = watchAgentLabel(on as never)
+  seed(on as never, agentSeed('plan'))
+  const row = await $.ui.mount(agentRow('mobile'))
+  expect(labelOf()).toBe('map the auth flow · Bash npm test')
+  await row.unmount()
+  // on a plan the turn's agents group gives the engine's token count, not dollars
+  const ui = await $.ui.mount(pane())
+  await ui.press({ key: 'turn:1' })
+  await ui.press({ key: 'turn:1/agents' })
+  expect(await lineWith(ui, /Explore {2}map the auth/)).toMatch(/ 34k tokens {2}\d/)
+  await ui.unmount()
+})
+
+test('an agent whose row is hidden is listed live in Now', async ($, on) => {
+  mock.clock(on)
+  seed(on as never, agentSeed('api'))
+  // its row is drawn: Now leaves it out
+  const shown = await $.ui.mount(agentRow('terminal'))
+  await shown.unmount()
+  const before = await $.ui.mount(pane())
+  expect(await lineWith(before, /◆ main/)).toBeDefined()
+  expect(await lineWith(before, /⟳ Explore/)).toBeUndefined()
+  await before.unmount()
+  // the person's settings hide it: Now shows it
+  const hidden = await $.ui.mount(agentRow('terminal', true))
+  await hidden.unmount()
+  const after = await $.ui.mount(pane())
+  expect(await lineWith(after, /⟳ Explore/)).toMatch(/⟳ Explore {2}calling Bash npm test/)
+  await after.unmount()
+})
+
+test('an agent the engine draws no row for is listed live in Now', async ($, on) => {
+  mock.clock(on)
+  seed(on as never, agentSeed('api', false))
+  const ui = await $.ui.mount(pane())
+  expect(await lineWith(ui, /⟳ Explore/)).toMatch(/⟳ Explore {2}calling Bash npm test/)
   await ui.unmount()
 })
 

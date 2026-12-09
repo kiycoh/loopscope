@@ -137,6 +137,10 @@ export type AgentRow = {
   /** Characters of the report its parent received. */
   reportChars?: number
   status: 'run' | 'completed' | 'failed' | 'stopped' | 'deny'
+  /** Whether Claude Code draws a row for it under the prompt, as its agent list last said. */
+  hasRow?: boolean
+  /** The engine's own count, as drawn on that row: its latest request's input and all its output. */
+  tokens?: number
 }
 
 /** The main conversation's prompt cache, as `session.measure` last reported it. */
