@@ -1,102 +1,129 @@
 # loopscope
 
-An oscilloscope for Claude Code's agent loop. A live pane that shows what the model is doing while it does it: every request's time to first token, generation speed and cache use, the subagent tree with each agent's estimated cost, what fills the context before you type and which tool results grew it, when it was compacted and when it will be again, what your hooks cost, why each tool call was allowed or refused, and how long it waited on you. It flags a loop that repeats the same call or the same error, a file read or edited over and over, a request that got no response, fell back to another model or started slowly, and can draw its instruments in the footer under the prompt.
+An oscilloscope for Claude Code's agent loop, live in the terminal. A pane beside the chat says what needs you now (a loop that repeats itself, a prompt waiting on your answer, an agent past its limit, a request that failed, fell back or started slowly), what fills the context and when it compacts, who decided each permission, and what each turn cost and where its time went, down to every request, call, agent and hook. It also adds each subagent's current call to Claude Code's own agent row, and can draw its instruments in the footer under the prompt.
 
 It is a [mod](https://code.claude.com/docs/en/plugins/mods/overview): it runs inside Claude Code, reads the engine's own events, and needs no proxy, collector, or log parsing. It only watches: it hooks no event that Claude Code documents as behaving differently once a mod hooks it.
 
 ```text
-╭─ Turn 2 ─────────────────────── 47s · ~$0.42 of ~$1.87 ──
-  between requests
-  ▲ stuck? Bash npm test -- auth · same error 3×
-  ↻ re-read 3×  auth/session.ts
-  earlier · 1: ~$0.31 1m12s
-╰─ cache ━━━━━━━━━━━━━━━━━━━━━━━╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌ 36m left ──
-
-╭─ Agents ──────────────────────────────────────────── 1 ──
-  ◆ main                                   3 req · out 1k
-  ✓ Explore  map the auth flow                ~$0.31  14s
-╰──────────────────────────────────────────────────────────
-
-╭─ Requests ────────────────────────────── t/s ▃█▅▃▃ 109 ──
-  Explore #0 sonnet-5-5  ttft 0.9s  2k out … ~$0.19  6.9s
-  Explore #1 sonnet-5-5  ttft 0.9s  1k out … ~$0.12  6.9s
-    ▲ cache miss · rewrote 19k
-  #1 opus-5-5  ttft 1.3s  410 out  117 t/s  ~$0.020  4.8s
-  #2 opus-5-5  ttft 1.3s  380 out  109 t/s  ~$0.020  4.8s
-╰─ hit ▁▁▁██ 89% ──────────────────────────────────────────
-
-╭─ Context ──────────────────────────────── 124k of 200k ──
-  messages 72k · tools 21k · skills 14k · system 9k · mc…
-  baseline 52k · skills ecc 9k · mcp chrome 5k · skills …
-   +13k  Read auth/session.ts
-   +13k  Read auth/session.ts
-╰─ ━━━━━━━━━━━━━━━━━╌╌╌╌╌╌╌╌╌╌╌ 62% · compacts in ~4 req ──
-
-╭─ Hooks ───────────────────────────────── 8 runs · 0.8s ──
-  UserPromptSubmit  1×  +3k chars                    0.4s
-  PostToolUse  4×                                    0.2s
-  PostToolUseFailure  3×                             0.2s
-╰──────────────────────────────────────────────────────────
-
-╭─ Tools ────────────────────────────────── 8 · 3 failed ──
-  ✗ Bash  npm test -- auth                           3.4s
-    └ Error: 2 tests failed in auth/session.test.ts.
-  …
-
-  ⊘ Bash  git push --force                           0.0s
-    └ blocked by Bash(git push:*)
-
-  ✓ Read  auth/session.ts                            0.2s
-
-  ✓ Bash  npm run build                              5.8s
-    └ auto: builds only touch dist/ · waited 2.3s
-  …
-╰─ tools ran 14s ──────────────────────────────────────────
+╭─ Now ──────────────────────────────────── turn 3 · 3.9s ──
+ ▲ stuck  main  Bash npm test -- auth            ×3  2.4s
+╰───────────────────────────────────────────────────────────
+╭─ Context ─────────────────────────── 124k of 200k · 62% ──
+  ⇣ compacted 09:17  168k → 41k
+  ⇣ compacted 09:15  168k → 41k
+╰─ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌ ────────
+╭─ Permissions ────────────────────── 1 asked · 2 refused ──
+ ⊘ Bash rm -rf build                                  you
+   └ Bash needs approval
+ ⊘ Bash git push --force                        your rule
+   └ Bash(git push:*)
+╰───────────────────────────────────────────────────────────
+╭─ Turns ───────────────────────────────── session ~$1.87 ──
+ ▶ 3  fix the auth tests                     3.9s  ~$0.42
+   2  review the session module              3.8s  ~$1.14
+   1  map the auth flow                      1.5s  ~$0.31
+╰───────────────────────────────────────────────────────────
 ```
 
-Pressing the `baseline` row opens what every request carries before the conversation, by where it comes from:
+Pressing a turn opens where its time went and what it did, by group; pressing a group lists it, and pressing an item opens its details:
 
 ```text
-    ├    9k  skills ecc
-    ├    5k  mcp chrome
-    ├    5k  skills superpowers
-    └    3k  memory .claude/CLAUDE.md
+╭─ Turns ───────────────────────────────── session ~$1.87 ──
+ ▶ 3  fix the auth tests                     3.9s  ~$0.42
+   2  review the session module              3.8s  ~$1.14
+    model 3.0s · tools 0.8s · you 0.0s · hooks 0.0s
+   requests (2)
+   calls (3)
+     ⊘ Bash  rm -rf build                            0.0s
+       └ refused when asked: Bash needs approval
+     ⊘ Bash  git push --force                        0.0s
+       └ blocked by Bash(git push:*)
+     ✓ Read  auth/session.ts                         0.8s
+   1  map the auth flow                      1.5s  ~$0.31
+╰───────────────────────────────────────────────────────────
 ```
 
-The footer, when turned on:
+A running subagent stays on Claude Code's own row under the prompt, with loopscope's part after the task (here on a subscription, captured live in Claude Code 2.1.340):
 
 ```text
-▲ stuck Bash ×3   opus-5-5   ctx ━━━━━━━╌╌╌╌╌ 62% 124k   cache ● 37m   ~$1.87   5h ━━━╌╌╌╌╌ 34% 2h8m   7d ━━━━━╌╌╌ 61% 2d
+  ◯ Explore  Run sleep and list hooks dir · Bash sleep 12 && ls /home/kiycoh/Docume…   12s · ↓ 25.3k tokens
 ```
 
-The samples were drawn by the mod itself through Claude Code's test kit, from scripted events, at the 59 columns of a docked pane. Two of the three repeated test runs and the two earlier reads are cut for length.
+The footer, when turned on, with an API key and on a subscription:
+
+```text
+▲ stuck Bash ×3   opus-5-5   ctx ━━━━━━━╌╌╌╌╌ 62% 124k   cache ● 37m   ~$1.87
+▲ stuck Bash ×3   opus-5-5   ctx ━━━━━━━╌╌╌╌╌ 62% 124k   cache ● 37m   5h ━━━╌╌╌╌╌ 34% used · resets 2h7m   7d ━━━━━╌╌╌ 61% used · resets 1d
+```
+
+The pane samples were drawn by the mod itself through Claude Code's test kit, from one scripted session whose turns add up to its total (`tests/loopscope.test.tsx`, "the README sample"), at the 60 columns of a docked pane. The footer lines come from the same kit. The agent row was captured from a live session.
 
 ## What it shows
 
-| Section | What you see | Where it comes from |
+Each fact has one home. Sections with nothing to show are left out, and every row that opens is pressed (click, or Enter) to show its details and pressed again to close them.
+
+| Where | What you see | Where it comes from |
 | --- | --- | --- |
-| Turn | Turn number and duration, the turn's own share of the session's estimated cost, the turns before it with what each cost and how long it took, each request still streaming (waiting, thinking, writing, calling a tool), `▲ stuck?` when a loop repeats itself, and `↻` when it reads the same thing or edits the same file over and over. A turn that an API error or a refusal ended says so, with the kind of error. The bottom line is the main conversation's prompt cache: a gauge with the time left, or cold with how many tokens the next request will write again and the likely cause of the last miss | `turn.start`, `turn.complete`, `turn.step` chunks, `session.measure`, `classic.StopFailure` |
-| Agents | The main thread and every subagent, nested under the agent that spawned it, with the engine's cost estimate, duration and status; the main thread with its requests and output tokens. An agent's details give the size of the task it was handed and of the report its parent received. Loops that started without a spawn (engine forks, workflow agents) are listed as `other` | `agent.spawn`, `agent.report`, `$.agent.list()`, `turn.step` |
-| Requests | Per request: model, time to first token, output tokens, generation speed (not counting the wait for the first token or time spent in server tools), its estimated cost, duration. A second row only on an anomaly: `▲ cache miss` when a follow-up request read less than half of the previous prompt from cache (`⇣ after compaction` when that is why), `▲ fallback` when another model answered than the one asked for, `▲ slow start` when the first token took at least 5 s and three times the loop's typical wait, on a request that was not a cache miss. A request that came back with nothing reads `✗ no response`. The frame lines carry sparklines of generation speed and cache hits | `turn.step` result, `$.session.usage()`, `$.agent.list()` |
-| Context | How full the context is and what fills it (the engine's own local estimate, by category); the `baseline`, what every request carries before the conversation, by source: each plugin's skills, each MCP server's loaded tools, each memory file, custom agents; the tool results that grew the prompt by 2k tokens or more; the last compaction with its sizes; and on the bottom line, how many requests are left before the next one at the prompt's recent growth | `session.measure`, `$.session.usage()`, `turn.step`, `tool.check`, `session.compact` |
-| Hooks | What your hooks cost, per classic hook event: how many times the hooks under it ran, how long they took together, how much text they handed the model, how often they blocked | `classic.SessionStart`, `UserPromptSubmit`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `PermissionDenied`, `Stop`, `StopFailure`, `SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact` |
-| Tools | Every tool call with its arguments in short, status and duration, and why a call was asked about or refused: a settings rule, a hook, auto mode's classifier with its reason, or you, with how long it waited. After you approve three calls that one allow rule would cover, `→ allow Bash(npm test:*)?` suggests that rule. The bottom line splits the time tools waited on you from the time they ran | `tool.check`, `tool.judge`, `classic.PostToolUse`, `classic.PostToolUseFailure`, `classic.PermissionDenied` |
-| Band | One row above the prompt, only while a running loop looks stuck, with a button that opens the pane | `ui.render` `AbovePrompt` |
-| Footer | Off by default. A stuck loop, a cold cache, the model, context, cache, session cost, and the 5-hour and 7-day rate limits, as boxes that wrap onto the next row when the terminal is narrow, most important first | `ui.render` `StatusLine`, `session.measure` |
+| **Now** | What needs you, while it lasts. The main thread live (model, then `waiting`, `thinking`, `writing` or the call it runs) and any running agent Claude Code draws no row for. `▲ stuck`: the same call, or the same error, three times in a row in one agent. `▲ <agent> over limit`. `◷ waiting on you`: a permission prompt open, with the call it asks about. With the footer off, the main conversation's cache when it is cold or has under five minutes left. For the running turn: `✗ no response`, `▲ fallback` (another model answered), `▲ slow start` (a first token 3× the agent's typical wait and at least 5 s), `▲ rewrote Nk` (a request that read under half of the previous prompt from cache), `▲ slow hook` (one run of 1 s or more), and `↻ re-read` / `↻ re-edited` for work done over. Pressing a request's or a hook's anomaly opens it in Turns; a stuck loop or the cache opens its details; a stuck or over-limit subagent, its transcript | `turn.step`, `tool.check`, `session.state`, `session.measure`, `$.agent.list()`, the classic hook events |
+| **Context** | How full it is and when it compacts next. `fixed`: what every request carries before the conversation, by source (each plugin's skills, each MCP server's loaded tools, each memory file, custom agents). The tool results that grew the prompt by 2k tokens or more, one row per call with its repeats summed (`▲` from 15k). Each compaction, with its time and sizes | `session.measure`, `$.session.usage()`, `turn.step`, `session.compact` |
+| **Permissions** | Only calls that were decided: refused, asked, or let through by auto mode for a reason of its own; the latest four (fewer in a short pane), newest first, with who decided each (`your rule`, `auto`, `hook`, `you`, `host`) and the reason. After you approve three calls one allow rule would cover, `→ allow Bash(npm test:*)?` suggests it (not while a loop is stuck or a prompt waits). The bottom line is how long calls waited on your answers | `tool.check`, `tool.judge`, `session.state`, the classic tool events |
+| **Turns** | Each turn of the main thread, newest first, the live one marked `▶`: the prompt's first line, how it ended when not by an answer (`✗ <error>`, `⊘ refusal`, `■ you stopped it`, `■ Claude Code stopped it`, `■ another session stopped it`, `↶ rewind`, `⊘ permission denied`), its duration and its spend. `earlier` carries spend before the oldest turn listed, so the column adds up to the header. An open turn splits its time into model, tools, you and hooks, and groups its requests (agent, `req N`, model, time to first token, output, generation speed, spend), its calls (failures first, each with its whole command and permission verdicts), its agents (spend, status, the size of the task handed over and of the report) and its hooks (runs, time, text handed to the model, blocks) | `turn.start`, `turn.complete`, `turn.step`, `classic.Interrupt`, `agent.spawn`, `agent.report`, the classic hook events |
+| **Agent rows** | Claude Code's own row for each subagent or teammate, with loopscope's part after the task: the call it is running (40 characters at most), `▲ stuck ×N`, `▲ over limit`, and its spend with an API key. The engine keeps its own columns: time and tokens | `ui.render` `AgentRow` |
+| **Band** | One row above the prompt, only while a running loop is stuck, with a button that opens the pane | `ui.render` `AbovePrompt` |
+| **Footer** | Off by default. A stuck loop, a cold cache, the model, context, cache, the session's spend with an API key, and the limit windows, as boxes that wrap onto the next row when the terminal is narrow, most important first. With the footer on, the pane leaves the model, the context fill, the cache and the session's spend to it | `ui.render` `StatusLine`, `session.measure` |
+| **Notifications** | On by default. One desktop notification when a loop gets stuck, and one when an agent passes its limit | `$.ui.notify` |
 
-Click a row in the pane (a request, a tool call, an agent, a context entry, the earlier turns) to see its details: the prompt's cache read and write and the request's cost, a call's whole command with its permission verdicts and timings, an agent's requests and cache share. Click again to close it.
+A call's row shows as much of its command as fits; opened, the command is whole, over up to eight lines, and loopscope asks Claude Code to bring that call's row in the conversation into view. An agent's row in Turns, and a stuck or over-limit agent in Now, opens that agent's transcript in the main view instead. Where Claude Code does not move, the open row says why in a `chat` line, in Claude Code's own words.
 
-A tool call's row shows only as much of its command as fits. Clicking it shows the command whole, over up to eight lines (the calls around it make room; in a pane too short for it the cut is marked `…`), and asks Claude Code to bring that call's row in the conversation into view. The conversation moves only where it scrolls (fullscreen) and only for a call of the view you are in: a subagent's call stays where it is. When Claude Code does not move it, the open row says why in a `chat` line, in Claude Code's own words.
+A loop counts as stuck after the same call, or the same error, three times in a row. Bash's own description of the call is ignored, so a reworded retry is the same call. A command that runs `sleep` is taken as polling and never counts as a repeated call, though the same error three times in a row still does. Short of stuck, `↻` lists the same read (same file, same range) three times with no edit of that file between, or five edits of one file; the count starts over after a compaction.
 
-Auto mode's stock phrase for a call it let through reads `auto: ok`; any other reason is shown as given.
+## Units follow billing
 
-A loop counts as stuck after the same call, or the same error, three times in a row. Bash's own description of the call is ignored, so a reworded retry is the same call. A command that runs `sleep` is taken as polling and never counts as a repeated call, though the same error three times in a row still does.
+loopscope reads how the session is paid for from the limit windows Claude Code reports:
 
-Short of stuck, `↻` lists work done over within the turn: the same read (same file, same range) three times with no edit of that file between, or five edits of one file. Reads of different ranges are different reads, and the count starts over after a compaction, when the loop no longer holds what it read.
+- **Subscription** (5-hour or 7-day windows): no figure is shown as dollars spent. Turns read `412k in · 3.1k out`, agents their token count, and the Turns header the windows. The engine's dollar estimate appears only in details, as `≈$0.31 at API list price, not billed`. Once a subscription, always one for the session.
+- **API key** (no window once a response is in): `~$` everywhere, the engine's estimate at list price.
+- **Gateway** (a spend window alone): as an API key, plus `spend N% used`.
+- **Not known yet:** no spend figure at all.
+
+## Glossary
+
+| UI | Meaning |
+| --- | --- |
+| `session` | From start to `/clear` or exit. |
+| `turn N` | One prompt of yours and everything the main thread does until it hands back. Numbered in the session, titled by the prompt's first line (a slash command by the command, a message Claude Code sends itself by its kind, as `[agent message]`). Main thread only. |
+| `main` | The main thread. |
+| `agent` | `main` or a subagent. |
+| `req N` | One call to the model, numbered per agent across the session, from 1. |
+| `call` | One use of a tool. |
+| `▲` | An anomaly: look now. In Now while it lasts; the band, the footer and an agent's row point to it. A turn's details keep it on the request it happened to, and Context marks a result of 15k or more. |
+| `▲ stuck` | The same call, or the same error, 3 times in a row in one agent. |
+| `↻ re-read N×` / `↻ re-edited N×` | Work done over: the same read 3× with no edit between, or one file edited 5×. |
+| `◷ waiting on you` | A permission prompt waits on your answer. |
+| `you answered in` | Total time calls waited on your answers; auto mode's and the host's answers are not counted. |
+| `⊘` refused / `✗` failed | Refused: never ran. Failed: ran and errored. |
+| `your rule` · `auto` · `hook` · `you` · `host` | Who decided a permission. `host` is the program hosting Claude Code answering an ask. Any other decider is written as the engine names it, on the `└` line. |
+| `■ you stopped it` · `↶ rewind` | How a turn ended when an interrupt ended it: who stopped it, or why. |
+| `earlier` | Spend before the oldest turn listed: turns loopscope did not see, or past the 30 kept. |
+| `→ allow …?` | A suggestion; it never writes settings. |
+| `▸` | The row opens. |
+| `fixed` | What every request carries before the conversation, by source. |
+| `+39k Read … ×3` | How much a result grew the prompt, summed over its repeats. |
+| `⇣ compacted` / `compacts in ~N req` | A compaction that happened; the forecast of the next. |
+| `cache` | Only the main conversation's prompt cache: `● cache 4m left` or `▲ cache cold · next rewrites 124k`. |
+| `▲ rewrote 19k` | A request that read under half of the previous prompt from cache. |
+| `~$` | The engine's estimate at list price. With an API key only. |
+| `412k in · 3.1k out` | On a subscription, a turn's tokens summed over its requests: in = input + cache read + cache write; out = output. |
+| `≈$ at API list price, not billed` | The engine's estimate on a subscription, in details only. |
+| `5h 34% used · resets 2h8m` | A limit window: used, not left. |
+| `+3k chars` | Text a hook handed the model. In characters, because the engine gives no tokens for it. |
+| `?` | Unknown. Never 0. |
+
+Glyphs: `◆` main, `▶` live turn, `⟳` running, `✓` ok, `■` stopped, `●` warm, `○` cold.
 
 ## Install
 
-Requires Claude Code with mods, on by default since v2.1.287. Tested on v2.1.340.
+Requires Claude Code v2.1.335 or later. Tested on v2.1.340.
 
 From inside a session:
 
@@ -111,46 +138,55 @@ claude plugin marketplace add kiycoh/loopscope
 claude plugin install loopscope@kiycoh
 ```
 
-The pane opens by itself when a session starts and the terminal is wide enough. Run `/loopscope` to open it later.
+The pane opens by itself when a session starts and the terminal is wide enough. Run `/loopscope` to open it later. It was drawn for 60 columns; in a narrower pane rows are cut to fit.
 
-To turn the footer on, set the loopscope **Footer** option in `/config`, or in your settings:
+Options, in `/config` or in your settings:
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `footer` | `false` | Draw the instruments under the prompt. |
+| `notify` | `true` | A desktop notification when a loop gets stuck or an agent passes its limit. |
+| `agentLimitUsd` | `0` (off) | With an API key: mark an agent whose estimate passes this many dollars. |
+| `agentLimitTokens` | `0` (off) | On a subscription: mark an agent whose row passes this many tokens (its latest request's input and all its output, as Claude Code's agent row counts them). |
 
 ```json
-{ "pluginConfigs": { "loopscope@kiycoh": { "options": { "footer": true } } } }
+{ "pluginConfigs": { "loopscope@kiycoh": { "options": { "footer": true, "agentLimitTokens": 200000 } } } }
 ```
 
 ## Next to a status line
 
 The footer keeps your own status line. When you have a `statusLine` command, its output stays on the first row, marked `╭`, and the instruments follow on the next, marked `╰`. When the footer has a single row, your command keeps it. Without a command, the instruments are the footer.
 
-A status line such as [claude-hud](https://github.com/jarrodwatts/claude-hud) keeps the session's state in view. loopscope opens the loop itself, one request at a time: what each request cost, whether it hit the cache, how fast it generated, what each subagent spent, why each tool call was let through or stopped, and when the loop is going in circles.
+A status line such as [claude-hud](https://github.com/jarrodwatts/claude-hud) keeps the session's state in view. loopscope opens the loop itself: what each turn cost and where its time went, whether each request hit the cache, what each subagent is doing and spent, why each tool call was let through or stopped, and when the loop is going in circles.
 
 ## What it can and cannot do
 
-- **Local only.** The mod makes no network requests, writes no files and runs no processes. `claude plugin validate` lists every call it makes: `$.agent.list`, `$.clock.every`, `$.clock.now`, `$.command.register`, `$.session.usage`, `$.state.get`, `$.state.set`, `$.ui.open`, `$.ui.resolve`, `$.ui.scroll`. It asks `$.session.usage` for the status line's figures or for the `summary` breakdown, Claude Code's local estimate, never for the one that calls the token-counting API.
-- **It watches; it does not decide.** Streamed chunks pass through unchanged. Every other hook returns exactly what the chain beneath it answered: the permission verdict, the compacted messages, an agent's report, a classic hook's result. If a bookkeeping step fails, the error is dropped and the session goes on as if the mod were not there.
-- **No documented side effect: no hook on `tool.call` or `tool.run`.** Claude Code documents that a mod hooking either for a tool, even one that only passes the call on, turns off for that tool a web fetch's or web search's move to the background, a served call's live output, and Code Mode's wait for a stopped result. loopscope hooks neither. It follows a call from its permission check (`tool.check`) to the classic event that ends it (`PostToolUse`, `PostToolUseFailure`, `PermissionDenied`), and takes the time the tool ran from the engine's own figure on that event. What that costs:
+- **Live only.** loopscope shows the session in front of you and keeps nothing after it. For usage across sessions, use `/usage` (24 hours and 7 days), the `session-report` plugin or [ccusage](https://github.com/ryoppippi/ccusage). For a team, use Claude Code's OpenTelemetry export.
+- **Local only.** The mod makes no network requests, writes no files and runs no processes. `claude plugin validate` lists every call it makes: `$.agent.list`, `$.clock.every`, `$.clock.now`, `$.command.register`, `$.session.usage`, `$.state.get`, `$.state.set`, `$.ui.notify`, `$.ui.open`, `$.ui.resolve`, `$.ui.scroll`, `$.ui.view`. It asks `$.session.usage` for the status line's figures or for the `summary` breakdown, Claude Code's local estimate, never for the one that calls the token-counting API.
+- **It watches; it does not decide.** Streamed chunks pass through unchanged. Every other hook returns exactly what the chain beneath it answered: the permission verdict, the compacted messages, an agent's report, a classic hook's result. `session.state` and `classic.Interrupt` are only heard. If a bookkeeping step fails, the error is dropped and the session goes on as if the mod were not there.
+- **No documented side effect: no hook on `tool.call`, `tool.run` or `classic.PreToolUse`.** Claude Code documents that a mod hooking `tool.call` or `tool.run` for a tool, even one that only passes the call on, turns off for that tool a web fetch's or web search's move to the background, a served call's live output, and Code Mode's wait for a stopped result. loopscope hooks neither, and leaves `PreToolUse` alone as a precaution. It follows a call from its permission check (`tool.check`) to the classic event that ends it, and takes the time the tool ran from the engine's own figure on that event. What that costs:
   - A call's time starts at its permission check, after any `PreToolUse` hook and any other mod's `tool.call` hook.
-  - No event says when you answer a permission prompt. Until the call ends its row reads `asked you`, and the split between waiting and running is known only then.
-  - No event says you refused. A call still open when its loop asks the model again, or ends its turn, is closed then: as refused if it was asked about, as done otherwise.
+  - No event says you refused a prompt. A call still open when its loop asks the model again, or ends its turn, is closed then: as refused if it was asked about, as done otherwise.
   - A call another mod refuses at `tool.call` never reaches the check and is not listed.
-  - A result's size is the size of the tool's response as hooks receive it, not of the text the model reads. A response that carries an image counts its encoded bytes, and takes more than its share of the prompt's growth among the results beside it.
-- **Hook time is per event, not per hook.** It is the time everything under loopscope took on that event: your settings hooks, plugins' hooks, other mods. Hooks from managed settings run above every mod and are not in it. An event counts as a run only when that took 5 ms or more, handed the model text, or blocked, since the event fires with no hook configured too. `PreToolUse` is not timed, as a precaution: it sits on the tool call's path as `tool.call` does, and nothing documents that hooking it is free of the effect above. A `PreToolUse` hook's decision still shows on the tool's row.
+  - A result's size is the size of the tool's response as hooks receive it, not of the text the model reads.
+- **Billing is read, not asked.** The mode comes from the limit windows Claude Code reports. With an API key no window is reported: that reading is taken from Claude Code's types and has not been checked against a live API-key session. `$.session.identity()` is not used.
+- **Agent rows on every surface.** Claude Code asks for an agent's row on every surface it draws one, so loopscope's part shows in the desktop app, VS Code and mobile too. A row hidden by your settings counts as no row: that agent is listed in Now.
+- **Notifications are heard twice.** A notification loopscope sends is also heard by your `classic.Notification` hooks, which can refuse it; a refused one is not sent again. A terminal raises it as its notification sequence or bell; tmux may not show it. Claude Code already notifies its own permission prompts, so loopscope does not notify waits.
+- **Hook time is per event, not per hook.** It is the time everything under loopscope took on that event: your settings hooks, plugins' hooks, other mods. Hooks from managed settings run above every mod and are not in it. An event counts as a run only when that took 5 ms or more, handed the model text, or blocked.
 - **A retry is not visible.** Claude Code does not show a mod the retries inside a request. What shows is their effect: a slow start, a request with no response, a turn that ended on an API error with its kind, and a fallback to another model.
-- **The baseline is the engine's itemization.** Sources come from the same local estimate as the categories. What a build does not itemize (the system prompt's sections, the built-in tools) is in the baseline's total and not in its list. Custom agents are grouped by where they are defined, not by plugin.
-- **The compaction forecast is an extrapolation**: the room left before the auto-compaction threshold, over the main prompt's average growth across its last requests. Work compacted ahead of time is not listed until it is applied.
-- **Estimates, not bills.** Costs are Claude Code's own client-side estimates at list price, the same figures `/usage` shows.
-- **A request's cost is a difference.** Claude Code prices the session and each agent, never one request. A request's cost is what its loop's share of the estimate grew by while it ran: an agent's own ledger, or for the main thread the session's total less every agent's. A side query the engine bills during a main-thread request (auto mode's classifier, a compaction) lands on that request, and a loop the engine keeps no ledger for has no cost on its own requests: its spend stays in the main thread's share. A turn's cost is the session's growth over the turn, so its requests need not add up to it. At 59 columns a subagent's request row gives up its generation speed for the cost; the details have both.
+- **`fixed` is the engine's itemization.** Sources come from Claude Code's local estimate. What a build does not itemize (the system prompt's sections, the built-in tools) is in the total and not in the list.
+- **The compaction forecast is an extrapolation**: the room left before the auto-compaction threshold, over the main prompt's average growth across its last requests.
+- **Estimates, not bills.** Dollar figures are Claude Code's own client-side estimates at list price, the same figures `/usage` shows.
+- **A request's cost is a difference.** Claude Code prices the session and each agent, never one request. A request's cost is what its agent's share of the estimate grew by while it ran. A side query the engine bills during a main-thread request (auto mode's classifier, a compaction) lands on that request. A turn's spend is the session's growth over the turn, so its requests need not add up to it.
 - **Context growth is attributed, not measured.** A tool result's share is the prompt's growth between two requests, less the previous response, split among the results in between by their size.
 - **It suggests rules; it never writes them.** Only approvals you gave count, not the host's or auto mode's, and only for a single simple command: no `&&`, `|`, `;` or `$(`, never `rm` or `sudo`, and never a bare `Bash(npm:*)`.
-- **Main thread only for the cache line.** `session.measure` reports the main conversation's cache. Per-request cache misses are flagged for every agent, by comparing each request with the previous one in the same loop. A compaction also shows up as a miss, which it is.
 - **Time to first token** is measured from when the request reaches the mod to its first streamed piece of content, so it includes network time and queueing.
-- **One session, no history.** For usage across sessions use a log-based tool. For team dashboards use Claude Code's OpenTelemetry export.
+- **The session keeps the last 30 turns** and, per turn, as many requests and calls as fit the session's caps; an older turn's group says how many were not kept.
 
 ## Develop
 
 ```bash
-claude plugin validate . --profile directory   # what Anthropic's plugin directory would refuse
+claude plugin validate . --profile directory   # what Anthropic's plugin directory would refuse; also type-checks
 claude plugin test .                           # the tests in tests/
 claude --plugin-dir .                          # a session with your working copy loaded
 ```

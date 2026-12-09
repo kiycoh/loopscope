@@ -997,7 +997,8 @@ async function notifyNew($: EngineInterface) {
     due = candidates.filter(n => !a.notified.includes(n.key))
     return due.length === 0 ? a : { ...a, notified: [...a.notified, ...due.map(n => n.key)].slice(-MAX_NOTIFIED) }
   })
-  for (const n of due) await $.ui.notify(n.text, { title: 'loopscope', key: n.key })
+  // A notification the person's Notification hook denies rejects: the rest still go, and the caller's bookkeeping too.
+  for (const n of due) await quiet($.ui.notify(n.text, { title: 'loopscope', key: n.key }))
 }
 
 /** What loopscope adds to the engine's label on an agent's row: its open call, its stuck mark, its spend in dollars. */

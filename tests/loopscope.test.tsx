@@ -4,6 +4,9 @@ import { expect, mock, test, type TestBody } from 'claude-code/testing'
 import { addFriction, agentRowLabel, billingOf, overLimit, cells, contextSources, findChurn, findStalls, hashCall, listPriceDetail, parentPath, requestsUntilCompaction, spendText, suggestRule, turnTitle, wrap } from '../hooks/register'
 import type { Activity } from '../types'
 
+// The README's samples are printed by its sample test: the kit passes console output through.
+declare const console: { log: (text: string) => void }
+
 const WIDTH = 60
 const pane = (columns = WIDTH, rows = 40, placement: 'dock' | 'inline' | 'full' = 'dock') => ({
   plugin: 'loopscope',
@@ -1201,6 +1204,37 @@ test('a stuck loop and an agent over its limit each notify once', { options: { n
   expect(agentRowLabel(stateOf(), 'agent-aaaa', 'map the auth flow', { usd: 0.5, tokens: 0 })).toBe('map the auth flow · ▲ over limit · ~$0.60')
 })
 
+test('a refused notification does not keep the next one from being sent', { options: { notify: true, agentLimitUsd: 0.5 } }, async ($, on) => {
+  mock.clock(on)
+  const sent: string[] = []
+  on('ui.notify', (_, e) => {
+    sent.push(e.text)
+    // the person's Notification hook denies the first
+    if (sent.length === 1) throw new Error('denied')
+    return { value: { isSent: true, channel: 'terminal_bell' } as const }
+  })
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: 'ok' }))
+  on('session.measure', () => ({ changed: ['cost'] }))
+  on('agent.spawn', (_, e) => ({ model: 'claude-sonnet-5-5', agentId: e.subagentType === 'Explore' ? 'agent-aaaa' : 'agent-bbbb' }))
+  on('agent.list', () => ({
+    value: [
+      { id: 'agent-aaaa', taskStatus: 'running', cost: { usd: 0.6 }, hasRow: true, tokenCount: 40_000 },
+      { id: 'agent-bbbb', taskStatus: 'running', cost: { usd: 0.7 }, hasRow: true, tokenCount: 50_000 },
+    ] as unknown as AgentInfo[],
+  }))
+  await $.session.measure({ changed: ['cost'], context: { window: 200_000 }, rateLimits: [], cost: { usd: 1 } } as never)
+  await $.turn.start({ text: 'look around', turnId: 't1' })
+  for (const subagentType of ['Explore', 'Plan']) {
+    await $.agent.spawn({ tool_use_id: `tu-${subagentType}`, prompt: 'look', description: 'look', subagentType, parentModel: 'claude-opus-5-5', background: true, fork: false } as never)
+  }
+  await $.turn.complete({ turnId: 't1', answer: 'ok', durationMs: 1, reason: 'answer' } as never)
+  // the turn's end reads the agents' ledgers without waiting: the mount lets that finish
+  const ui = await $.ui.mount(pane())
+  expect(sent).toEqual(['Explore passed its limit: ~$0.60', 'Plan passed its limit: ~$0.70'])
+  await ui.unmount()
+})
+
 test('notifications stay off when the option is off', { options: { notify: false, agentLimitUsd: 0.5 } }, async ($, on) => {
   const { sent } = await stuckAndOverLimit($, on)
   const ui = await $.ui.mount(pane())
@@ -1260,6 +1294,87 @@ test('an agent Claude Code draws no row for has no transcript to open', async ($
   expect(viewed).toEqual([])
   // the row still opens its details
   expect(await lineWith(ui, /├ model/)).toBeDefined()
+  await ui.unmount()
+})
+
+test('the README sample: one script whose figures add up', async ($, on) => {
+  const clock = mock.clock(on, { now: Date.parse('2026-12-09T09:14:00') })
+  let spent = 0
+  // what each request adds to the engine's estimate, in the order the requests run
+  const requestCosts = [0.31, 0.6, 0.54, 0.42]
+  let requestsRun = 0
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: 'ok' }))
+  on('session.measure', () => ({ changed: ['cost', 'context'] }))
+  on('session.usage', () => ({ value: { startedAt: 0, rateLimits: [], context: { window: 200_000 }, cost: { usd: spent } } as never }))
+  on('session.compact', (_, e) => ({ messages: e.messages, tokensBefore: 168_000, tokensAfter: 41_000 }))
+  on('agent.spawn', () => ({ model: 'claude-sonnet-5-5', agentId: 'agent-aaaa' }))
+  on('agent.list', () => ({ value: [{ id: 'agent-aaaa', taskStatus: 'completed', cost: { usd: 0.12 }, hasRow: true, tokenCount: 30_000 }] as unknown as AgentInfo[] }))
+  on('turn.step', async function* (_, e) {
+    await clock.advance(1500)
+    yield { kind: 'text', index: 0, text: 'ok' }
+    spent += requestCosts[requestsRun++] ?? 0
+    return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: usage(1_000, 900, 60_000, 4_000) }
+  })
+  on('tool.check', (_, e) => {
+    const command = String((e.input as { command?: string }).command ?? '')
+    if (command.startsWith('git push')) return { decision: 'deny', rule: 'Bash(git push:*)' }
+    if (command.startsWith('rm')) return { decision: 'ask', reason: 'Bash needs approval' }
+    return { decision: 'allow' }
+  })
+  on('tool.run', async () => {
+    await clock.advance(800)
+    return { result: 'x' }
+  })
+  on('classic.PostToolUse', () => ({}))
+  on('classic.PostToolUseFailure', () => ({}))
+  const measure = () => $.session.measure({ changed: ['cost', 'context'], context: { window: 200_000, tokens: 124_000, percent: 62 }, rateLimits: [], cost: { usd: spent } } as never)
+  const step = async (turnId: string, index: number) => {
+    const stream = $.turn.step({ turnId, index, model: 'claude-opus-5-5', messageCount: 1 })
+    while (!(await stream.next()).done) {}
+  }
+  const messages = [{ role: 'user', text: 'hello', toolUses: [] }]
+
+  await measure()
+  await $.turn.start({ text: 'map the auth flow', turnId: 't1' })
+  await $.agent.spawn({ tool_use_id: 'tu-a', prompt: 'map it', description: 'map the auth flow', subagentType: 'Explore', parentModel: 'claude-opus-5-5', background: false, fork: false } as never)
+  await step('t1', 0)
+  await $.turn.complete({ turnId: 't1', answer: 'ok', durationMs: 1, reason: 'answer' } as never)
+  await measure()
+
+  await clock.advance(60_000)
+  await $.turn.start({ text: 'review the session module', turnId: 't2' })
+  await step('t2', 0)
+  await callTool($, { tool: 'Read', file_path: '/repo/auth/session.ts' }, { response: 'x'.repeat(40_000) })
+  await $.session.compact({ trigger: 'auto', messages } as never)
+  await $.tool.call({ tool: 'Bash', command: 'git push --force', tool_use_id: 'tu-push' } as never)
+  await $.tool.call({ tool: 'Bash', command: 'rm -rf build', tool_use_id: 'tu-rm' } as never)
+  await step('t2', 1)
+  await $.turn.complete({ turnId: 't2', answer: 'ok', durationMs: 1, reason: 'answer' } as never)
+  await measure()
+
+  await clock.advance(120_000)
+  await $.session.compact({ trigger: 'manual', messages } as never)
+  await $.turn.start({ text: 'fix the auth tests', turnId: 't3' })
+  await step('t3', 0)
+  for (let i = 0; i < 3; i += 1) await callTool($, { tool: 'Bash', command: 'npm test -- auth' }, { error: 'exit 1' })
+  await measure()
+
+  const ui = await $.ui.mount(pane())
+  const lines = await linesOf(ui)
+  console.log(`README-SAMPLE\n${lines.join('\n')}\nREADME-END`)
+  expect(await lineWith(ui, /^╭─ Turns/)).toMatch(/ session ~\$1\.87 ──$/)
+  const figures = lines.filter(line => /^ [▶ ] \d |earlier/.test(line)).map(line => Number(/~\$([\d.]+) +$/.exec(line)![1]))
+  expect(figures).toEqual([0.42, 1.14, 0.31])
+  expect(await lineWith(ui, /stuck/)).toMatch(/▲ stuck {2}main {2}Bash npm test -- auth/)
+  expect((await linesOf(ui)).filter(line => /compacted/.test(line))).toHaveLength(2)
+  // the second turn opened, then its calls
+  await ui.press({ key: 'turn:2' })
+  await ui.press({ key: 'turn:2/calls' })
+  const afterPress = await linesOf(ui)
+  const opened = afterPress.slice(afterPress.findIndex(line => line.startsWith('╭─ Turns')))
+  console.log(`README-OPEN\n${opened.join('\n')}\nREADME-END`)
+  expect(await lineWith(ui, /calls \(/)).toMatch(/calls \(3\)/)
   await ui.unmount()
 })
 
