@@ -8,6 +8,10 @@ export type LiveStep = {
   model: string
   effort?: string
   startedAt: number
+  /** The main turn running when the request began. */
+  turn: number
+  /** The request's number in its agent, across the session, from 1. */
+  reqNo: number
   /** When the first streamed piece of content arrived: the end of time-to-first-token. */
   firstTokenAt?: number
   phase: Phase
@@ -25,6 +29,10 @@ export type StepRow = {
   model: string
   effort?: string
   startedAt: number
+  /** The main turn running when the request began. */
+  turn: number
+  /** The request's number in its agent, across the session, from 1. */
+  reqNo: number
   durationMs: number
   /** Time to the first streamed piece; absent when nothing streamed. */
   ttftMs?: number
@@ -52,6 +60,8 @@ export type Permission = {
   /** The rule, classic hook, or setting that decided, as written. */
   source?: string
   reason?: string
+  /** What kind of setting `source` is. */
+  by?: 'rule' | 'hook' | 'setting' | 'plugin'
   /** Who answers an ask: a person (dialog), or the host program. */
   approver?: 'host' | 'person'
   /** Auto mode's classifier, when it was asked. */
@@ -63,6 +73,8 @@ export type ToolRow = {
   tool: string
   summary: string
   agentId?: string
+  /** The main turn running when the call was checked. */
+  turn: number
   /** A hash of the tool and its whole input: equal calls share it. The arguments themselves are not kept. */
   callHash: string
   /** The allow rule a person's approval of this call could become, when one is safe to suggest. */
@@ -114,6 +126,8 @@ export type AgentRow = {
   description: string
   model?: string
   isBackground: boolean
+  /** The main turn that spawned it. */
+  turn: number
   startedAt: number
   durationMs?: number
   /** The engine's estimate for this agent's own requests, in US dollars. */
@@ -139,13 +153,10 @@ export type ContextState = {
   tokens?: number
   window: number
   percent?: number
-  categories?: { id?: string; name: string; tokens: number }[]
   /** Tokens every request carries before the conversation: every used category but the messages. */
   baselineTokens?: number
   /** That baseline by where it comes from (a plugin's skills, an MCP server, a memory file), heaviest first. */
   sources?: { name: string; tokens: number }[]
-  /** Attachments inside the messages, by kind: hook-injected text, reminders. */
-  attachments?: { name: string; tokens: number }[]
   /** The token count at which auto-compaction runs; absent when it is off. */
   compactAt?: number
 }
@@ -161,9 +172,13 @@ export type Compaction = {
 
 /** What one classic (settings) hook event has cost: only runs where the hooks beneath took time, injected or blocked. */
 export type HookCost = {
+  /** The main turn the runs belong to. */
+  turn: number
   event: string
   runs: number
   ms: number
+  /** The longest single run. */
+  maxMs: number
   /** Characters of `additionalContext` handed to the model. */
   injectedChars: number
   blocks: number
@@ -186,25 +201,37 @@ export type Friction = {
   approvals: Record<string, number>
 }
 
-/** A main-thread turn that ended. */
+/** A main-thread turn: the live one has no duration yet. */
 export type TurnRow = {
   turn: number
-  durationMs: number
-  /** What the session's estimated cost grew by over the turn. */
-  costUsd?: number
+  /** The prompt's first line. */
+  title: string
+  startedAt: number
+  durationMs?: number
+  /** The session's estimated cost when the turn began: a turn's spend runs to the next turn's start. */
+  startCostUsd?: number
+  /** Over every request that began in the turn, any agent's: input + cache read + cache write, and output. */
+  tokensIn: number
+  tokensOut: number
+  /** Where the main thread's time went: its requests, its tools running, waiting on your answer, hooks. */
+  modelMs: number
+  toolsMs: number
+  youMs: number
+  hooksMs: number
+  /** How many requests, calls and agents began in the turn, kept rows or not. */
+  requests: number
+  calls: number
+  agents: number
   end?: 'answer' | 'aborted' | 'refusal' | 'error'
+  /** The kind of API failure that ended it (`overloaded`, `rate_limit`). */
+  error?: string
 }
 
 export type Activity = {
+  /** The last main turn begun; 0 before any. */
   turn: number
-  turnStartedAt?: number
-  turnEndedAt?: number
-  /** Why the main turn ended, as `turn.complete` said. */
-  turnEnd?: 'answer' | 'aborted' | 'refusal' | 'error'
-  /** The kind of API failure that ended the main turn (`overloaded`, `rate_limit`). */
-  turnError?: string
-  /** The session's estimated cost when the turn began; absent when none was known yet. */
-  turnStartCostUsd?: number
+  /** Requests begun so far by each agent (`main` for the main thread). */
+  reqCounts: Record<string, number>
   live: LiveStep[]
   steps: StepRow[]
   tools: ToolRow[]
@@ -217,7 +244,7 @@ export type Activity = {
   friction: Friction
   compactions: Compaction[]
   hooks: HookCost[]
-  /** The turns that ended, oldest first. */
+  /** The turns, oldest first, the live one last. */
   turns: TurnRow[]
   /** The session's estimated cost so far, in US dollars. */
   sessionCostUsd?: number

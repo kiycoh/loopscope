@@ -2,8 +2,8 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionContextBreakdown, TurnStepChunk } from 'claude-code'
 
 import type {
-  Activity, AgentRow, CacheState, Compaction, ContextState, Friction, LiveStep, LoopTotals, Permission, Phase, StepRow,
-  ToolRow, Totals, TurnRow,
+  Activity, AgentRow, CacheState, Compaction, ContextState, Friction, HookCost, LiveStep, LoopTotals, Permission, Phase,
+  StepRow, ToolRow, Totals, TurnRow,
 } from '../types'
 
 const PANE = 'loopscope'
@@ -22,14 +22,14 @@ const AGENT_REFRESH_TICKS = 5
 const IDLE_REDRAW_TICKS = 15
 // A loop that makes the same call, or meets the same error, this many times in a row looks stuck.
 const STALL_REPEATS = 3
-// Tool results that added fewer prompt tokens than this get no row under Context.
+// Tool results that added fewer prompt tokens than this get no row under Context; this many is a big one.
 const HOG_MIN_TOKENS = 2000
+const BIG_RESULT_TOKENS = 15_000
 // A person's approvals of one rule before it is suggested as an allow rule.
 const RULE_MIN_APPROVALS = 3
 // Pane heights below which the layout tightens: fewer rows per frame, then one title rule per frame.
 const ROOMY_ROWS = 30
 const FRAMED_ROWS = 20
-const SPARK_POINTS = 10
 const NO_RESPONSE = 'no response'
 const MAX_COMPACTIONS = 5
 const MAX_TURNS = 30
@@ -50,7 +50,10 @@ const REREAD_REPEATS = 3
 const EDIT_REPEATS = 5
 // The forecast of the next compaction is shown from this many requests away.
 const COMPACT_FORECAST_REQUESTS = 50
-const TTL_MS = { '5m': 300_000, '1h': 3_600_000 } as const
+// One hook run this long is a slow hook.
+const SLOW_HOOK_MS = 1000
+// With the footer off, a warm cache shows in Now only once less than this is left.
+const WARM_CACHE_SHOWN_MS = 300_000
 
 const NO_TOTALS: Totals = {
   requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, tools: 0, toolErrors: 0,
@@ -58,11 +61,11 @@ const NO_TOTALS: Totals = {
 }
 const NO_FRICTION: Friction = { waitedOnPersonMs: 0, ranMs: 0, approvals: {} }
 const EMPTY: Activity = {
-  turn: 0, live: [], steps: [], tools: [], agents: [], main: NO_TOTALS, loops: [], rateLimits: [], friction: NO_FRICTION,
+  turn: 0, reqCounts: {}, live: [], steps: [], tools: [], agents: [], main: NO_TOTALS, loops: [], rateLimits: [], friction: NO_FRICTION,
   compactions: [], hooks: [], turns: [],
 }
 // Change the tag when Activity's fields change: an old stored value is declined.
-const activity = atom({ plugin: 'loopscope', key: 'activity' } as const, EMPTY, { shape: 'activity-6' })
+const activity = atom({ plugin: 'loopscope', key: 'activity' } as const, EMPTY, { shape: 'activity-7' })
 const tick = atom({ plugin: 'loopscope', key: 'tick' } as const, 0)
 const expanded = atom({ plugin: 'loopscope', key: 'expanded' } as const, '')
 const chatRefusal = atom({ plugin: 'loopscope', key: 'chatRefusal' } as const, '')
@@ -77,6 +80,52 @@ let cacheExpiresAt: number | undefined
 
 // Bookkeeping never breaks the session: its failures are dropped.
 const quiet = (work: Promise<unknown>) => work.catch(() => undefined)
+
+// ── turns ───────────────────────────────────────────────────────────────────
+
+const MAX_TITLE_CHARS = 80
+const MIN_COLUMNS_FOR_MODEL = 40
+// Hook events that come before the turn they belong to.
+const BEFORE_TURN = new Set(['SessionStart', 'UserPromptSubmit'])
+
+/**
+ * A turn's title: the prompt's first line that has text, its spaces collapsed. A turn the engine began with a message
+ * of its own (an agent's hand-back, a task's notification) opens with a tag: the tag's name stands for it; a slash
+ * command, by the command as typed.
+ */
+export function turnTitle(text: string): string {
+  const command = /<command-name>([^<]+)<\/command-name>/.exec(text)?.[1]
+  if (command !== undefined) {
+    const args = /<command-args>([^<]*)<\/command-args>/.exec(text)?.[1]?.trim()
+    return (args ? `${command.trim()} ${args}` : command.trim()).replace(/\s+/g, ' ').slice(0, MAX_TITLE_CHARS)
+  }
+  const line = text.split('\n').map(part => part.replace(/\s+/g, ' ').trim()).find(part => part !== '') ?? ''
+  const tag = /^<([a-z][\w-]*)[^>]*>/i.exec(line)?.[1]
+  return tag === undefined ? line.slice(0, MAX_TITLE_CHARS) : `[${tag.replace(/[-_]/g, ' ')}]`
+}
+
+/** The main turn last begun, while it runs. */
+function runningTurn(a: Activity): TurnRow | undefined {
+  const last = a.turns.find(t => t.turn === a.turn)
+  return last !== undefined && last.durationMs === undefined ? last : undefined
+}
+
+/** The row a nested row sits in: `turn:3/calls/tu-1`, `turn:3/calls`, `turn:3`, then none. */
+export const parentPath = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf('/')))
+
+const withTurn = (a: Activity, turn: number, change: (t: TurnRow) => TurnRow): Activity =>
+  a.turns.some(t => t.turn === turn) ? { ...a, turns: a.turns.map(t => (t.turn === turn ? change(t) : t)) } : a
+
+/**
+ * Each listed turn's spend: from its start to the next turn's start, the newest to the session's total. The column
+ * adds up to the total less the oldest turn's start, which is what `earlier` shows.
+ */
+function turnCosts(a: Activity): Map<number, number | undefined> {
+  return new Map(a.turns.map((t, i) => {
+    const end = i + 1 < a.turns.length ? a.turns[i + 1]!.startCostUsd : a.sessionCostUsd
+    return [t.turn, end === undefined || t.startCostUsd === undefined ? undefined : Math.max(0, end - t.startCostUsd)]
+  }))
+}
 
 // ── what a call is ──────────────────────────────────────────────────────────
 
@@ -147,6 +196,8 @@ export type Stall = {
   count: number
   /** Set when the repeats share an error rather than an input. */
   error?: string
+  /** When the first of the repeated calls began. */
+  firstAt: number
 }
 
 const trailing = (rows: readonly ToolRow[], isSame: (t: ToolRow) => boolean) => {
@@ -168,7 +219,10 @@ export function findStalls(tools: readonly ToolRow[]): Stall[] {
       : 0
     const count = Math.max(sameCall, sameError)
     if (count < STALL_REPEATS) continue
-    stalls.push({ agentId, tool: last.tool, summary: last.summary, count, error: sameError >= sameCall ? last.error : undefined })
+    stalls.push({
+      agentId, tool: last.tool, summary: last.summary, count, error: sameError >= sameCall ? last.error : undefined,
+      firstAt: calls[calls.length - count]!.startedAt,
+    })
   }
   return stalls
 }
@@ -285,8 +339,19 @@ function attributeGrowth(a: Activity, row: StepRow, before: Totals): ToolRow[] {
   return a.tools.map(t => (added.has(t.id) ? { ...t, addedTokens: added.get(t.id) } : t))
 }
 
-// A request with usage counts toward its loop; one cut short (no usage) is listed but adds nothing.
+// A request is counted in the turn it began in: its tokens, and for the main thread its time.
 function recordStep(a: Activity, row: StepRow, hasUsage: boolean): Activity {
+  return withTurn(recordRequest(a, row, hasUsage), row.turn, t => ({
+    ...t,
+    requests: t.requests + 1,
+    tokensIn: t.tokensIn + (hasUsage ? row.input + row.cacheRead + row.cacheWrite : 0),
+    tokensOut: t.tokensOut + (hasUsage ? row.output : 0),
+    modelMs: t.modelMs + (row.agentId === undefined ? row.durationMs : 0),
+  }))
+}
+
+// A request with usage counts toward its loop; one cut short (no usage) is listed but adds nothing.
+function recordRequest(a: Activity, row: StepRow, hasUsage: boolean): Activity {
   if (!hasUsage) return { ...a, steps: [...a.steps, row].slice(-MAX_STEPS) }
   const before = loopTotals(a, row.agentId)
   const isMiss = before.requests > 0 && row.cacheRead < before.lastPromptTokens * CACHE_MISS_SHARE
@@ -340,16 +405,19 @@ export function addFriction(f: Friction, t: ToolRow, durationMs: number): Fricti
   }
 }
 
-function toolRow(tool: string, args: unknown, id: string, agentId: string | undefined, startedAt: number): ToolRow {
+function toolRow(tool: string, args: unknown, id: string, agentId: string | undefined, startedAt: number, turn: number): ToolRow {
   // The call's id rides along: a command that polls is told apart by it (hashCall).
   const input: Record<string, unknown> = { ...(typeof args === 'object' && args !== null ? args : {}), tool, tool_use_id: id }
   const path = input.file_path ?? input.notebook_path
   return {
-    id, tool, summary: summarize(input).slice(0, MAX_SUMMARY_CHARS), agentId, startedAt, status: 'run',
+    id, tool, summary: summarize(input).slice(0, MAX_SUMMARY_CHARS), agentId, turn, startedAt, status: 'run',
     callHash: hashCall(input), suggestedRule: suggestRule(input),
     fileHash: typeof path === 'string' ? hashText(path) : undefined,
   }
 }
+
+const addCall = (a: Activity, row: ToolRow): Activity =>
+  withTurn({ ...a, tools: [...a.tools, row].slice(-MAX_TOOLS) }, row.turn, t => ({ ...t, calls: t.calls + 1 }))
 
 type ToolEnd = {
   status: 'ok' | 'err' | 'deny'
@@ -376,11 +444,19 @@ function endTool(a: Activity, id: string, now: number, end: ToolEnd): Activity {
     denied: status === 'deny' ? end.text : undefined,
     error: status === 'err' ? end.text : undefined,
   }
-  return withLoop(
+  const ended = withLoop(
     { ...changeTool(a, id, () => done), friction: addFriction(a.friction, done, durationMs) },
     before.agentId,
     t => ({ ...t, tools: t.tools + 1, toolErrors: t.toolErrors + (status === 'err' ? 1 : 0) }),
   )
+  // The main thread's time split: a subagent's own calls count inside its Agent call.
+  if (before.agentId !== undefined || ranAt === undefined) return ended
+  const waitedMs = ranAt - before.startedAt
+  return withTurn(ended, before.turn, t => ({
+    ...t,
+    toolsMs: t.toolsMs + Math.max(0, durationMs - waitedMs),
+    youMs: t.youMs + (isPersonApproval(done) ? waitedMs : 0),
+  }))
 }
 
 // A loop asks the model again, or ends its turn, only once its calls are back: one still open then ended unheard
@@ -429,8 +505,8 @@ async function watchHooks<R>($: EngineInterface, e: ClassicEvent, next: (e: neve
     if (end !== undefined && id !== undefined) {
       await update($, activity, a => {
         // A call no check announced (a mod's own, one sent straight to its server) is listed from its end.
-        const row = toolRow(e.tool_name ?? '?', e.tool_input, id, e.agent_id, now - (e.duration_ms ?? 0))
-        const known = a.tools.some(t => t.id === id) ? a : { ...a, tools: [...a.tools, row].slice(-MAX_TOOLS) }
+        const row = toolRow(e.tool_name ?? '?', e.tool_input, id, e.agent_id, now - (e.duration_ms ?? 0), a.turn)
+        const known = a.tools.some(t => t.id === id) ? a : addCall(a, row)
         return endTool(known, id, now, end)
       })
       startedAt = await $.clock.now()
@@ -451,14 +527,19 @@ async function watchHooks<R>($: EngineInterface, e: ClassicEvent, next: (e: neve
         : undefined
       if (hasRun || turnError !== undefined) {
         await update($, activity, a => {
-          const found = a.hooks.find(h => h.event === e.hook_event_name)
-            ?? { event: e.hook_event_name, runs: 0, ms: 0, injectedChars: 0, blocks: 0 }
-          const counted = { ...found, runs: found.runs + 1, ms: found.ms + ms, injectedChars: found.injectedChars + injectedChars, blocks: found.blocks + blocks }
-          return {
-            ...a,
-            turnError: turnError ?? a.turnError,
-            hooks: hasRun ? [...a.hooks.filter(h => h.event !== e.hook_event_name), counted] : a.hooks,
+          const errored = turnError === undefined ? a : withTurn(a, a.turn, t => ({ ...t, error: turnError }))
+          if (!hasRun) return errored
+          const turn = runningTurn(a) !== undefined || !BEFORE_TURN.has(e.hook_event_name) ? a.turn : a.turn + 1
+          const found = a.hooks.find(h => h.turn === turn && h.event === e.hook_event_name)
+            ?? { turn, event: e.hook_event_name, runs: 0, ms: 0, maxMs: 0, injectedChars: 0, blocks: 0 }
+          const counted = {
+            ...found, runs: found.runs + 1, ms: found.ms + ms, maxMs: Math.max(found.maxMs, ms),
+            injectedChars: found.injectedChars + injectedChars, blocks: found.blocks + blocks,
           }
+          const hooks = [...a.hooks.filter(h => h !== found && h.turn > a.turn - MAX_TURNS), counted]
+          return e.agent_id === undefined
+            ? withTurn({ ...errored, hooks }, turn, t => ({ ...t, hooksMs: t.hooksMs + ms }))
+            : { ...errored, hooks }
         })
       }
     }
@@ -521,7 +602,10 @@ async function priceLoop($: EngineInterface, agentId: string | undefined, endedK
 async function priceTurnStart($: EngineInterface, turn: number) {
   const usd = (await $.session.usage()).cost?.usd
   if (usd === undefined) return
-  await update($, activity, a => (a.turn === turn ? { ...a, sessionCostUsd: usd, turnStartCostUsd: usd } : a))
+  // A figure already known at turn.start stands: this answer may come after the turn's first spend.
+  await update($, activity, a => (a.turn === turn
+    ? withTurn({ ...a, sessionCostUsd: Math.max(a.sessionCostUsd ?? 0, usd) }, turn, t => ({ ...t, startCostUsd: t.startCostUsd ?? usd }))
+    : a))
 }
 
 // The engine's local estimate of what fills the context: no token-count requests.
@@ -529,16 +613,9 @@ async function refreshCategories($: EngineInterface) {
   const usage = await $.session.usage({ breakdown: 'summary' })
   const breakdown = usage.context.breakdown
   const used = (breakdown?.categories ?? []).filter(category => category.kind === 'used' && category.tokens > 0)
-  const categories = used
-    .sort((x, y) => y.tokens - x.tokens)
-    .map(category => ({ id: category.id, name: category.name, tokens: category.tokens }))
   const more: Partial<ContextState> = {
-    categories,
     baselineTokens: used.reduce((n, c) => n + (c.id === 'messages' || c.isDeferred ? 0 : c.tokens), 0),
     sources: contextSources(breakdown),
-    attachments: [...(breakdown?.messageBreakdown?.attachmentsByType ?? [])]
-      .filter(attachment => attachment.tokens > 0).sort(heaviestFirst).slice(0, 4)
-      .map(attachment => ({ name: attachment.name, tokens: attachment.tokens })),
     compactAt: breakdown?.isAutoCompactEnabled ? breakdown.autoCompactThreshold : undefined,
   }
   await update($, activity, a => ({ ...a, context: a.context && { ...a.context, ...more } }))
@@ -607,11 +684,6 @@ export function wrap(text: string, max: number, limit: number): string[] {
   return lines.length <= limit ? lines : [...lines.slice(0, limit - 1), cutTo(lines.slice(limit - 1).join(''), max)]
 }
 
-const SPARK = '▁▂▃▄▅▆▇█'
-const spark = (values: number[]) => {
-  const top = Math.max(...values)
-  return values.map(v => SPARK[top > 0 ? Math.min(7, Math.floor((v / top) * 7.999)) : 0]).join('')
-}
 
 // ── lines of colored segments ───────────────────────────────────────────────
 
@@ -703,6 +775,10 @@ function bodyLine(left: Line, right: Line, width: number, isFramed: boolean, isI
 type Row = {
   /** A row with a key is a button: pressing it shows or hides its details. */
   key?: string
+  /** The path a press opens, when it is not the row's own key: an item shown in Turns. */
+  target?: string
+  /** A press opens rows under it rather than details. */
+  opens?: boolean
   line: Line
   right?: Line
   notes?: Line[]
@@ -726,13 +802,6 @@ const STATUS_ICON = { run: '⟳', ok: '✓', err: '✗', deny: '⊘', completed:
 const statusColor = (status: string) =>
   status === 'run' ? 'warning' : status === 'ok' || status === 'completed' ? 'success' : 'error'
 
-const CATEGORY_NAMES: Record<string, string> = {
-  system_prompt: 'system', system_tools: 'tools', mcp_tools: 'mcp', mcp_instructions: 'mcp info',
-  custom_agents: 'agents', memory_files: 'memory', skills: 'skills', messages: 'messages',
-}
-const categoryName = (category: { id?: string; name: string }) =>
-  (category.id && CATEGORY_NAMES[category.id]) ?? category.name.toLowerCase()
-
 const RATE_LIMIT_NAMES: Record<string, string> = { five_hour: '5h', seven_day: '7d', spend_limit: 'spend' }
 
 function tokensPerSecond(s: StepRow): number | undefined {
@@ -744,7 +813,7 @@ function tokensPerSecond(s: StepRow): number | undefined {
 const promptOf = (s: { input: number; cacheRead: number; cacheWrite: number }) => s.input + s.cacheRead + s.cacheWrite
 
 /** Why a tool call ran or did not, in a few words. */
-function toolNote(t: ToolRow, now: number): Seg | undefined {
+function toolNote(t: ToolRow): Seg | undefined {
   const p = t.permission
   const auto = p?.judge && p.judge.decision !== 'ask' ? p.judge : undefined
   if (t.status === 'deny') {
@@ -754,15 +823,11 @@ function toolNote(t: ToolRow, now: number): Seg | undefined {
   }
   if (t.status === 'err' && t.error) return seg(t.error, { color: 'error' })
   if (p === undefined || (p.decision === 'allow' && auto === undefined)) return undefined
-  if (t.ranAt === undefined) {
-    if (t.status !== 'run') return undefined
-    // No event says when an ask is answered: until the call ends, it was asked, and may be running.
-    const who = auto || p.judge ? 'auto mode deciding' : p.approver === 'host' ? 'asked the host' : 'asked you'
-    return seg(`${who} · ${secs(now - t.startedAt)}`, { color: 'warning' })
-  }
+  // A call still waiting on its answer is Now's to show.
+  if (t.ranAt === undefined) return undefined
   const waited = secs(t.ranAt - t.startedAt)
   // The classifier's stock phrase for a call it let through says no more than "ok".
-  const autoReason = auto?.reason === undefined || /^\s*not flagged\b/i.test(auto.reason) ? 'ok' : auto.reason
+  const autoReason = isStockReason(auto?.reason) ? 'ok' : auto?.reason
   if (auto) return dim(`auto: ${autoReason} · waited ${waited}`)
   // With nobody to ask (a headless run) the mode settles the ask itself.
   const who = p.approver === 'host' ? 'host approved' : p.approver === 'person' ? 'you approved' : 'allowed when asked'
@@ -805,11 +870,13 @@ type View = {
   open: string
   /** Why the conversation did not move to the tool call last pressed; empty when it moved. */
   chatRefusal: string
+  /** The footer shows the session's glance values: the pane leaves them out. */
+  isFooterOn: boolean
 }
 
 // Stalls of loops still at work: the main thread while a turn runs, a subagent while it runs.
 function activeStalls(a: Activity): Stall[] {
-  const isTurnRunning = a.turnStartedAt !== undefined && a.turnEndedAt === undefined
+  const isTurnRunning = runningTurn(a) !== undefined
   const agentById = new Map(a.agents.filter(ag => ag.agentId).map(ag => [ag.agentId!, ag]))
   return findStalls(a.tools).filter(stall => {
     if (stall.agentId === undefined) return isTurnRunning
@@ -819,186 +886,114 @@ function activeStalls(a: Activity): Stall[] {
 }
 
 const stallText = (stall: Stall, who: (agentId?: string) => string) =>
-  `stuck? ${stall.agentId === undefined ? '' : `${who(stall.agentId)}: `}${stall.tool} ${stall.summary}`.trimEnd()
-  + ` · same ${stall.error === undefined ? 'call' : 'error'} ${stall.count}×`
+  `stuck ${stall.agentId === undefined ? '' : `${who(stall.agentId)} `}${stall.tool} ${stall.summary}`.trimEnd() + ` ×${stall.count}`
 
-function turnSection(v: View): Section {
+const phaseText = (l: LiveStep) =>
+  l.phase === 'thinking' ? `thinking ${k(l.thinkingChars)}`
+  : l.phase === 'writing' ? `writing ${k(l.textChars)}`
+  : l.phase === 'calling' ? `calling ${l.tool ?? '?'}`
+  : 'waiting'
+
+/** What runs now and what to look at now: the main thread and agents with no row of their own, then anomalies. */
+function nowSection(v: View): Section | undefined {
   const { a, now } = v
-  // The turn's own share needs the cost as it stood when the turn began.
-  const turnCost = a.sessionCostUsd !== undefined && a.turnStartCostUsd !== undefined && a.sessionCostUsd > a.turnStartCostUsd
-    ? [seg(usd(a.sessionCostUsd - a.turnStartCostUsd)), dim(' of ')]
-    : []
-  const cost = a.sessionCostUsd === undefined ? [] : [dim(' · '), ...turnCost, seg(usd(a.sessionCostUsd))]
-  const took = a.turnEndedAt === undefined || a.turnStartedAt === undefined ? '' : secs(a.turnEndedAt - a.turnStartedAt)
-  const time = a.turnStartedAt === undefined ? []
-    : a.turnEndedAt === undefined ? [seg(secs(now - a.turnStartedAt))]
-    : a.turnEnd === 'error' ? [seg(`✗ ${a.turnError ?? 'API error'} after ${took}`, { color: 'error' })]
-    : a.turnEnd === 'refusal' ? [seg(`⊘ refused after ${took}`, { color: 'error' })]
-    : a.turnEnd === 'aborted' ? [dim(`interrupted after ${took}`)]
-    : [dim(`done in ${took}`)]
-  const topRight = [...time, ...cost]
-  if (topRight[0]?.text === ' · ') topRight.shift()
+  const turn = runningTurn(a)
+  const cap = v.isRoomy ? 4 : v.isFramed ? 2 : 1
+  const warning = { color: 'warning' }
 
-  const liveRows: Row[] = a.live.slice(v.isRoomy ? -4 : v.isFramed ? -2 : -1).map(l => {
-    const doing =
-      l.phase === 'thinking' ? `thinking ${k(l.thinkingChars)}`
-      : l.phase === 'writing' ? `writing ${k(l.textChars)}`
-      : l.phase === 'calling' ? `calling ${l.tool ?? '?'}`
-      : 'waiting'
-    const model = shortModel(l.model) + (l.effort ? `·${l.effort}` : '')
-    return {
-      line: [seg('▶ ', { color: 'warning' }), seg(`${v.who(l.agentId)} #${l.index} `), dim(model), seg(`  ${doing}`)],
-      right: [seg(secs(now - l.startedAt))],
-    }
-  })
-  const idle: Row = {
-    line: [dim(a.turnStartedAt === undefined ? 'no turns yet' : a.turnEndedAt === undefined ? 'between requests' : 'idle')],
-  }
-  const stallRows: Row[] = v.stalls.slice(0, 2).map((stall, i) => ({
-    key: `stall:${i}`,
-    line: [seg('▲ ', { color: 'warning' }), seg(stallText(stall, v.who), { color: 'warning' })],
-    details: [
-      detail('loop', v.who(stall.agentId)),
-      detail('call', `${stall.tool} ${stall.summary}`),
-      stall.error === undefined ? detail('repeats', `the same input ${stall.count}× in a row`) : detail('error', stall.error),
-    ],
-  }))
-
-  const churnRows: Row[] = v.churn.slice(0, v.isRoomy ? 2 : v.isFramed ? 1 : 0).map(c => ({
-    line: [
-      seg('↻ ', { color: 'warning' }),
-      seg(`${c.agentId === undefined ? '' : `${v.who(c.agentId)}: `}${c.kind} ${c.count}×  `),
-      dim(c.summary),
-    ],
-  }))
-
-  // The turn the frame's top line is about is left out.
-  const earlier = a.turns.filter(t => t.turn !== a.turn).reverse()
-  const spentIn = (t: TurnRow) => (t.costUsd === undefined ? secs(t.durationMs) : `${usd(t.costUsd)} ${secs(t.durationMs)}`)
-  const turnRows: Row[] = earlier.length > 0 && v.isFramed
-    ? [{
-      key: 'turns',
-      line: [dim(`earlier · ${earlier.map(t => `${t.turn}: ${spentIn(t)}`).join(' · ')}`)],
-      details: earlier.slice(0, 10).map(t => detail(`Turn ${t.turn}`, `${spentIn(t)}${t.end === undefined || t.end === 'answer' ? '' : ` · ${t.end}`}`)),
-    }]
-    : []
-
-  let bottomLeft: Line | undefined
-  let cacheRule: Line = []
-  const cache = a.cache
-  if (cache) {
-    const causes = cache.lastMissCauses?.length ? [dim(` · miss: ${cache.lastMissCauses.join(', ')}`)] : []
-    const left = cache.expiresAt === undefined ? 0 : cache.expiresAt - now
-    if (left > 0) {
-      const color = left < 60_000 ? 'warning' : 'success'
-      bottomLeft = [dim('cache '), { text: '', gauge: left / TTL_MS[cache.ttl], color }, seg(` ${countdown(left)} left`), ...causes]
-      cacheRule = [dim(' · cache '), seg(countdown(left), { color })]
-    } else {
-      const rewrite = cache.recacheTokens ? [dim(` · next rewrites ${k(cache.recacheTokens)}`)] : []
-      bottomLeft = [dim('cache '), seg('○ cold', { color: 'error' }), ...rewrite, ...causes]
-      cacheRule = [dim(' · cache '), seg('cold', { color: 'error' })]
-    }
-  }
-  return {
-    title: a.turnStartedAt === undefined ? 'loopscope' : `Turn ${a.turn}`,
-    topRight,
-    bottomLeft,
-    ruleRight: [...topRight, ...cacheRule],
-    rows: [...(liveRows.length > 0 ? liveRows : [idle]), ...stallRows, ...churnRows, ...turnRows],
-  }
-}
-
-function agentsSection(v: View): Section | undefined {
-  const { a, now } = v
-  const loopOf = (agentId?: string) => (agentId === undefined ? undefined : a.loops.find(l => l.agentId === agentId))
-  const depthOf = (ag: AgentRow) => {
-    let depth = 0
-    for (let p = ag.parentAgentId; p !== undefined && depth < 4; p = v.agentById.get(p)?.parentAgentId) depth += 1
-    return depth
-  }
-  const agentRows: Row[] = a.agents.slice(v.isRoomy ? -6 : v.isFramed ? -3 : -2).map(ag => {
-    const spent = loopOf(ag.agentId)
-    const prompt = spent ? promptOf(spent) : 0
-    return {
-      key: `agent:${ag.toolUseId}`,
+  const loops = new Set<string | undefined>()
+  if (turn !== undefined) loops.add(undefined)
+  for (const l of a.live) loops.add(l.agentId)
+  for (const t of a.tools) if (t.status === 'run') loops.add(t.agentId)
+  const live: Row[] = []
+  for (const agentId of [...loops].sort((x, y) => (x === undefined ? -1 : y === undefined ? 1 : 0))) {
+    const step = a.live.filter(l => l.agentId === agentId).pop()
+    const call = a.tools.filter(t => t.status === 'run' && t.agentId === agentId).pop()
+    if (step === undefined && call === undefined) continue
+    const model = step?.model ?? a.steps.filter(s => s.agentId === agentId).pop()?.model
+    live.push({
       line: [
-        seg(`${STATUS_ICON[ag.status === 'deny' ? 'deny' : ag.status]} `, { color: statusColor(ag.status) }),
-        seg(`${'  '.repeat(depthOf(ag))}${ag.type}  `),
-        seg(ag.description, { dim: ag.status !== 'run' }),
+        seg(agentId === undefined ? '◆ ' : '⟳ ', { color: agentId === undefined ? 'claude' : 'warning' }),
+        seg(`${v.who(agentId)}  `),
+        // Narrower than this, the model would cut the phase short: the phase says more.
+        ...(model !== undefined && !v.isFooterOn && v.width >= MIN_COLUMNS_FOR_MODEL ? [dim(`${shortModel(model)}  `)] : []),
+        seg(step ? phaseText(step) : `calling ${call!.tool} ${call!.summary}`),
       ],
+      right: [seg(secs(now - (step?.startedAt ?? call!.startedAt)))],
+    })
+  }
+
+  const stuck: Row[] = v.stalls.slice(0, 2).map((stall, i) => {
+    const since = a.steps.filter(s => s.agentId === stall.agentId && s.startedAt >= stall.firstAt && s.costUsd !== undefined)
+    return {
+      key: `stall:${i}`,
+      line: [seg('▲ stuck', warning), seg(`  ${v.who(stall.agentId)}  `), seg(`${stall.tool} ${stall.summary}`)],
       right: [
-        ...(ag.costUsd === undefined ? [] : [dim(`${usd(ag.costUsd)}  `)]),
-        seg(secs(ag.durationMs ?? now - ag.startedAt), { dim: ag.status !== 'run' }),
+        seg(`×${stall.count}`, warning),
+        ...(since.length > 0 ? [dim(`  ${usd(since.reduce((n, s) => n + s.costUsd!, 0))}`)] : []),
+        seg(`  ${secs(now - stall.firstAt)}`),
       ],
       details: [
-        detail('model', `${ag.model ? shortModel(ag.model) : '?'}${ag.isBackground ? ' · background' : ''}`),
-        spent && detail('requests', `${spent.requests} · out ${k(spent.output)} · prompt ${k(prompt)} (${pct(spent.cacheRead, prompt)}% cached)`),
-        spent && spent.tools > 0 && detail('tools', `${spent.tools}${spent.toolErrors > 0 ? `, ${spent.toolErrors} failed` : ''}`),
-        ag.briefChars !== undefined && detail('handoff', `brief ${k(ag.briefChars)} chars${ag.reportChars === undefined ? '' : ` · report ${k(ag.reportChars)} chars`}`),
-        detail('status', ag.status),
-      ].filter((line): line is Line => Array.isArray(line)),
+        detail('agent', v.who(stall.agentId)),
+        detail('call', `${stall.tool} ${stall.summary}`),
+        stall.error === undefined ? detail('repeats', `the same input ${stall.count}× in a row`) : detail('error', stall.error),
+      ],
     }
   })
-  const others: Row[] = a.loops.filter(l => !v.agentById.has(l.agentId)).slice(v.isRoomy ? -2 : v.isFramed ? -1 : 0)
-    .map(l => ({ line: [dim(`· other ${l.agentId.slice(0, 6)}`)], right: [dim(`${l.requests} req`)] }))
-  if (agentRows.length + others.length === 0) return undefined
-  const main: Row[] = a.main.requests > 0
-    ? [{ line: [seg('◆ ', { color: 'claude' }), seg('main')], right: [dim(`${a.main.requests} req · out ${k(a.main.output)}`)] }]
-    : []
-  const running = a.agents.filter(ag => ag.status === 'run').length
-  const count = [seg(running > 0 ? `${running} running` : `${a.agents.length}`)]
-  return { title: 'Agents', topRight: count, ruleRight: count, rows: [...main, ...agentRows, ...others] }
-}
 
-function requestsSection(v: View): Section | undefined {
-  const { a } = v
-  if (a.steps.length === 0) return undefined
-  const measured = a.steps.filter(s => promptOf(s) > 0).slice(-SPARK_POINTS)
-  const speeds = measured.map(tokensPerSecond).filter((n): n is number => n !== undefined)
-  const hits = measured.map(s => pct(s.cacheRead, promptOf(s)))
-  const sparkLine = (label: string, values: number[], unit: string): Line =>
-    values.length === 0 ? []
-    : [dim(`${label} `), ...(values.length > 1 ? [seg(`${spark(values)} `, { color: 'suggestion' })] : []), seg(`${values[values.length - 1]}${unit}`)]
-  const speedLine = sparkLine('t/s', speeds, '')
-  const rows: Row[] = a.steps.slice(v.isRoomy ? -4 : v.isFramed ? -2 : -1).map(s => {
-    const rate = tokensPerSecond(s)
-    const prompt = promptOf(s)
-    const notes: Line[] = []
-    if (s.askedModel !== undefined) notes.push([seg(`  ▲ fallback · asked for ${shortModel(s.askedModel)}`, { color: 'warning' })])
-    if (s.typicalTtftMs !== undefined) notes.push([seg(`  ▲ slow start · typical ${secs(s.typicalTtftMs)}`, { color: 'warning' })])
-    if (s.cacheMissTokens !== undefined) {
-      notes.push(s.isAfterCompaction
-        ? [dim(`  ⇣ after compaction · rewrote ${k(s.cacheMissTokens)}`)]
-        : [seg(`  ▲ cache miss · rewrote ${k(s.cacheMissTokens)}`, { color: 'warning' })])
+  const cacheRows: Row[] = []
+  const cache = a.cache
+  if (cache !== undefined && !v.isFooterOn) {
+    const left = cache.expiresAt === undefined ? 0 : cache.expiresAt - now
+    const causes = cache.lastMissCauses?.length ? [detail('miss', cache.lastMissCauses.join(', '))] : []
+    const atStake = a.context?.tokens === undefined ? [] : [dim(` · ${k(a.context.tokens)} at stake`)]
+    if (left <= 0) {
+      const rewrite = cache.recacheTokens ? [dim(` · next rewrites ${k(cache.recacheTokens)}`)] : []
+      cacheRows.push({ key: 'cache', line: [seg('▲ cache cold', warning), ...rewrite], details: causes })
+    } else if (left < WARM_CACHE_SHOWN_MS) {
+      cacheRows.push({
+        key: 'cache',
+        line: [seg('● ', { color: left < 60_000 ? 'warning' : 'success' }), seg(`cache ${countdown(left)} left`), ...atStake],
+        details: causes,
+      })
     }
-    if (s.serverTools.length > 0 && v.isFramed) {
-      notes.push([dim(`  server: ${s.serverTools.map(t => (t.durationMs === undefined ? t.name : `${t.name} ${secs(t.durationMs)}`)).join(', ')}`)])
-    }
-    return {
-      key: `step:${s.key}`,
-      line: [
-        seg(`${s.agentId === undefined ? '' : `${v.who(s.agentId)} `}#${s.index} `),
-        dim(shortModel(s.model)),
-        // The request failed or was interrupted before a message: the turn's end says which.
-        s.stop === NO_RESPONSE ? seg('  ✗ no response', { color: 'warning' })
-        : seg(`${s.ttftMs === undefined ? '' : `  ttft ${secs(s.ttftMs)}`}  ${k(s.output)} out${rate === undefined ? '' : `  ${rate} t/s`}`),
-      ],
-      right: [...(s.costUsd === undefined ? [] : [dim(`${usd(s.costUsd)}  `)]), seg(secs(s.durationMs))],
-      notes,
-      details: [
-        detail('prompt', `${k(prompt)} · new ${k(s.input)} · read ${k(s.cacheRead)} · wrote ${k(s.cacheWrite)}`),
-        detail('output', `${k(s.output)} · stop ${s.stop}${s.effort ? ` · effort ${s.effort}` : ''}`),
-        ...(s.costUsd === undefined ? [] : [detail('cost', usd(s.costUsd))]),
-      ],
-    }
-  })
-  return {
-    title: 'Requests',
-    topRight: speedLine,
-    bottomLeft: sparkLine('hit', hits, '%'),
-    ruleRight: speedLine,
-    rows,
   }
+
+  // What happened in this turn: it stays until the turn ends, then lives in the turn's details.
+  const events: Row[] = []
+  if (turn !== undefined) {
+    for (const s of a.steps.filter(s => s.turn === turn.turn).reverse()) {
+      const where = dim(`  ${v.who(s.agentId)} req ${s.reqNo}`)
+      const pointer = (kind: string) => ({ key: `now:${kind}:${s.key}`, target: `turn:${turn.turn}/requests/${s.key}` })
+      if (s.stop === NO_RESPONSE) events.push({ ...pointer('none'), line: [seg('✗ no response', { color: 'error' }), where] })
+      if (s.askedModel !== undefined) {
+        events.push({ ...pointer('fallback'), line: [seg('▲ fallback', warning), where], right: [dim(`${shortModel(s.model)} for ${shortModel(s.askedModel)}`)] })
+      }
+      if (s.typicalTtftMs !== undefined && s.ttftMs !== undefined) {
+        events.push({ ...pointer('slow'), line: [seg('▲ slow start', warning), where], right: [dim(`${secs(s.ttftMs)} · typical ${secs(s.typicalTtftMs)}`)] })
+      }
+      if (s.cacheMissTokens !== undefined && !s.isAfterCompaction) {
+        events.push({ ...pointer('rewrote'), line: [seg(`▲ rewrote ${k(s.cacheMissTokens)}`, warning), where] })
+      }
+    }
+    for (const h of a.hooks.filter(h => h.turn === turn.turn && h.maxMs >= SLOW_HOOK_MS)) {
+      events.push({ key: `now:hook:${h.event}`, target: `turn:${turn.turn}/hooks`, line: [seg('▲ slow hook', warning), dim(`  ${h.event}`)], right: [seg(secs(h.maxMs))] })
+    }
+    for (const c of v.churn) {
+      events.push({
+        line: [
+          seg('↻ ', warning),
+          seg(`${c.kind === 'edited' ? 're-edited' : 're-read'} ${c.count}×  `),
+          dim(`${c.agentId === undefined ? '' : `${v.who(c.agentId)}: `}${c.summary}`),
+        ],
+      })
+    }
+  }
+
+  const rows = [...live.slice(0, cap), ...stuck, ...cacheRows, ...events.slice(0, cap)]
+  if (rows.length === 0) return undefined
+  const head = turn === undefined ? [dim('idle')] : [seg(`turn ${turn.turn} · ${secs(now - turn.startedAt)}`)]
+  return { title: 'Now', topRight: head, ruleRight: head, rows }
 }
 
 /** How many more main-thread requests fit before auto-compaction, at the prompt's recent growth per request. */
@@ -1013,163 +1008,360 @@ export function requestsUntilCompaction(a: Activity): number | undefined {
   return Math.max(0, Math.ceil((context.compactAt - context.tokens) / perRequest))
 }
 
+const clockTime = (at: number) => new Date(at).toTimeString().slice(0, 5)
+
+/** What fills the main conversation's context: the fixed part by source, the results that grew it, compactions. */
 function contextSection(v: View): Section | undefined {
   const { a } = v
-  const hogs = a.tools
-    .filter(t => (t.addedTokens ?? 0) >= HOG_MIN_TOKENS)
-    .sort((x, y) => y.addedTokens! - x.addedTokens!)
-    .slice(0, v.isRoomy ? 3 : v.isFramed ? 2 : 0)
   const context = a.context
-  if (context === undefined && hogs.length === 0 && a.compactions.length === 0) return undefined
-  const categories = context?.categories ?? []
-  const rows: Row[] = []
-  if (categories.length > 0) {
-    rows.push({
-      key: 'context',
-      line: [dim(categories.map(c => `${categoryName(c)} ${k(c.tokens)}`).join(' · '))],
-      details: [
-        ...categories.map(c => detail(categoryName(c), k(c.tokens))),
-        ...(context?.attachments ?? []).map(at => [dim('in messages: '), seg(`${at.name} ${k(at.tokens)}`)]),
-      ],
-    })
+  // One row per call repeated: the same read three times grew the prompt three times.
+  const merged = new Map<string, { newest: ToolRow; tokens: number; count: number }>()
+  for (const t of a.tools) {
+    if (t.addedTokens === undefined) continue
+    const key = `${t.agentId ?? ''}:${t.callHash}`
+    const before = merged.get(key)
+    merged.set(key, { newest: t, tokens: (before?.tokens ?? 0) + t.addedTokens, count: (before?.count ?? 0) + 1 })
   }
+  const results = [...merged.values()]
+    .filter(r => r.tokens >= HOG_MIN_TOKENS)
+    .sort((x, y) => y.tokens - x.tokens)
+    .slice(0, v.isRoomy ? 3 : v.isFramed ? 2 : 0)
+  if (context === undefined && results.length === 0 && a.compactions.length === 0) return undefined
+
+  const rows: Row[] = []
   const sources = context?.sources ?? []
-  if (sources.length > 0 && v.isFramed) {
-    const share = (source: { name: string; tokens: number }) => `${source.name} ${k(source.tokens)}`
+  if (sources.length > 0) {
     rows.push({
       key: 'sources',
-      line: [seg(`baseline ${k(context?.baselineTokens ?? 0)}`), dim(` · ${sources.map(share).join(' · ')}`)],
-      details: sources.map(source => [seg(k(source.tokens).padStart(5)), dim(`  ${source.name}`)]),
+      line: [seg(`fixed ${k(context?.baselineTokens ?? 0)}`), dim(`  ${sources.map(x => `${x.name} ${k(x.tokens)}`).join(' · ')}`)],
+      right: [dim('▸')],
+      details: sources.map(x => [seg(k(x.tokens).padStart(5)), dim(`  ${x.name}`)]),
     })
   }
-  const compactions = a.compactions
-  const last = compactions[compactions.length - 1]
-  if (last !== undefined && v.isFramed) {
-    const sizes = (c: Compaction) =>
-      c.tokensBefore === undefined || c.tokensAfter === undefined ? '' : ` ${k(c.tokensBefore)} → ${k(c.tokensAfter)}`
-    rows.push({
-      key: 'compactions',
-      line: [
-        seg('⇣ ', { color: 'suggestion' }),
-        seg(`${last.agentId === undefined ? '' : `${v.who(last.agentId)}: `}compacted${sizes(last)}`),
-        dim(` · ${last.trigger}${compactions.length > 1 ? ` · ${compactions.length}×` : ''}`),
-      ],
-      details: compactions.map(c => detail(v.who(c.agentId), `${c.trigger}${sizes(c)}`)),
-    })
-  }
-  for (const t of hogs) {
+  for (const r of results) {
+    const t = r.newest
     rows.push({
       key: `hog:${t.id}`,
       line: [
-        seg(`+${k(t.addedTokens!)}`.padStart(5), { color: 'warning' }),
+        r.tokens >= BIG_RESULT_TOKENS ? seg('▲ ', { color: 'warning' }) : seg('  '),
+        seg(`+${k(r.tokens)}`, { color: 'warning' }),
         seg(`  ${t.agentId === undefined ? '' : `${v.who(t.agentId)}: `}${t.tool} ${t.summary}`),
       ],
+      right: r.count > 1 ? [seg(`×${r.count}`)] : [],
       details: toolDetails(t, v.width, v.chatRefusal),
       transcriptId: t.id,
     })
   }
+  const sizes = (c: Compaction) =>
+    c.tokensBefore === undefined || c.tokensAfter === undefined ? '' : `  ${k(c.tokensBefore)} → ${k(c.tokensAfter)}`
+  for (const c of [...a.compactions].reverse().slice(0, v.isRoomy ? MAX_COMPACTIONS : v.isFramed ? 1 : 0)) {
+    rows.push({
+      line: [
+        seg('⇣ ', { color: 'suggestion' }),
+        seg(`${c.agentId === undefined ? '' : `${v.who(c.agentId)} `}compacted ${clockTime(c.at)}`),
+        dim(sizes(c)),
+      ],
+    })
+  }
+
   const percent = context?.percent
-  const size = context?.tokens === undefined ? [] : [seg(`${k(context.tokens)} of ${k(context.window)}`)]
+  const size: Line = context?.tokens === undefined ? [] : [
+    seg(`${k(context.tokens)} of ${k(context.window)}`),
+    ...(percent === undefined ? [] : [dim(' · '), seg(`${Math.round(percent)}%`, { color: heat(percent) })]),
+  ]
   const requestsLeft = requestsUntilCompaction(a)
-  const forecast = requestsLeft === undefined || requestsLeft > COMPACT_FORECAST_REQUESTS ? []
-    : [dim(requestsLeft === 0 ? ' · compacts next' : ` · compacts in ~${requestsLeft} req`)]
+  const forecast = requestsLeft === undefined || requestsLeft > COMPACT_FORECAST_REQUESTS ? undefined
+    : requestsLeft === 0 ? 'compacts next' : `compacts in ~${requestsLeft} req`
+  // With the footer on, the fill is the footer's: the frame keeps only the forecast.
+  if (v.isFooterOn) {
+    const head = forecast === undefined ? [] : [dim(forecast)]
+    return { title: 'Context', topRight: head, ruleRight: head, rows }
+  }
+  const gauge: Line = percent === undefined ? [] : [{ text: '', gauge: percent / 100, color: heat(percent) }]
   return {
     title: 'Context',
     topRight: size,
-    bottomLeft: percent === undefined ? undefined : [{ text: '', gauge: percent / 100, color: heat(percent) }, seg(` ${Math.round(percent)}%`), ...forecast],
-    ruleRight: percent === undefined ? size : [seg(`${Math.round(percent)}%`, { color: heat(percent) }), ...size.map(s => ({ ...s, text: ` · ${s.text}` }))],
+    bottomLeft: [...gauge, ...(forecast === undefined ? [] : [dim(gauge.length > 0 ? ` ${forecast}` : forecast)])],
+    ruleRight: [...size, ...(forecast === undefined ? [] : [dim(` · ${forecast}`)])],
     rows,
   }
 }
 
-function hooksSection(v: View): Section | undefined {
-  const hooks = [...v.a.hooks].sort((x, y) => y.ms - x.ms)
-  if (hooks.length === 0) return undefined
-  const total = [seg(`${hooks.reduce((n, h) => n + h.runs, 0)} runs · ${secs(hooks.reduce((n, h) => n + h.ms, 0))}`)]
-  const rows: Row[] = hooks.slice(0, v.isRoomy ? 3 : v.isFramed ? 1 : 0).map(h => ({
-    line: [
-      seg(`${h.event}  `),
-      dim(`${h.runs}×`),
-      ...(h.injectedChars > 0 ? [dim(`  +${k(h.injectedChars)} chars`)] : []),
-      ...(h.blocks > 0 ? [seg(`  blocked ${h.blocks}×`, { color: 'warning' })] : []),
-    ],
-    right: [seg(secs(h.ms))],
-  }))
-  return { title: 'Hooks', topRight: total, ruleRight: total, rows }
+// The classifier's stock phrase for a call it let through says no more than "ok".
+const isStockReason = (reason?: string) => reason === undefined || /^\s*not flagged\b/i.test(reason)
+const autoVerdict = (t: ToolRow) => (t.permission?.judge && t.permission.judge.decision !== 'ask' ? t.permission.judge : undefined)
+
+/** Who decided a call's permission, as Permissions names it. */
+export function decider(t: ToolRow): string {
+  const p = t.permission
+  if (autoVerdict(t) !== undefined) return 'auto'
+  if (p?.decision === 'ask') return p.approver === 'host' ? 'host' : 'you'
+  if (p?.by === 'rule') return 'your rule'
+  if (p?.by === 'hook') return 'hook'
+  return p?.source ?? 'auto'
 }
 
-function toolsSection(v: View, room: number): Section {
-  const { a, now } = v
-  const all = [a.main, ...a.loops]
-  const finished = all.reduce((n, t) => n + t.tools, 0)
-  const failed = all.reduce((n, t) => n + t.toolErrors, 0)
-  const running = a.tools.filter(t => t.status === 'run').length
-  const count: Line = [seg(`${finished + running}`), ...(failed > 0 ? [seg(` · ${failed} failed`, { color: 'error' })] : [])]
+// Decided by someone: asked and answered, refused, or let through by auto mode with a reason of its own.
+function isDecided(t: ToolRow): boolean {
+  if (t.status === 'run' && t.ranAt === undefined) return false
+  if (t.status === 'deny') return true
+  const auto = autoVerdict(t)
+  if (auto !== undefined) return !isStockReason(auto.reason)
+  return t.permission?.decision === 'ask'
+}
 
+/** The rule or the reason under a decided call. */
+function decisionNote(t: ToolRow): string | undefined {
+  const p = t.permission
+  const auto = autoVerdict(t)
+  if (auto !== undefined) return auto.reason ?? t.denied
+  if (p?.decision === 'ask') return t.ranAt === undefined ? p.reason ?? t.denied : `waited ${secs(t.ranAt - t.startedAt)}`
+  return p?.source ?? t.denied
+}
+
+function permissionsSection(v: View, isStuckOrWaiting: boolean): Section | undefined {
+  const { a } = v
+  const decided = a.tools.filter(isDecided).reverse().slice(0, v.isRoomy ? 4 : v.isFramed ? 2 : 1)
   const [rule, approvals] = Object.entries(a.friction.approvals).sort((x, y) => y[1] - x[1])[0] ?? []
-  const suggestion: Row[] = rule !== undefined && approvals! >= RULE_MIN_APPROVALS
+  const suggestion: Row[] = rule !== undefined && approvals! >= RULE_MIN_APPROVALS && !isStuckOrWaiting
     ? [{ line: [seg(`→ allow ${rule}? `, { color: 'suggestion' }), dim(`approved ${approvals}×`)] }]
     : []
-
-  // Newest call first; the suggestion goes last, beside the time waited on you it would save.
-  const rows: Row[] = []
-  const costs: number[] = []
-  let left = Math.max(v.isFramed ? 3 : 1, room - suggestion.length * (v.isRoomy ? 2 : 1))
-  for (const t of [...a.tools].reverse()) {
-    const gap = v.isRoomy && rows.length > 0 ? 1 : 0
-    if (left < 1 + gap) break
-    const note = toolNote(t, now)
-    const key = `tool:${t.id}`
-    const cost = 1 + gap + (note && left >= 2 + gap ? 1 : 0)
-    rows.push({
-      key,
+  const waited = a.friction.waitedOnPersonMs
+  if (decided.length + suggestion.length === 0 && waited === 0) return undefined
+  const rows: Row[] = decided.map(t => {
+    const note = decisionNote(t)
+    return {
+      key: `tool:${t.id}`,
       line: [
         seg(`${STATUS_ICON[t.status]} `, { color: statusColor(t.status) }),
-        seg(`${t.agentId === undefined ? '' : `↳${v.who(t.agentId)} `}${t.tool.replace(/^mcp__/, '')}  `),
-        seg(t.summary, { dim: t.status !== 'run' }),
+        seg(`${t.agentId === undefined ? '' : `${v.who(t.agentId)}: `}${t.tool.replace(/^mcp__/, '')} `),
+        seg(t.summary),
       ],
-      right: [seg(secs(t.durationMs ?? now - t.startedAt), { dim: t.status !== 'run' })],
-      notes: note && left >= 2 + gap ? [[dim('  └ '), note]] : [],
+      right: [dim(decider(t))],
+      notes: note === undefined ? [] : [[dim('  └ '), seg(note, { dim: t.status !== 'deny' })]],
       details: toolDetails(t, v.width, v.chatRefusal),
       transcriptId: t.id,
-    })
-    costs.push(cost)
-    left -= cost
-  }
-  // An open row's details take their rows from the oldest calls drawn around it. What still does not fit is cut
-  // from the end, the command first, and the cut is marked.
-  const openRow = rows.find(row => row.key === v.open)
-  if (openRow !== undefined) {
-    const whole = openRow.details ?? []
-    for (let i = rows.length - 1; i >= 0 && left < whole.length; i -= 1) {
-      if (rows[i] === openRow) continue
-      left += costs[i]!
-      rows.splice(i, 1)
-      costs.splice(i, 1)
     }
-    if (left < whole.length) openRow.details = [...whole.slice(0, Math.max(0, left - 1)), [dim('…')]]
-  }
-  const f = a.friction
-  const total = f.waitedOnPersonMs + f.ranMs
-  const BAR = 10
-  const waitCells = total > 0 ? Math.round((f.waitedOnPersonMs / total) * BAR) : 0
-  const friction: Line | undefined = f.waitedOnPersonMs > 0
-    ? [dim(`waited on you ${secs(f.waitedOnPersonMs)} `), dim('░'.repeat(waitCells)), seg('█'.repeat(BAR - waitCells), { color: 'suggestion' }), dim(` ran ${secs(f.ranMs)}`)]
-    : f.ranMs > 0 ? [dim(`tools ran ${secs(f.ranMs)}`)] : undefined
+  })
+  const asked = a.tools.filter(t => t.permission?.decision === 'ask').length
+  const refused = a.tools.filter(t => t.status === 'deny').length
+  const counts = [asked > 0 ? `${asked} asked` : '', refused > 0 ? `${refused} refused` : ''].filter(Boolean).join(' · ')
+  const head = counts === '' ? [] : [seg(counts)]
+  const answered = waited > 0 ? [dim(`you answered in ${secs(waited)}`)] : undefined
   return {
-    title: 'Tools',
-    topRight: count,
-    bottomLeft: friction,
-    ruleRight: [...count, ...(f.waitedOnPersonMs > 0 ? [dim(` · waited on you ${secs(f.waitedOnPersonMs)}`)] : [])],
-    rows: [...(rows.length > 0 ? rows : [{ line: [dim('no tools yet')] }]), ...suggestion],
-    isSpaced: v.isRoomy,
+    title: 'Permissions',
+    topRight: head,
+    bottomLeft: answered,
+    ruleRight: [...head, ...(answered ? [dim(`${counts === '' ? '' : ' · '}you answered in ${secs(waited)}`)] : [])],
+    rows: [...rows, ...suggestion],
   }
+}
+
+// A turn's group lists this many items, then says how many more.
+const MAX_GROUP_ITEMS = 8
+const GROUP = '  '
+const ITEM = '    '
+const NOTE = '      '
+
+function requestItem(v: View, s: StepRow, key: string): Row {
+  const rate = tokensPerSecond(s)
+  const prompt = promptOf(s)
+  const warning = { color: 'warning' }
+  const notes: Line[] = []
+  if (s.askedModel !== undefined) notes.push([seg(`${NOTE}▲ fallback · asked for ${shortModel(s.askedModel)}`, warning)])
+  if (s.typicalTtftMs !== undefined) notes.push([seg(`${NOTE}▲ slow start · typical ${secs(s.typicalTtftMs)}`, warning)])
+  if (s.cacheMissTokens !== undefined) {
+    notes.push(s.isAfterCompaction
+      ? [dim(`${NOTE}⇣ after compaction · rewrote ${k(s.cacheMissTokens)}`)]
+      : [seg(`${NOTE}▲ rewrote ${k(s.cacheMissTokens)}`, warning)])
+  }
+  if (s.serverTools.length > 0 && v.isFramed) {
+    notes.push([dim(`${NOTE}server: ${s.serverTools.map(t => (t.durationMs === undefined ? t.name : `${t.name} ${secs(t.durationMs)}`)).join(', ')}`)])
+  }
+  return {
+    key,
+    line: [
+      seg(`${ITEM}${v.who(s.agentId)} req ${s.reqNo} `),
+      dim(shortModel(s.model)),
+      // The request failed or was interrupted before a message: the turn's end says which.
+      s.stop === NO_RESPONSE ? seg('  ✗ no response', warning)
+      : seg(`${s.ttftMs === undefined ? '' : `  ttft ${secs(s.ttftMs)}`}  ${k(s.output)} out${rate === undefined ? '' : `  ${rate} t/s`}`),
+    ],
+    right: s.costUsd === undefined ? [] : [dim(usd(s.costUsd))],
+    notes,
+    details: [
+      detail('took', `${secs(s.durationMs)}${s.ttftMs === undefined ? '' : ` · ttft ${secs(s.ttftMs)}`}${rate === undefined ? '' : ` · ${rate} t/s`}`),
+      detail('prompt', `${k(prompt)} · new ${k(s.input)} · read ${k(s.cacheRead)} · wrote ${k(s.cacheWrite)}`),
+      detail('output', `${k(s.output)} · stop ${s.stop}${s.effort ? ` · effort ${s.effort}` : ''}`),
+      ...(s.costUsd === undefined ? [] : [detail('cost', usd(s.costUsd))]),
+    ],
+  }
+}
+
+function callItem(v: View, t: ToolRow, key: string): Row {
+  const note = toolNote(t)
+  return {
+    key,
+    line: [
+      seg(`${ITEM}${STATUS_ICON[t.status]} `, { color: statusColor(t.status) }),
+      seg(`${t.agentId === undefined ? '' : `${v.who(t.agentId)}: `}${t.tool.replace(/^mcp__/, '')}  `),
+      seg(t.summary, { dim: t.status !== 'run' }),
+    ],
+    right: [seg(secs(t.durationMs ?? v.now - t.startedAt), { dim: t.status !== 'run' })],
+    notes: note === undefined ? [] : [[dim(`${NOTE}└ `), note]],
+    details: toolDetails(t, v.width, v.chatRefusal),
+    transcriptId: t.id,
+  }
+}
+
+function agentItem(v: View, ag: AgentRow, key: string): Row {
+  const spent = ag.agentId === undefined ? undefined : v.a.loops.find(l => l.agentId === ag.agentId)
+  const prompt = spent ? promptOf(spent) : 0
+  return {
+    key,
+    line: [
+      seg(`${ITEM}${STATUS_ICON[ag.status === 'deny' ? 'deny' : ag.status]} `, { color: statusColor(ag.status) }),
+      seg(`${ag.type}  `),
+      seg(ag.description, { dim: ag.status !== 'run' }),
+    ],
+    right: [
+      ...(ag.costUsd === undefined ? [] : [dim(`${usd(ag.costUsd)}  `)]),
+      seg(secs(ag.durationMs ?? v.now - ag.startedAt), { dim: ag.status !== 'run' }),
+    ],
+    details: [
+      detail('model', `${ag.model ? shortModel(ag.model) : '?'}${ag.isBackground ? ' · background' : ''}`),
+      spent && detail('requests', `${spent.requests} · out ${k(spent.output)} · prompt ${k(prompt)} (${pct(spent.cacheRead, prompt)}% cached)`),
+      spent && spent.tools > 0 && detail('tools', `${spent.tools}${spent.toolErrors > 0 ? `, ${spent.toolErrors} failed` : ''}`),
+      ag.briefChars !== undefined && detail('handoff', `brief ${k(ag.briefChars)} chars${ag.reportChars === undefined ? '' : ` · report ${k(ag.reportChars)} chars`}`),
+      detail('status', ag.status),
+    ].filter((line): line is Line => Array.isArray(line)),
+  }
+}
+
+const hookItem = (h: HookCost): Row => ({
+  line: [
+    seg(`${ITEM}${h.event}  `),
+    dim(`${h.runs}×`),
+    ...(h.injectedChars > 0 ? [dim(`  +${k(h.injectedChars)} chars`)] : []),
+    ...(h.blocks > 0 ? [seg(`  blocked ${h.blocks}×`, { color: 'warning' })] : []),
+  ],
+  right: [seg(secs(h.ms))],
+})
+
+const isOnPath = (key: string, open: string) => open === key || open.startsWith(`${key}/`)
+
+/** An open turn's rows: its time split, then a row per group, the open group's items under it. */
+function turnChildren(v: View, t: TurnRow): Row[] {
+  const { a, open } = v
+  const base = `turn:${t.turn}`
+  const hooks = a.hooks.filter(h => h.turn === t.turn).sort((x, y) => y.ms - x.ms)
+  const runs = hooks.reduce((n, h) => n + h.runs, 0)
+  const failedFirst = (x: ToolRow, y: ToolRow) => Number(y.status === 'err' || y.status === 'deny') - Number(x.status === 'err' || x.status === 'deny')
+  const groups = [
+    { name: 'requests', count: t.requests, label: `${t.requests}`,
+      items: () => a.steps.filter(s => s.turn === t.turn).map(s => requestItem(v, s, `${base}/requests/${s.key}`)) },
+    { name: 'calls', count: t.calls, label: `${t.calls}`,
+      items: () => a.tools.filter(c => c.turn === t.turn).reverse().sort(failedFirst).map(c => callItem(v, c, `${base}/calls/${c.id}`)) },
+    { name: 'agents', count: t.agents, label: `${t.agents}`,
+      items: () => a.agents.filter(ag => ag.turn === t.turn).map(ag => agentItem(v, ag, `${base}/agents/${ag.toolUseId}`)) },
+    { name: 'hooks', count: hooks.length, label: `${runs} runs · ${secs(hooks.reduce((n, h) => n + h.ms, 0))}`, items: () => hooks.map(hookItem) },
+  ]
+  const rows: Row[] = [{
+    line: [dim(`${GROUP}model ${secs(t.modelMs)} · tools ${secs(t.toolsMs)} · you ${secs(t.youMs)} · hooks ${secs(t.hooksMs)}`)],
+  }]
+  for (const group of groups.filter(g => g.count > 0)) {
+    const key = `${base}/${group.name}`
+    rows.push({ key, opens: true, line: [seg(`${GROUP}${group.name} `), dim(`(${group.label})`)] })
+    if (!isOnPath(key, open)) continue
+    const items = group.items()
+    const openAt = items.findIndex(item => item.key !== undefined && isOnPath(item.key, open))
+    const shown = openAt < MAX_GROUP_ITEMS ? items.slice(0, MAX_GROUP_ITEMS) : [...items.slice(0, MAX_GROUP_ITEMS - 1), items[openAt]!]
+    rows.push(...shown)
+    const more = items.length - shown.length
+    const lost = group.count - items.length
+    if (more > 0) rows.push({ line: [dim(`${ITEM}… ${more} more`)] })
+    // The session keeps so many rows: an old turn's may be gone.
+    if (group.name !== 'hooks' && lost > 0) rows.push({ line: [dim(`${ITEM}… ${lost} not kept`)] })
+  }
+  return rows
+}
+
+/**
+ * Cut rows to the room: turns outside the open one go first, the oldest first; then the open turn's rows that are
+ * not on the open path, from its end; then the open row's details, the cut marked.
+ */
+function fitRows(rows: Row[], room: number, open: string, block?: [number, number]): Row[] {
+  const limit = Math.max(1, room)
+  const cost = (row: Row) => 1 + (row.notes?.length ?? 0) + (row.key === open ? row.details?.length ?? 0 : 0)
+  const sum = (list: Row[]) => list.reduce((n, row) => n + cost(row), 0)
+  if (sum(rows) <= limit) return rows
+  if (block === undefined) {
+    const out: Row[] = []
+    for (const row of rows) {
+      if (out.length > 0 && sum([...out, row]) > limit) break
+      out.push(row)
+    }
+    return out
+  }
+  let above = rows.slice(0, block[0])
+  let inside = rows.slice(block[0], block[1])
+  let below = rows.slice(block[1])
+  while (below.length > 0 && sum([...above, ...inside, ...below]) > limit) below = below.slice(0, -1)
+  while (above.length > 0 && sum([...above, ...inside]) > limit) above = above.slice(1)
+  let isCut = false
+  while (sum([...above, ...inside]) + (isCut ? 1 : 0) > limit) {
+    let i = inside.length - 1
+    while (i > 0 && inside[i]!.key !== undefined && isOnPath(inside[i]!.key!, open)) i -= 1
+    if (i <= 0) break
+    inside = [...inside.slice(0, i), ...inside.slice(i + 1)]
+    isCut = true
+  }
+  const fitted = [...above, ...inside, ...(isCut ? [{ line: [dim(`${ITEM}…`)] }] : []), ...below]
+  const over = sum(fitted) - limit
+  return over <= 0 ? fitted : fitted.map(row => {
+    if (row.key !== open || row.details === undefined) return row
+    return { ...row, details: [...row.details.slice(0, Math.max(0, row.details.length - over - 1)), [dim('…')]] }
+  })
+}
+
+/** Each main-thread turn, newest first, with its spend; an open turn shows where its time went and what it did. */
+function turnsSection(v: View, room: number): Section {
+  const { a, now, open } = v
+  const costs = turnCosts(a)
+  const rows: Row[] = []
+  let block: [number, number] | undefined
+  for (const t of [...a.turns].reverse()) {
+    const isLive = t.durationMs === undefined
+    const key = `turn:${t.turn}`
+    const spent = costs.get(t.turn)
+    const end = t.end === 'error' ? [seg(`✗ ${t.error ?? 'error'}  `, { color: 'error' })]
+      : t.end === 'refusal' ? [seg('⊘ refusal  ', { color: 'error' })]
+      : t.end === 'aborted' ? [seg('■ stopped  ')]
+      : []
+    const start = rows.length
+    rows.push({
+      key,
+      opens: true,
+      line: [seg(isLive ? '▶ ' : '  ', { color: 'warning' }), seg(`${t.turn}  `), seg(t.title, { dim: !isLive })],
+      right: [...end, dim(`${secs(t.durationMs ?? now - t.startedAt)}  `), seg(spent === undefined ? '?' : usd(spent))],
+    })
+    if (isOnPath(key, open)) {
+      rows.push(...turnChildren(v, t))
+      block = [start, rows.length]
+    }
+  }
+  // Spend before the oldest turn listed: turns this mod never saw, or past the ones kept.
+  const earlier = a.turns[0]?.startCostUsd
+  if (earlier !== undefined && earlier >= 0.0005) rows.push({ line: [dim(`${GROUP}earlier`)], right: [seg(usd(earlier))] })
+  if (rows.length === 0) rows.push({ line: [dim('no turns yet')] })
+  const head = v.isFooterOn ? [seg(`${a.turn} turns`)] : a.sessionCostUsd === undefined ? [] : [dim('session '), seg(usd(a.sessionCostUsd))]
+  return { title: 'Turns', topRight: head, ruleRight: head, rows: fitRows(rows, room, open, block) }
 }
 
 /** The footer's instruments, most important first: whatever does not fit is cut from the end. */
 function footerBoxes(a: Activity, now: number, who: (agentId?: string) => string): Line[] {
   const anomalies: Line[] = activeStalls(a).slice(0, 1).map(stall => [
-    seg(`▲ stuck ${stall.agentId === undefined ? '' : `${who(stall.agentId)}: `}${stall.tool} ×${stall.count}`, { color: 'warning' }),
+    seg(`▲ stuck ${stall.agentId === undefined ? '' : `${who(stall.agentId)} `}${stall.tool} ×${stall.count}`, { color: 'warning' }),
   ])
   const cache = a.cache
   const cacheLeft = cache?.expiresAt === undefined ? 0 : cache.expiresAt - now
@@ -1181,8 +1373,9 @@ function footerBoxes(a: Activity, now: number, who: (agentId?: string) => string
   const context = a.context
   const limits = a.rateLimits.map(limit => {
     const name = RATE_LIMIT_NAMES[limit.kind] ?? limit.kind
-    const reset = limit.resetsAt === undefined ? [] : [dim(` ${span(limit.resetsAt - now)}`)]
-    return [dim(`${name} `), ...gaugeSegs(limit.percentUsed / 100, 8, heat(limit.percentUsed)), seg(` ${Math.round(limit.percentUsed)}%`), ...reset]
+    // Used, not left: the glossary's reading of a window.
+    const reset = limit.resetsAt === undefined ? [] : [dim(` · resets ${span(limit.resetsAt - now)}`)]
+    return [dim(`${name} `), ...gaugeSegs(limit.percentUsed / 100, 8, heat(limit.percentUsed)), seg(` ${Math.round(limit.percentUsed)}% used`), ...reset]
   })
   return [
     ...anomalies,
@@ -1233,10 +1426,16 @@ export const register: Register = (on, options) => {
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
       const now = await $.clock.now()
-      await quiet(update($, activity, a => ({
-        ...a, turn: a.turn + 1, turnStartedAt: now, turnEndedAt: undefined, turnEnd: undefined, turnError: undefined,
-        turnStartCostUsd: a.sessionCostUsd,
-      })))
+      await quiet(update($, activity, a => {
+        const turn = a.turn + 1
+        const started: TurnRow = {
+          turn, title: turnTitle(e.text), startedAt: now, startCostUsd: a.sessionCostUsd,
+          tokensIn: 0, tokensOut: 0, modelMs: 0, toolsMs: 0, youMs: 0, requests: 0, calls: 0, agents: 0,
+          // Hooks heard before the turn began (UserPromptSubmit) are its own.
+          hooksMs: a.hooks.filter(h => h.turn === turn).reduce((ms, h) => ms + h.ms, 0),
+        }
+        return { ...a, turn, turns: [...a.turns, started].slice(-MAX_TURNS) }
+      }))
       // Not awaited: the agent's first request waits for this hook.
       void quiet((async () => {
         let turn = 0
@@ -1252,14 +1451,7 @@ export const register: Register = (on, options) => {
     await quiet(update($, activity, a => {
       const closed = endOpenTools(a, e.agentId, now)
       if (e.agentId !== undefined) return closed
-      const cost = closed.sessionCostUsd !== undefined && closed.turnStartCostUsd !== undefined
-        ? Math.max(0, closed.sessionCostUsd - closed.turnStartCostUsd)
-        : undefined
-      const ended: TurnRow = { turn: closed.turn, durationMs: now - (closed.turnStartedAt ?? now), costUsd: cost, end: e.reason }
-      return {
-        ...closed, turnEndedAt: now, turnEnd: e.reason,
-        turns: [...closed.turns.filter(t => t.turn !== ended.turn), ended].slice(-MAX_TURNS),
-      }
+      return withTurn(closed, closed.turn, t => ({ ...t, durationMs: now - t.startedAt, end: e.reason }))
     }))
     if (e.agentId === undefined) void quiet(refreshAgents($))
     return next(e)
@@ -1282,13 +1474,10 @@ export const register: Register = (on, options) => {
       await update($, activity, a => ({
         ...a,
         cache: cache ?? a.cache,
-        context: { ...context, categories: a.context?.categories },
+        // What fills it is kept until the next breakdown.
+        context: { ...a.context, ...context },
         rateLimits,
         sessionCostUsd: e.cost?.usd ?? a.sessionCostUsd,
-        // The measure after a turn carries that turn's last costs: the turn it belongs to is the one that ended.
-        turns: e.cost === undefined || a.turnEndedAt === undefined || a.turnStartCostUsd === undefined
-          ? a.turns
-          : a.turns.map(t => (t.turn === a.turn ? { ...t, costUsd: Math.max(0, e.cost!.usd - a.turnStartCostUsd!) } : t)),
       }))
       if (e.changed.includes('context')) void quiet(refreshCategories($))
     } catch {}
@@ -1300,16 +1489,23 @@ export const register: Register = (on, options) => {
     const live: LiveStep = {
       key, index: e.index, agentId: e.agentId, model: e.model,
       effort: e.effort === undefined ? undefined : String(e.effort),
-      startedAt: 0, phase: 'waiting', thinkingChars: 0, textChars: 0, inputChars: 0,
+      startedAt: 0, turn: 0, reqNo: 0, phase: 'waiting', thinkingChars: 0, textChars: 0, inputChars: 0,
     }
     try {
       live.startedAt = await $.clock.now()
       liveSteps.add(key)
       const now = live.startedAt
-      await update($, activity, a => ({
-        ...endOpenTools(a, e.agentId, now),
-        live: [...a.live.filter(l => l.key !== key), { ...live }].slice(-MAX_LIVE),
-      }))
+      const loop = e.agentId ?? 'main'
+      await update($, activity, a => {
+        // The same values on a second run of this update.
+        live.turn = a.turn
+        live.reqNo = (a.reqCounts[loop] ?? 0) + 1
+        return {
+          ...endOpenTools(a, e.agentId, now),
+          reqCounts: { ...a.reqCounts, [loop]: live.reqNo },
+          live: [...a.live.filter(l => l.key !== key), { ...live }].slice(-MAX_LIVE),
+        }
+      })
       // Not awaited: the request does not wait for it.
       void quiet(priceLoop($, e.agentId))
     } catch {}
@@ -1342,7 +1538,7 @@ export const register: Register = (on, options) => {
         const usage = result.usage
         const endedAt = await $.clock.now()
         const row: StepRow = {
-          key, index: e.index, agentId: e.agentId,
+          key, index: e.index, agentId: e.agentId, turn: live.turn, reqNo: live.reqNo,
           model: usage?.model ?? e.model, effort: live.effort,
           askedModel: usage != null && isOtherModel(usage.model, e.model) ? e.model : undefined,
           startedAt,
@@ -1380,9 +1576,10 @@ export const register: Register = (on, options) => {
     const id = e.tool_use_id
     if (id) {
       try {
-        const row = toolRow(String(e.tool), e.input, id, e.agentId, await $.clock.now())
+        const startedAt = await $.clock.now()
         runningTools.add(id)
-        await update($, activity, a => (a.tools.some(t => t.id === id) ? a : { ...a, tools: [...a.tools, row].slice(-MAX_TOOLS) }))
+        await update($, activity, a =>
+          (a.tools.some(t => t.id === id) ? a : addCall(a, toolRow(String(e.tool), e.input, id, e.agentId, startedAt, a.turn))))
       } catch {}
     }
     const decided = await next(e)
@@ -1392,6 +1589,8 @@ export const register: Register = (on, options) => {
         const permission: Permission = {
           decision: decided.decision,
           source: decided.rule ?? decided.hook ?? decided.setting ?? decided.plugin,
+          by: decided.rule !== undefined ? 'rule' : decided.hook !== undefined ? 'hook'
+            : decided.setting !== undefined ? 'setting' : decided.plugin !== undefined ? 'plugin' : undefined,
           reason: decided.reason,
           approver: e.approver,
         }
@@ -1429,15 +1628,16 @@ export const register: Register = (on, options) => {
       const row: AgentRow = {
         toolUseId: e.tool_use_id, agentId: spawned.agentId, parentAgentId: e.parentAgentId,
         type: e.fork ? 'fork' : spawned.teammateId ? 'teammate' : e.subagentType,
-        description: e.description, model: spawned.model, isBackground: e.background, startedAt,
+        description: e.description, model: spawned.model, isBackground: e.background, turn: 0, startedAt,
         briefChars: e.prompt.length,
         status: spawned.deny !== undefined ? 'deny' : 'run',
       }
       // A resumed agent spawns again under its old id: its row starts over in place.
-      await update($, activity, a => ({
+      await update($, activity, a => withTurn({
         ...a,
-        agents: [...a.agents.filter(ag => row.agentId === undefined || ag.agentId !== row.agentId), row].slice(-MAX_AGENTS),
-      }))
+        agents: [...a.agents.filter(ag => row.agentId === undefined || ag.agentId !== row.agentId), { ...row, turn: a.turn }]
+          .slice(-MAX_AGENTS),
+      }, a.turn, t => ({ ...t, agents: t.agents + 1 })))
     } catch {}
     return spawned
   }).catch(($, e, next) => next(e))
@@ -1557,7 +1757,7 @@ export const register: Register = (on, options) => {
     const stalls = activeStalls(a)
     // Churn is counted within the turn, and anew after a compaction: the loop no longer holds what it read before.
     // A stall already says its call repeats.
-    const churn = findChurn(a.tools, Math.max(a.turnStartedAt ?? 0, ...a.compactions.map(c => c.at)))
+    const churn = findChurn(a.tools, Math.max(a.turns.find(t => t.turn === a.turn)?.startedAt ?? 0, ...a.compactions.map(c => c.at)))
       .filter(c => !stalls.some(stall => stall.agentId === c.agentId && stall.summary === c.summary))
 
     // The roomiest layout that leaves the Tools frame three rows: a full pane steps down, to title rules at last.
@@ -1569,9 +1769,9 @@ export const register: Register = (on, options) => {
     let isFramed = false
     let sections: Section[] = []
     for (const layout of layouts) {
-      const v: View = { a, now, width, ...layout, who, agentById, stalls, churn, open, chatRefusal: refusal }
+      const v: View = { a, now, width, ...layout, who, agentById, stalls, churn, open, chatRefusal: refusal, isFooterOn: options.footer === true }
       isFramed = layout.isFramed
-      sections = [turnSection(v), agentsSection(v), requestsSection(v), contextSection(v), hooksSection(v)]
+      sections = [nowSection(v), contextSection(v), permissionsSection(v, stalls.length > 0)]
         .filter((section): section is Section => section !== undefined)
       const rowsOf = (openKey: string) => sections.reduce((n, section) => n + sectionRows(section, isFramed, openKey), 0)
       // Frames stand one blank line apart.
@@ -1579,7 +1779,7 @@ export const register: Register = (on, options) => {
       // The layout is chosen with every row closed: a row's details, once opened, must not change the layout under
       // the press and take the row away with it.
       const fits = room - rowsOf('') >= 3
-      sections.push(toolsSection(v, room - rowsOf(open)))
+      sections.push(turnsSection(v, room - rowsOf(open)))
       if (fits) break
     }
 
@@ -1588,7 +1788,8 @@ export const register: Register = (on, options) => {
     )
     const title = (text: string): Line => [seg(text, { bold: true, color: 'claude' })]
     const press = (row: Row, isOpen: boolean) => () => {
-      void update($, expanded, current => (current === row.key ? '' : row.key!))
+      const path = row.target ?? row.key!
+      void update($, expanded, current => (current === path ? parentPath(path) : path))
       // The person's own press may move the transcript to the call's row. Where none scrolls, or the row is in
       // another view (a subagent's), the engine says no and nothing moves.
       if (isOpen || row.transcriptId === undefined) return
@@ -1604,7 +1805,7 @@ export const register: Register = (on, options) => {
         ? borderLine('╭', '─', title(section.title), section.topRight ?? [], width)
         : borderLine('', '', title(section.title), section.ruleRight ?? section.topRight ?? [], width)
       const rows = section.rows.flatMap((row, i) => {
-        const isButton = row.key !== undefined && (row.details?.length ?? 0) > 0
+        const isButton = row.key !== undefined && ((row.details?.length ?? 0) > 0 || row.target !== undefined || row.opens === true)
         const isOpen = isButton && row.key === open
         const details = isOpen ? row.details ?? [] : []
         const lines = [
