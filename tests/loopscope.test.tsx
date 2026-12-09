@@ -636,7 +636,7 @@ test('context shows the fixed part by source, merged results and each compaction
   await ui.unmount()
 })
 
-test('the footer draws its instruments only when turned on, most important first', { options: { footer: true } }, async ($, on) => {
+test('the footer draws its instruments only when turned on, in their order', { options: { footer: true } }, async ($, on) => {
   const NOW = Date.parse('2026-12-08T10:00:00Z')
   mock.clock(on, { now: NOW })
   on('session.measure', () => ({ changed: ['promptCache', 'cost', 'context', 'rateLimits'] }))
@@ -652,7 +652,7 @@ test('the footer draws its instruments only when turned on, most important first
   } as never)
   const texts = (await footer.findAll({ type: 'Text' })).map(found => found.text ?? '')
   // a gateway's spend window: dollars stay, and the window reads like the others
-  const boxes = ['ctx ━━━━━━━╌╌╌╌╌ 62% 124k', 'cache ● 38m', '~$1.23', 'spend ━━━╌╌╌╌╌ 34% used · resets 2h10m']
+  const boxes = ['ctx ━━━━━━━╌╌╌╌╌ 62% 124k', '~$1.23', 'spend ━━━╌╌╌╌╌ 34% used', 'resets spend 2h10m', 'cache ● 38m']
   expect(boxes.map(box => texts.indexOf(box))).toEqual([...boxes.map(box => texts.indexOf(box))].sort((x, y) => x - y))
   for (const box of boxes) expect(texts).toContain(box)
   await footer.unmount()
@@ -994,8 +994,36 @@ test('a plan session never draws ~$ in the pane or the footer, and turns read in
     props: { text: null, isManaged: false, isWorking: false, maxRows: 5, columns: 234 },
   } as never)
   const texts = (await footer.findAll({ type: 'Text' })).map(found => found.text ?? '')
-  expect(texts).toContain('5h ━━━╌╌╌╌╌ 34% used · resets 2h10m')
+  expect(texts).toContain('resets 5h 2h10m · 7d 2d')
   for (const text of texts) expect(text).not.toMatch(/~\$/)
+  await footer.unmount()
+})
+
+test('on a plan the footer reads model, ctx, 5h, 7d, both resets, then cache', { options: { footer: true } }, async ($, on) => {
+  const NOW = Date.parse('2026-12-08T10:00:00Z')
+  mock.clock(on, { now: NOW })
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.step', async function* (_, e) {
+    yield { kind: 'text', index: 0, text: 'ok' }
+    return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: usage(1_000, 3_100, 400_000, 11_000) }
+  })
+  on('session.measure', () => ({ changed: ['promptCache', 'context', 'rateLimits'] }))
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  const stream = $.turn.step({ turnId: 't1', index: 0, model: 'claude-opus-5-5', messageCount: 1 })
+  while (!(await stream.next()).done) {}
+  await $.session.measure({
+    changed: ['promptCache', 'context', 'rateLimits'], context: { window: 200_000, tokens: 124_000, percent: 62 },
+    rateLimits: PLAN_WINDOWS,
+    promptCache: { isWarm: true, expiresAt: NOW + 38 * 60_000, ttl: '1h' },
+  } as never)
+  const footer = await $.ui.mount({
+    plugin: 'loopscope', component: 'StatusLine', requestId: 'status', surface: 'terminal',
+    props: { text: null, isManaged: false, isWorking: false, maxRows: 5, columns: 234 },
+  } as never)
+  const texts = (await footer.findAll({ type: 'Text' })).map(found => found.text ?? '')
+  const boxes = ['opus-5-5', 'ctx ━━━━━━━╌╌╌╌╌ 62% 124k', '5h ━━━╌╌╌╌╌ 34% used', '7d ━━━━━╌╌╌ 61% used', 'resets 5h 2h10m · 7d 2d', 'cache ● 38m']
+  // a one-segment box is found twice, as the box and as its segment
+  expect([...new Set(texts.filter(text => boxes.includes(text)))]).toEqual(boxes)
   await footer.unmount()
 })
 

@@ -1589,7 +1589,7 @@ function turnsSection(v: View, room: number): Section {
   return { title: 'Turns', topRight: head, ruleRight: head, rows: fitRows(rows, room, open, block) }
 }
 
-/** The footer's instruments, most important first: whatever does not fit is cut from the end. */
+/** The footer's instruments: alerts first, then model, ctx, spend, the windows, their resets in one box, cache. */
 function footerBoxes(a: Activity, now: number, who: (agentId?: string) => string): Line[] {
   const anomalies: Line[] = activeStalls(a).slice(0, 1).map(stall => [
     seg(`▲ stuck ${stall.agentId === undefined ? '' : `${who(stall.agentId)} `}${stall.tool} ×${stall.count}`, { color: 'warning' }),
@@ -1602,12 +1602,13 @@ function footerBoxes(a: Activity, now: number, who: (agentId?: string) => string
 
   const lastModel = [...a.live, ...a.steps].filter(s => s.agentId === undefined).map(s => s.model).pop()
   const context = a.context
-  const limits = a.rateLimits.map(limit => {
-    const name = RATE_LIMIT_NAMES[limit.kind] ?? limit.kind
-    // Used, not left: the glossary's reading of a window.
-    const reset = limit.resetsAt === undefined ? [] : [dim(` · resets ${span(limit.resetsAt - now)}`)]
-    return [dim(`${name} `), ...gaugeSegs(limit.percentUsed / 100, 8, heat(limit.percentUsed)), seg(` ${Math.round(limit.percentUsed)}% used`), ...reset]
-  })
+  const nameOf = (kind: string) => RATE_LIMIT_NAMES[kind] ?? kind
+  // Used, not left: the glossary's reading of a window.
+  const windows: Line[] = a.rateLimits.map(limit => [
+    dim(`${nameOf(limit.kind)} `), ...gaugeSegs(limit.percentUsed / 100, 8, heat(limit.percentUsed)), seg(` ${Math.round(limit.percentUsed)}% used`),
+  ])
+  // Each reset is named, so a window without one leaves no gap to misread.
+  const resets = a.rateLimits.flatMap(limit => (limit.resetsAt === undefined ? [] : [`${nameOf(limit.kind)} ${span(limit.resetsAt - now)}`]))
   return [
     ...anomalies,
     ...(lastModel ? [[dim(shortModel(lastModel))]] : []),
@@ -1615,9 +1616,10 @@ function footerBoxes(a: Activity, now: number, who: (agentId?: string) => string
       dim('ctx '), ...gaugeSegs(context.percent / 100, 12, heat(context.percent)),
       seg(` ${Math.round(context.percent)}%`), ...(context.tokens === undefined ? [] : [dim(` ${k(context.tokens)}`)]),
     ]]),
-    ...(cacheBox ? [cacheBox] : []),
     ...(a.sessionCostUsd === undefined || !isBilledInDollars(a.billing) ? [] : [[seg(usd(a.sessionCostUsd))]]),
-    ...limits,
+    ...windows,
+    ...(resets.length === 0 ? [] : [[dim(`resets ${resets.join(' · ')}`)]]),
+    ...(cacheBox ? [cacheBox] : []),
   ]
 }
 
