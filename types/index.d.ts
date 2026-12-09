@@ -34,7 +34,15 @@ export type StepRow = {
   cacheWrite: number
   /** Prompt tokens the cache failed to serve, measured against the previous request of the same loop. */
   cacheMissTokens?: number
+  /** Set when the miss follows a compaction of the same loop: expected, not an anomaly. */
+  isAfterCompaction?: boolean
+  /** The model asked for, when another one answered. */
+  askedModel?: string
+  /** The loop's typical time to first token, when this request's was far above it. */
+  typicalTtftMs?: number
   stop: string
+  /** What its loop's share of the session's estimated cost grew by while this request ran. */
+  costUsd?: number
   serverTools: { name: string; durationMs?: number }[]
 }
 
@@ -59,6 +67,8 @@ export type ToolRow = {
   callHash: string
   /** The allow rule a person's approval of this call could become, when one is safe to suggest. */
   suggestedRule?: string
+  /** A hash of the whole path a Read, Edit or Write names: `summary` keeps only its last two parts. */
+  fileHash?: string
   startedAt: number
   /** When the tool itself began to run, after every check and approval. */
   ranAt?: number
@@ -90,6 +100,8 @@ export type Totals = {
   lastPromptTokens: number
   /** The last request's output, which the next prompt carries. */
   lastOutputTokens: number
+  /** The loop's share of the session's estimated cost when its last request began or ended. */
+  pricedUsd?: number
 }
 
 export type LoopTotals = Totals & { agentId: string }
@@ -106,6 +118,10 @@ export type AgentRow = {
   durationMs?: number
   /** The engine's estimate for this agent's own requests, in US dollars. */
   costUsd?: number
+  /** Characters of the task it was given. */
+  briefChars?: number
+  /** Characters of the report its parent received. */
+  reportChars?: number
   status: 'run' | 'completed' | 'failed' | 'stopped' | 'deny'
 }
 
@@ -124,6 +140,33 @@ export type ContextState = {
   window: number
   percent?: number
   categories?: { id?: string; name: string; tokens: number }[]
+  /** Tokens every request carries before the conversation: every used category but the messages. */
+  baselineTokens?: number
+  /** That baseline by where it comes from (a plugin's skills, an MCP server, a memory file), heaviest first. */
+  sources?: { name: string; tokens: number }[]
+  /** Attachments inside the messages, by kind: hook-injected text, reminders. */
+  attachments?: { name: string; tokens: number }[]
+  /** The token count at which auto-compaction runs; absent when it is off. */
+  compactAt?: number
+}
+
+/** A compaction that was applied, with the sizes the engine reported. */
+export type Compaction = {
+  at: number
+  trigger: string
+  agentId?: string
+  tokensBefore?: number
+  tokensAfter?: number
+}
+
+/** What one classic (settings) hook event has cost: only runs where the hooks beneath took time, injected or blocked. */
+export type HookCost = {
+  event: string
+  runs: number
+  ms: number
+  /** Characters of `additionalContext` handed to the model. */
+  injectedChars: number
+  blocks: number
 }
 
 export type RateLimitState = {
@@ -143,10 +186,25 @@ export type Friction = {
   approvals: Record<string, number>
 }
 
+/** A main-thread turn that ended. */
+export type TurnRow = {
+  turn: number
+  durationMs: number
+  /** What the session's estimated cost grew by over the turn. */
+  costUsd?: number
+  end?: 'answer' | 'aborted' | 'refusal' | 'error'
+}
+
 export type Activity = {
   turn: number
   turnStartedAt?: number
   turnEndedAt?: number
+  /** Why the main turn ended, as `turn.complete` said. */
+  turnEnd?: 'answer' | 'aborted' | 'refusal' | 'error'
+  /** The kind of API failure that ended the main turn (`overloaded`, `rate_limit`). */
+  turnError?: string
+  /** The session's estimated cost when the turn began; absent when none was known yet. */
+  turnStartCostUsd?: number
   live: LiveStep[]
   steps: StepRow[]
   tools: ToolRow[]
@@ -157,6 +215,10 @@ export type Activity = {
   context?: ContextState
   rateLimits: RateLimitState[]
   friction: Friction
+  compactions: Compaction[]
+  hooks: HookCost[]
+  /** The turns that ended, oldest first. */
+  turns: TurnRow[]
   /** The session's estimated cost so far, in US dollars. */
   sessionCostUsd?: number
 }
@@ -168,6 +230,8 @@ declare module 'claude-code' {
       tick: number
       /** The pane box shown with its details, by its key; empty for none. */
       expanded: string
+      /** Why the conversation did not move to the tool call last pressed, in the engine's words; empty when it moved. */
+      chatRefusal: string
     }
   }
 }

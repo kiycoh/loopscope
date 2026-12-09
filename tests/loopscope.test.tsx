@@ -1,7 +1,7 @@
 import type { AgentInfo, TurnUsage } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 
-import { addFriction, cells, findStalls, hashCall, suggestRule } from '../hooks/register'
+import { addFriction, cells, contextSources, findChurn, findStalls, hashCall, requestsUntilCompaction, suggestRule, wrap } from '../hooks/register'
 
 const WIDTH = 60
 const pane = (columns = WIDTH, rows = 40, placement: 'dock' | 'inline' | 'full' = 'dock') => ({
@@ -24,12 +24,29 @@ const usage = (input: number, output: number, cacheRead: number, cacheWrite: num
   cache_read_input_tokens: cacheRead, cache_creation_input_tokens: cacheWrite, model,
 })
 
+type Session = {
+  tool: { call: (input: never) => Promise<unknown> }
+  classic: { PostToolUse: (e: never) => Promise<unknown>; PostToolUseFailure: (e: never) => Promise<unknown> }
+}
+let toolCalls = 0
+// A tool call as a session makes it: the permission check opens it, the classic event after the run ends it.
+const callTool = async ($: Session, input: Record<string, unknown>, ending: { response?: unknown; error?: string; ms?: number } = {}) => {
+  const tool_use_id = typeof input.tool_use_id === 'string' ? input.tool_use_id : `tu-auto-${(toolCalls += 1)}`
+  await $.tool.call({ ...input, tool_use_id } as never)
+  const { tool, tool_use_id: _, agentId, ...tool_input } = input
+  const ended = { tool_name: tool, tool_input, tool_use_id, duration_ms: ending.ms, agent_id: agentId }
+  if (ending.error !== undefined) await $.classic.PostToolUseFailure({ ...ended, error: ending.error } as never)
+  else await $.classic.PostToolUse({ ...ended, tool_response: ending.response ?? '' } as never)
+}
+
 test('a streamed request shows ttft and generation speed, tool calls show, chunks pass untouched', async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 })
   on('command.register', () => ({ value: { command: 'loopscope' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('tool.call', (_, e) => (e.tool === 'Edit' ? { result: {}, isError: true } : { result: {} }))
+  on('tool.call', () => ({ result: {} }))
+  on('classic.PostToolUse', () => ({}))
+  on('classic.PostToolUseFailure', () => ({}))
   on('turn.step', async function* (_, e) {
     await clock.advance(1000) // the wait for the first token
     yield { kind: 'thinking', index: 0, text: 'hmm' }
@@ -42,8 +59,8 @@ test('a streamed request shows ttft and generation speed, tool calls show, chunk
   })
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  await $.tool.call({ tool: 'Bash', command: 'git status' })
-  await $.tool.call({ tool: 'Edit', file_path: '/a/b/c.ts', old_string: 'x', new_string: 'y', replace_all: false })
+  await callTool($, { tool: 'Bash', command: 'git status' })
+  await callTool($, { tool: 'Edit', file_path: '/a/b/c.ts', old_string: 'x', new_string: 'y', replace_all: false }, { error: 'String to replace not found.' })
 
   const stream = $.turn.step({ turnId: 't1', index: 0, model: 'claude-opus-5-5', messageCount: 3 })
   const seen: string[] = []
@@ -86,10 +103,12 @@ test('parallel tool calls each keep their row and finish', async ($, on) => {
     await clock.advance(1)
     return { result: {} }
   })
+  on('classic.PostToolUse', () => ({}))
+  on('classic.PostToolUseFailure', () => ({}))
   await Promise.all([
-    $.tool.call({ tool: 'Bash', command: 'echo uno' }),
-    $.tool.call({ tool: 'Bash', command: 'echo due' }),
-    $.tool.call({ tool: 'Read', file_path: '/x/y/z.md' }),
+    callTool($, { tool: 'Bash', command: 'echo uno' }),
+    callTool($, { tool: 'Bash', command: 'echo due' }),
+    callTool($, { tool: 'Read', file_path: '/x/y/z.md' }),
   ])
   const ui = await $.ui.mount(pane())
   expect(await lineWith(ui, /echo uno/)).toBeDefined()
@@ -233,12 +252,17 @@ test('subagents nest under their parent with their own totals, cost and status',
 
   await ui.press({ key: 'agent:tu-find auth' })
   expect(await lineWith(ui, /requests/)).toMatch(/├ requests 1 · out 300 · prompt 21k \(0% cached\)/)
+  // what went in is the task as given, what came back is the report as the hooks beneath left it
+  expect(await lineWith(ui, /handoff/)).toMatch(/├ handoff {2}brief 9 chars · report 4 chars/)
   await ui.unmount()
 })
 
 test('a tool row says who allowed or refused it, and how long it waited before running', async ($, on) => {
   const clock = mock.clock(on)
   // The engine runs its own permission chain under $.tool.call: tool.check, then tool.run for an allow.
+  on('turn.complete', () => ({ text: 'done' }))
+  on('classic.PostToolUse', () => ({}))
+  on('classic.PostToolUseFailure', () => ({}))
   on('tool.check', async (_, e) => {
     const command = String((e.input as { command: string }).command)
     if (command.startsWith('git push')) return { decision: 'deny', rule: 'Bash(git push:*)' }
@@ -254,10 +278,15 @@ test('a tool row says who allowed or refused it, and how long it waited before r
     return { result: 'built' }
   })
 
-  await $.tool.call({ tool: 'Bash', command: 'npm run build', tool_use_id: 'tu-build' } as never)
-  await $.tool.call({ tool: 'Bash', command: 'git push --force' })
-  // an ask with nobody to answer it, as in a test, is refused
-  await $.tool.call({ tool: 'Bash', command: 'rm -rf build' })
+  // the engine's own figure for the run, 0.4 s, leaves 5 s of the call's time as the wait
+  await callTool($, { tool: 'Bash', command: 'npm run build', tool_use_id: 'tu-build' }, { ms: 400 })
+  await $.tool.call({ tool: 'Bash', command: 'git push --force', tool_use_id: 'tu-push' } as never)
+  // an ask with nobody to answer it, as in a test, is refused: no event says so, the turn's end does
+  await $.tool.call({ tool: 'Bash', command: 'rm -rf build', tool_use_id: 'tu-rm' } as never)
+  const open = await $.ui.mount(pane())
+  expect(await lineWith(open, /asked you/)).toMatch(/└ asked you · /)
+  await open.unmount()
+  await $.turn.complete({ turnId: 't6', answer: 'done', durationMs: 1, reason: 'answer' } as never)
 
   const ui = await $.ui.mount(pane())
   const notes = (await linesOf(ui)).filter(line => line.includes('└ ')).map(line => line.replace(/ + $/, ''))
@@ -297,9 +326,13 @@ test('a loop repeating one failing call is flagged as stuck in the pane and abov
   mock.clock(on)
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: 'gave up' }))
-  on('tool.call', () => ({ result: {}, isError: true, text: 'Error: Cannot find module vitest. Require stack follows.' }))
+  on('tool.call', () => ({ result: {} }))
+  on('classic.PostToolUse', () => ({}))
+  on('classic.PostToolUseFailure', () => ({}))
   await $.turn.start({ text: 'go', turnId: 't7' })
-  for (let i = 0; i < 3; i += 1) await $.tool.call({ tool: 'Bash', command: 'npm test' })
+  for (let i = 0; i < 3; i += 1) {
+    await callTool($, { tool: 'Bash', command: 'npm test' }, { error: 'Error: Cannot find module vitest. Require stack follows.' })
+  }
 
   const ui = await $.ui.mount(pane())
   expect(await lineWith(ui, /stuck/)).toMatch(/^ ▲ stuck\? Bash npm test · same error 3× + $/)
@@ -320,30 +353,34 @@ test('a loop repeating one failing call is flagged as stuck in the pane and abov
 test('a loop repeating one identical call is flagged, a command that sleeps to poll is not', async ($, on) => {
   mock.clock(on)
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
-  on('tool.call', () => ({ result: {}, text: 'in progress' }))
+  on('tool.call', () => ({ result: {} }))
+  on('classic.PostToolUse', () => ({}))
+  on('classic.PostToolUseFailure', () => ({}))
   await $.turn.start({ text: 'go', turnId: 't9' })
-  for (let i = 0; i < 3; i += 1) await $.tool.call({ tool: 'Bash', command: 'sleep 30 && gh run view', description: `poll ${i}` } as never)
+  for (let i = 0; i < 3; i += 1) await callTool($, { tool: 'Bash', command: 'sleep 30 && gh run view', description: `poll ${i}` })
   const polling = await $.ui.mount(pane())
   expect(await lineWith(polling, /stuck/)).toBeUndefined()
   await polling.unmount()
 
   // the model's wording of the call changes, the call does not
-  for (let i = 0; i < 3; i += 1) await $.tool.call({ tool: 'Read', file_path: '/repo/README.md', description: `look ${i}` } as never)
+  for (let i = 0; i < 3; i += 1) await callTool($, { tool: 'Read', file_path: '/repo/README.md', description: `look ${i}` })
   const ui = await $.ui.mount(pane())
   expect(await lineWith(ui, /stuck/)).toMatch(/^ ▲ stuck\? Read repo\/README\.md · same call 3× + $/)
+  // the stall says it: the same three reads are not listed again as churn
+  expect(await lineWith(ui, /↻/)).toBeUndefined()
   await ui.unmount()
 })
 
 test('approvals stored earlier draw the allow suggestion and the time waited on you', async ($, on) => {
   mock.clock(on)
   const stored = {
-    turn: 1, live: [], steps: [], agents: [], loops: [], rateLimits: [],
+    turn: 1, live: [], steps: [], agents: [], loops: [], rateLimits: [], compactions: [], hooks: [], turns: [],
     main: { requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, tools: 3, toolErrors: 0, lastPromptTokens: 0, lastOutputTokens: 0 },
     tools: [0, 1, 2].map(i => ({ id: `t${i}`, tool: 'Bash', summary: 'npm test', callHash: `h${i}`, startedAt: 0, status: 'ok', durationMs: 10_000, ranAt: 8000 })),
     friction: { waitedOnPersonMs: 24_000, ranMs: 6000, approvals: { 'Bash(npm test:*)': 3, 'Bash(ls)': 1 } },
   }
   on('state.get', (_, e, next) =>
-    e.key === 'activity' ? { value: { value: { shape: 'activity-4', value: stored }, version: 1 } } : next(e))
+    e.key === 'activity' ? { value: { value: { shape: 'activity-6', value: stored }, version: 1 } } : next(e))
   const ui = await $.ui.mount(pane())
   expect(await lineWith(ui, /→ allow/)).toMatch(/^  → allow Bash\(npm test:\*\)\? approved 3× + $/)
   expect(await lineWith(ui, /^╰─ waited on you/)).toMatch(/^╰─ waited on you 24s ░{8}█{2} ran 6\.0s ─+$/)
@@ -364,6 +401,17 @@ test('context shows what fills it and which tool results grew the prompt most', 
             { id: 'messages', name: 'Messages', tokens: 61_000, kind: 'used', color: 'x', isDeferred: false },
             { id: 'free_space', name: 'Free space', tokens: 80_000, kind: 'free', color: 'x', isDeferred: false },
           ],
+          memoryFiles: [{ path: '/home/me/.claude/CLAUDE.md', type: 'User', tokens: 900 }],
+          mcpTools: [
+            { name: 'click', serverName: 'chrome', tokens: 2_000, isLoaded: true },
+            { name: 'type', serverName: 'chrome', tokens: 1_500, isLoaded: true },
+            { name: 'query', serverName: 'docs', tokens: 9_000, isLoaded: false },
+          ],
+          skills: { totalSkills: 2, includedSkills: 2, tokens: 5_000, skillFrontmatter: [
+            { name: 'review', source: 'plugin', pluginName: 'ecc', tokens: 4_000 },
+            { name: 'mine', source: 'userSettings', tokens: 1_000 },
+          ] },
+          messageBreakdown: { attachmentsByType: [{ name: 'hook_additional_context', tokens: 3_000 }] },
         },
       },
     } as never,
@@ -374,15 +422,17 @@ test('context shows what fills it and which tool results grew the prompt most', 
     yield { kind: 'text', index: 0, text: 'ok' }
     return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'tool_use', usage: replies[e.index]! }
   })
-  on('tool.call', (_, e) => ({ result: {}, text: e.tool === 'Read' ? 'x'.repeat(48_000) : 'y'.repeat(1_000) }))
+  on('tool.call', () => ({ result: {} }))
+  on('classic.PostToolUse', () => ({}))
+  on('classic.PostToolUseFailure', () => ({}))
 
   const step = async (index: number) => {
     const stream = $.turn.step({ turnId: 't8', index, model: 'claude-opus-5-5', messageCount: 1 })
     while (!(await stream.next()).done) {}
   }
   await step(0)
-  await $.tool.call({ tool: 'Read', file_path: '/repo/src/big.ts' })
-  await $.tool.call({ tool: 'Bash', command: 'npm run build' })
+  await callTool($, { tool: 'Read', file_path: '/repo/src/big.ts' }, { response: 'x'.repeat(48_000) })
+  await callTool($, { tool: 'Bash', command: 'npm run build' }, { response: 'y'.repeat(1_000) })
   await step(1)
   await $.session.measure({ changed: ['context'], context: { window: 200_000, tokens: 124_000, percent: 62 }, rateLimits: [] })
   await clock.advance(1)
@@ -396,8 +446,15 @@ test('context shows what fills it and which tool results grew the prompt most', 
   expect(await lineWith(ui, /^ *  {2}\+\d+ {2}Bash/)).toBeUndefined() // the build's 310 tokens stay under the bar
   expect(await lineWith(ui, /^╰─ ━/)).toMatch(/^╰─ ━+╌+ 62% ─+$/)
 
+  // the baseline is every used category but the messages, itemized by source; a tool not yet loaded costs nothing
+  expect(await lineWith(ui, /baseline/)).toMatch(/^ baseline 12k · skills ecc 4k · mcp chrome 4k · skills u…  $/)
+  await ui.press({ key: 'sources' })
+  expect(await lineWith(ui, /├ +4k {2}skills ecc/)).toBeDefined()
+  expect(await lineWith(ui, /docs/)).toBeUndefined()
+
   await ui.press({ key: 'context' })
-  expect(await lineWith(ui, /└ system/)).toMatch(/└ system {3}12k/)
+  expect(await lineWith(ui, /├ system/)).toMatch(/├ system {3}12k/)
+  expect(await lineWith(ui, /in messages/)).toMatch(/└ in messages: hook_additional_context 3k/)
   await ui.unmount()
 })
 
@@ -450,16 +507,49 @@ test('a status line command keeps its row above the instruments, or alone in a o
   await one.unmount()
 })
 
-test('a narrow, short pane keeps every line inside its width', async ($, on) => {
-  mock.clock(on)
+test('a narrow, short pane keeps every line inside its width, with every instrument on', async ($, on) => {
+  const clock = mock.clock(on)
   on('tool.call', () => ({ result: {} }))
+  on('classic.PostToolUse', () => ({}))
+  on('classic.PostToolUseFailure', () => ({}))
+  on('classic.Stop', async () => {
+    await clock.advance(50)
+    return { block: 'a fairly long reason to go on working 世界' }
+  })
+  on('session.compact', (_, e) => ({ messages: e.messages, tokensBefore: 168_000, tokensAfter: 41_000 }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: 'ok' }))
+  on('session.measure', () => ({ changed: ['context'] }))
+  on('session.usage', () => ({
+    value: {
+      startedAt: 0, rateLimits: [],
+      context: {
+        window: 200_000,
+        breakdown: {
+          categories: [{ id: 'skills', name: 'Skills', tokens: 12_000, kind: 'used', color: 'x', isDeferred: false }],
+          skills: { totalSkills: 1, includedSkills: 1, tokens: 12_000, skillFrontmatter: [{ name: 's', source: 'plugin', pluginName: 'a-plugin-with-a-long-name-世界', tokens: 12_000 }] },
+          isAutoCompactEnabled: true, autoCompactThreshold: 160_000,
+        },
+      },
+    } as never,
+  }))
   on('turn.step', async function* (_, e) {
     yield { kind: 'text', index: 0, text: 'ok' }
-    return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: usage(10, 5, 0, 900) }
+    return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: usage(10, 5, 0, 900 + e.index * 20_000) }
   })
-  for (let i = 0; i < 10; i += 1) await $.tool.call({ tool: 'Bash', command: `echo a fairly long command number ${i} 世界` })
-  const stream = $.turn.step({ turnId: 't5', index: 0, model: 'claude-opus-5-5', messageCount: 1 })
-  while (!(await stream.next()).done) {}
+  await $.turn.start({ text: 'first', turnId: 't4' })
+  await $.turn.complete({ turnId: 't4', answer: 'ok', durationMs: 1, reason: 'answer' } as never)
+  await $.turn.start({ text: 'go', turnId: 't5' })
+  for (let i = 0; i < 10; i += 1) await callTool($, { tool: 'Bash', command: `echo a fairly long command number ${i} 世界` })
+  for (let i = 0; i < 5; i += 1) await callTool($, { tool: 'Edit', file_path: '/a/long/path/to/a/file-世界.ts', old_string: `a${i}`, new_string: 'b', tool_use_id: `tu-edit-${i}` })
+  for (const index of [0, 1, 2]) {
+    const stream = $.turn.step({ turnId: 't5', index, model: 'claude-opus-5-5', messageCount: 1 })
+    while (!(await stream.next()).done) {}
+  }
+  await $.classic.Stop({ stop_hook_active: false } as never)
+  await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'hello', toolUses: [] }] } as never)
+  await $.session.measure({ changed: ['context'], context: { window: 200_000, tokens: 124_000, percent: 62 }, rateLimits: [] })
+  await clock.advance(1)
 
   for (const [columns, rows] of [[30, 12], [30, 20], [44, 40]] as const) {
     const ui = await $.ui.mount(pane(columns, rows))
@@ -469,6 +559,28 @@ test('a narrow, short pane keeps every line inside its width', async ($, on) => 
     expect(drawnRows.length).toBeGreaterThan(5)
     expect(drawnRows.length).toBeLessThanOrEqual(rows)
     for (const text of texts) expect(cells(text)).toBeLessThanOrEqual(columns)
+    // every frame is still there, as a title rule where the pane is too short for frames
+    expect(texts.some(text => text.includes('Hooks'))).toBe(true)
+    // 20 rows cannot hold the frames with everything on: the pane steps down to rules, and only 40 rows has the forecast
+    expect(texts.some(text => text.startsWith('╭'))).toBe(rows === 40)
+    expect(texts.some(text => text.includes('compacts in ~2 req'))).toBe(rows === 40)
+    if (rows === 40) {
+      // opening a row keeps the layout it was pressed in, and the pane inside its height
+      await ui.press({ key: 'sources' })
+      const opened = (await ui.findAll({ type: 'Text' })).map(found => found.text ?? '')
+      expect(opened.some(text => /└ +12k {2}skills a-plugin/.test(text))).toBe(true)
+      expect(opened.some(text => text.startsWith('╭'))).toBe(true)
+      expect(opened.filter(text => cells(text) >= columns - 1).length).toBeLessThanOrEqual(rows)
+      await ui.press({ key: 'sources' })
+      expect(texts.some(text => text.includes('earlier · 1: '))).toBe(true)
+      // the oldest tool row drawn, opened: its details make room for themselves, or say they are cut
+      const oldest = 5 - texts.filter(text => /^ . Edit {2}/.test(text)).length
+      await ui.press({ key: `tool:tu-edit-${oldest}` })
+      const withTool = (await ui.findAll({ type: 'Text' })).map(found => found.text ?? '')
+      expect(withTool.some(text => /├ input {4}Edit a\/file-世界\.ts/.test(text))).toBe(true)
+      expect(withTool.some(text => /├ context {2}\+0 tokens/.test(text))).toBe(true)
+      expect(withTool.filter(text => cells(text) >= columns - 1).length).toBeLessThanOrEqual(rows)
+    }
     await ui.unmount()
   }
 })
@@ -501,4 +613,216 @@ test('pure helpers: rule suggestions stay narrow, stalls need three in a row, ha
 
   expect(cells('世界')).toBe(4)
   expect(cells('╭─ ▲ ⟳ ━╌')).toBe(9)
+})
+
+test('a request that fails, falls back to another model or starts slowly says so', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: '' }))
+  on('classic.StopFailure', () => ({}))
+  // with the session's timer running, the mocked clock moves without waiting
+  on('command.register', () => ({ value: { command: 'loopscope' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('classic.SessionStart', () => ({}))
+  on('turn.step', async function* (_, e) {
+    // a request that failed before any message comes back with no stop reason and no usage
+    if (e.index === 5) return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: null, usage: null }
+    await clock.advance(e.index === 3 ? 9000 : 1000) // the wait for the first token
+    yield { kind: 'text', index: 0, text: 'ok' }
+    return {
+      turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn',
+      usage: usage(100, 50, e.index === 0 ? 0 : 50_000, e.index === 0 ? 50_000 : 100, e.index === 4 ? 'claude-sonnet-5-5-20260101' : 'claude-opus-5-5-20260101'),
+    }
+  })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'go', turnId: 't10' })
+  for (const index of [0, 1, 2, 3, 4, 5]) {
+    const stream = $.turn.step({ turnId: 't10', index, model: 'claude-opus-5-5[1m]', messageCount: 1 + index })
+    while (!(await stream.next()).done) {}
+  }
+  await $.classic.StopFailure({ error: 'overloaded' } as never)
+  await $.turn.complete({ turnId: 't10', answer: '', durationMs: 1, reason: 'error' } as never)
+
+  const ui = await $.ui.mount(pane(WIDTH, 60))
+  // a dated id and a [1m] suffix name the same model: no fallback on the first requests
+  expect((await linesOf(ui)).filter(line => line.includes('fallback'))).toEqual([expect.stringMatching(/^ {3}▲ fallback · asked for opus-5-5\[1m\] +$/)])
+  expect(await lineWith(ui, /slow start/)).toMatch(/^ {3}▲ slow start · typical 1\.0s +$/)
+  expect(await lineWith(ui, /#5/)).toMatch(/^ #5 opus-5-5\[1m\] {2}✗ no response +0\.0s  $/)
+  expect(await lineWith(ui, /^╭─ Turn 1/)).toMatch(/✗ overloaded after \d/)
+  await ui.unmount()
+})
+
+test('a compaction and the time hooks took each get a row; work done ahead and an event no hook answered do not', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  on('session.compact', (_, e) => ({ messages: e.messages, tokensBefore: 168_000, tokensAfter: 41_000 }))
+  on('classic.UserPromptSubmit', async () => {
+    await clock.advance(400)
+    return { additionalContext: ['x'.repeat(1200)] }
+  })
+  on('classic.Stop', () => ({ block: 'the tests fail' }))
+  on('classic.SubagentStart', () => ({}))
+  const messages = [{ role: 'user', text: 'hello', toolUses: [] }]
+  await $.session.compact({ trigger: 'precompute', messages } as never)
+  await $.session.compact({ trigger: 'auto', messages } as never)
+  // what the hooks beneath answered comes back as it was
+  expect(await $.classic.UserPromptSubmit({ prompt: 'go' } as never)).toEqual({ additionalContext: ['x'.repeat(1200)] })
+  expect(await $.classic.Stop({ stop_hook_active: false } as never)).toEqual({ block: 'the tests fail' })
+  await $.classic.SubagentStart({ agent_id: 'a1', agent_type: 'Explore' } as never)
+
+  const ui = await $.ui.mount(pane())
+  expect(await lineWith(ui, /compacted/)).toMatch(/^ ⇣ compacted 168k → 41k · auto +$/)
+  expect(await lineWith(ui, /^╭─ Hooks/)).toMatch(/ 2 runs · 0\.4s ──$/)
+  expect(await lineWith(ui, /UserPromptSubmit/)).toMatch(/^ {2}UserPromptSubmit {2}1× {2}\+1k chars +0\.4s {2}$/)
+  expect(await lineWith(ui, /Stop {2}/)).toMatch(/^ {2}Stop {2}1× {2}blocked 1× +0\.0s {2}$/)
+  expect(await lineWith(ui, /SubagentStart/)).toBeUndefined()
+  await ui.unmount()
+})
+
+test('work done over within a turn is listed, and the turn has its own share of the cost', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('session.measure', () => ({ changed: ['cost'] }))
+  on('tool.call', () => ({ result: {} }))
+  on('classic.PostToolUse', () => ({}))
+  on('classic.PostToolUseFailure', () => ({}))
+  const measure = (usd: number) => $.session.measure({ changed: ['cost'], context: { window: 200_000 }, rateLimits: [], cost: { usd } } as never)
+  await measure(1)
+  await $.turn.start({ text: 'go', turnId: 't11' })
+  for (let i = 0; i < 3; i += 1) {
+    await clock.advance(10)
+    await callTool($, { tool: 'Read', file_path: '/repo/auth/session.ts' })
+    await callTool($, { tool: 'Bash', command: `echo ${i}` })
+  }
+  for (let i = 0; i < 5; i += 1) await callTool($, { tool: 'Edit', file_path: '/repo/auth/login.ts', old_string: `a${i}`, new_string: 'b' })
+  await measure(1.42)
+
+  const ui = await $.ui.mount(pane(WIDTH, 60))
+  expect(await lineWith(ui, /re-read/)).toMatch(/^ {2}↻ re-read 3× {2}auth\/session\.ts +$/)
+  expect(await lineWith(ui, /edited/)).toMatch(/^ {2}↻ edited 5× {2}auth\/login\.ts +$/)
+  expect(await lineWith(ui, /^╭─ Turn 1/)).toMatch(/ · ~\$0\.42 of ~\$1\.42 ──$/)
+  await ui.unmount()
+})
+
+test('pure helpers: churn tells ranges and edits apart, sources sum by origin, the compaction forecast needs growth', () => {
+  const read = (id: string, callHash: string, fileHash = 'f', agentId?: string) =>
+    ({ id, tool: 'Read', summary: 'a/b.ts', callHash, fileHash, startedAt: 10, status: 'ok' as const, agentId })
+  const edit = (id: string, fileHash = 'f') => ({ ...read(id, `edit-${id}`, fileHash), tool: 'Edit' })
+  // three ranges of one file are three reads, not a re-read
+  expect(findChurn([read('1', 'r1'), read('2', 'r2'), read('3', 'r3')])).toEqual([])
+  expect(findChurn([read('1', 'r1'), read('2', 'r1'), read('3', 'r1')])).toEqual([{ agentId: undefined, kind: 're-read', summary: 'a/b.ts', count: 3 }])
+  // an edit of the file makes the next read a new one; another file's edit does not
+  expect(findChurn([read('1', 'r1'), read('2', 'r1'), edit('3'), read('4', 'r1')])).toEqual([])
+  expect(findChurn([read('1', 'r1'), read('2', 'r1'), edit('3', 'other'), read('4', 'r1')])).toMatchObject([{ kind: 're-read', count: 3 }])
+  // each loop reads for itself, and calls from before the turn do not count
+  expect(findChurn([read('1', 'r1'), read('2', 'r1', 'f', 'agent'), read('3', 'r1')])).toEqual([])
+  expect(findChurn([read('1', 'r1'), read('2', 'r1'), read('3', 'r1')], 11)).toEqual([])
+
+  expect(contextSources(undefined)).toEqual([])
+  expect(contextSources({
+    mcpTools: [{ name: 'a', serverName: 's', tokens: 5, isLoaded: true }, { name: 'b', serverName: 's', tokens: 7, isLoaded: true }],
+    agents: [{ agentType: 'x', source: 'plugin', tokens: 20 }],
+  })).toEqual([{ name: 'agents plugin', tokens: 20 }, { name: 'mcp s', tokens: 12 }])
+
+  const step = (prompt: number, agentId?: string) => ({ agentId, input: prompt, cacheRead: 0, cacheWrite: 0 })
+  const session = (prompts: number[], compactAt?: number) =>
+    ({ steps: prompts.map(prompt => step(prompt)), context: { window: 200_000, tokens: prompts[prompts.length - 1], compactAt } }) as never
+  // 10k a request, 50k left
+  expect(requestsUntilCompaction(session([100_000, 110_000, 120_000], 170_000))).toBe(5)
+  // a prompt that shrank was compacted: one growth is not a trend
+  expect(requestsUntilCompaction(session([150_000, 40_000, 50_000], 170_000))).toBeUndefined()
+  expect(requestsUntilCompaction(session([100_000, 110_000, 120_000]))).toBeUndefined()
+})
+
+test('each request and each turn has its cost: what the estimate of the session grew by', async ($, on) => {
+  mock.clock(on, { now: 1_000_000 })
+  let spent = 1
+  const costs: Record<string, number> = { 't1:0': 1.12, 't1:1': 1.15, 't2:0': 1.25 }
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: 'ok' }))
+  on('session.measure', () => ({ changed: ['cost'] }))
+  on('session.usage', () => ({ value: { startedAt: 0, rateLimits: [], context: { window: 200_000 }, cost: { usd: spent } } as never }))
+  let agentSpent = 0
+  // an agent has no ledger until its first request is counted
+  on('agent.list', () => ({
+    value: [{ id: 'agent-aaaa', taskStatus: 'running', cost: agentSpent > 0 ? { usd: agentSpent } : undefined }] as unknown as AgentInfo[],
+  }))
+  on('agent.spawn', () => ({ model: 'claude-opus-5-5', agentId: 'agent-aaaa' }))
+  on('turn.step', async function* (_, e) {
+    yield { kind: 'text', index: 0, text: 'ok' }
+    // the engine adds a request to its estimate as the response ends, before the mod is handed the result
+    if (e.agentId !== undefined) {
+      agentSpent += 0.05
+      spent += 0.05
+    } else spent = costs[`${e.turnId}:${e.index}`]!
+    return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: usage(100, 50, 50_000, 100) }
+  })
+  const step = async (turnId: string, index: number) => {
+    const stream = $.turn.step({ turnId, index, model: 'claude-opus-5-5', messageCount: 1 })
+    while (!(await stream.next()).done) {}
+  }
+  // the session had spent a dollar before this mod heard of it: the first turn starts from there
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await step('t1', 0)
+  await step('t1', 1)
+  await $.turn.complete({ turnId: 't1', answer: 'ok', durationMs: 1, reason: 'answer' } as never)
+  // the measure after the turn carries its last cents (a classifier's call, say): the turn's, no request's
+  spent = 1.16
+  await $.session.measure({ changed: ['cost'], context: { window: 200_000 }, rateLimits: [], cost: { usd: 1.16 } } as never)
+  await $.turn.start({ text: 'more', turnId: 't2' })
+  // a subagent's request is priced from the agent's own ledger, and the main thread's share leaves it out
+  await $.agent.spawn({ tool_use_id: 'tu-a', prompt: 'look', description: 'look', subagentType: 'Explore', parentModel: 'claude-opus-5-5', background: false, fork: false } as never)
+  const agentStream = $.turn.step({ turnId: 'ta', index: 0, model: 'claude-opus-5-5', messageCount: 1, agentId: 'agent-aaaa' })
+  while (!(await agentStream.next()).done) {}
+  await step('t2', 0)
+
+  const ui = await $.ui.mount(pane())
+  expect(await lineWith(ui, /^ #0 .* ~\$0\.12 /)).toMatch(/ ~\$0\.12 {2}0\.0s {2}$/)
+  expect(await lineWith(ui, /^ #1 /)).toMatch(/ ~\$0\.030 {2}0\.0s {2}$/)
+  expect((await linesOf(ui)).filter(line => /^ #0 /.test(line)).map(line => /~\$[\d.]+/.exec(line)?.[0])).toEqual(['~$0.12', '~$0.040'])
+  expect(await lineWith(ui, /^ Explore #0 /)).toMatch(/ ~\$0\.050 {2}0\.0s {2}$/)
+  expect(await lineWith(ui, /^╭─ Turn 2/)).toMatch(/ · ~\$0\.090 of ~\$1\.25 ──$/)
+  expect(await lineWith(ui, /earlier/)).toMatch(/^ earlier · 1: ~\$0\.16 0\.0s +$/)
+  await ui.press({ key: 'turns' })
+  expect(await lineWith(ui, /└ Turn 1/)).toMatch(/└ Turn 1 {3}~\$0\.16 0\.0s/)
+  await ui.press({ key: 'step:main:t1:1' })
+  expect(await lineWith(ui, /└ cost/)).toMatch(/└ cost {5}~\$0\.030/)
+  await ui.unmount()
+})
+
+test('pressing a tool row shows its whole command, and says why the conversation did not move to the call', async ($, on) => {
+  const clock = mock.clock(on)
+  const command = `for f in $(git ls-files 'src/**/*.ts'); do npx eslint --fix "$f" && echo "fixed 世界 $f" >> /tmp/lint-report.txt; done; wc -l /tmp/lint-report.txt`
+  on('tool.call', () => ({ result: {} }))
+  on('classic.PostToolUse', () => ({}))
+  on('tool.check', async (_, e) => {
+    await $.tool.judge(e as never)
+    await clock.advance(300)
+    return { decision: 'allow' }
+  })
+  on('tool.judge', () => ({ decision: 'allow', reason: 'Not flagged by the server-side auto mode classifier.' }))
+  on('tool.run', () => ({ result: 'x' }))
+  for (let i = 0; i < 6; i += 1) await callTool($, { tool: 'Bash', command: `echo ${i}` })
+  await callTool($, { tool: 'Bash', command, tool_use_id: 'tu-long' })
+
+  for (const rows of [12, 24, 40]) {
+    const ui = await $.ui.mount(pane(WIDTH, rows))
+    // the classifier's stock phrase is no reason: ok says as much
+    expect(await lineWith(ui, /auto: /)).toMatch(/└ auto: ok · waited 0\.3s +$/)
+    await ui.press({ key: 'tool:tu-long' })
+    const texts = (await ui.findAll({ type: 'Text' })).map(found => found.text ?? '')
+    const drawn = texts.filter(text => cells(text) >= WIDTH - 1)
+    const input = drawn.filter(text => /^ {3}[├└] /.test(text)).map(text => text.replace(/^ {3}[├└] (input)? +/, '').trimEnd()).join('')
+    // 12 rows cannot hold the command and its verdicts: what is left out is marked, never dropped in silence
+    if (rows === 12) expect(drawn.some(text => /^ {2,3}└ …/.test(text))).toBe(true)
+    else expect(input).toContain(`Bash ${command}`)
+    // the kit has no conversation to move: the row carries the refusal, where the pane has room for it
+    expect(drawn.some(text => /└ chat {5}not moved: \S/.test(text))).toBe(rows !== 12)
+    for (const text of texts) expect(cells(text)).toBeLessThanOrEqual(WIDTH)
+    expect(drawn.length).toBeLessThanOrEqual(rows)
+    await ui.press({ key: 'tool:tu-long' })
+    await ui.unmount()
+  }
+  expect(wrap('abcdefgh', 3, 2)).toEqual(['abc', 'de…'])
+  expect(wrap('世界世界', 4, 5)).toEqual(['世界', '世界'])
 })
