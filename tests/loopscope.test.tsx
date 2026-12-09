@@ -1105,7 +1105,9 @@ test('a permission prompt shows as waiting on you in Now, and its exact wait cou
   await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
   await clock.advance(47_000)
   const waiting = await $.ui.mount(pane())
-  expect(await lineWith(waiting, /◷/)).toMatch(/◷ waiting on you +Bash rm -rf build +47s {2}$/)
+  // one row: the main thread's own says what it waits on
+  expect(await lineWith(waiting, /◷/)).toMatch(/^ {2}◆ main {2}◷ waiting on you {2}Bash rm -rf build +47s {2}$/)
+  expect((await linesOf(waiting)).filter(line => /rm -rf build/.test(line))).toHaveLength(1)
   await waiting.unmount()
   // the person says yes; the call runs a second
   await $.session.state({ status: 'busy' })

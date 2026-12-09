@@ -1079,6 +1079,10 @@ function nowSection(v: View): Section | undefined {
   if (turn !== undefined) loops.add(undefined)
   for (const l of a.live) loops.add(l.agentId)
   for (const t of a.tools) if (t.status === 'run') loops.add(t.agentId)
+  // A prompt waiting on you is said on the asking agent's own live row when it has one, else on a row of its own.
+  const asked = a.waiting === undefined ? undefined : openAsk(a)
+  const waitingOn = (t: ToolRow) => `${t.tool.replace(/^mcp__/, '')} ${t.summary}`
+  let isWaitShown = false
   const live: Row[] = []
   for (const agentId of [...loops].sort((x, y) => (x === undefined ? -1 : y === undefined ? 1 : 0))) {
     if (agentId !== undefined && hasVisibleRow(v.agentById.get(agentId))) continue
@@ -1086,15 +1090,19 @@ function nowSection(v: View): Section | undefined {
     const call = a.tools.filter(t => t.status === 'run' && t.agentId === agentId).pop()
     if (step === undefined && call === undefined) continue
     const model = step?.model ?? a.steps.filter(s => s.agentId === agentId).pop()?.model
+    const isWaiting = asked !== undefined && asked.agentId === agentId
+    if (isWaiting) isWaitShown = true
     live.push({
       line: [
         seg(agentId === undefined ? '◆ ' : '⟳ ', { color: agentId === undefined ? 'claude' : 'warning' }),
         seg(`${v.who(agentId)}  `),
         // Narrower than this, the model would cut the phase short: the phase says more.
         ...(model !== undefined && !v.isFooterOn && v.width >= MIN_COLUMNS_FOR_MODEL ? [dim(`${shortModel(model)}  `)] : []),
-        seg(step ? phaseText(step) : `calling ${call!.tool} ${call!.summary}`),
+        ...(isWaiting
+          ? [seg('◷ waiting on you', warning), seg(`  ${waitingOn(asked)}`)]
+          : [seg(step ? phaseText(step) : `calling ${call!.tool} ${call!.summary}`)]),
       ],
-      right: [seg(secs(now - (step?.startedAt ?? call!.startedAt)))],
+      right: [seg(secs(now - (isWaiting ? a.waiting!.since : step?.startedAt ?? call!.startedAt)))],
     })
   }
 
@@ -1181,12 +1189,11 @@ function nowSection(v: View): Section | undefined {
     viewAgentId: viewableAgent(ag),
   }))
   const waitingRows: Row[] = []
-  if (a.waiting !== undefined) {
-    const asked = openAsk(a)
+  if (a.waiting !== undefined && !isWaitShown) {
     waitingRows.push({
       line: [
         seg('◷ waiting on you', warning),
-        ...(asked === undefined ? [] : [seg(`  ${asked.agentId === undefined ? '' : `${v.who(asked.agentId)}: `}${asked.tool.replace(/^mcp__/, '')} ${asked.summary}`)]),
+        ...(asked === undefined ? [] : [seg(`  ${asked.agentId === undefined ? '' : `${v.who(asked.agentId)}: `}${waitingOn(asked)}`)]),
       ],
       right: [seg(secs(now - a.waiting.since))],
     })
