@@ -1571,6 +1571,32 @@ test('two prompts in a row count the time the session waited on them, once', asy
   await ui.unmount()
 })
 
+test("a subagent's prompt while an approved main call runs is not the turn's wait", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('session.state', (_, e) => ({ status: e.status }))
+  on('tool.check', () => ({ decision: 'ask', reason: 'needs approval' }))
+  on('classic.PostToolUse', () => ({}))
+  await $.turn.start({ text: 'build and look', turnId: 't1' })
+  // the main thread's build is approved after 3 s and runs on
+  await $.tool.check({ tool: 'Bash', input: { command: 'npm run build' }, tool_use_id: 'tu-build', approver: 'person' } as never)
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  await clock.advance(3_000)
+  await $.session.state({ status: 'busy' })
+  // meanwhile a background agent asks, and waits 5 s on its prompt
+  await $.tool.check({ tool: 'WebFetch', input: { url: 'https://a.example' }, tool_use_id: 'tu-agent', agentId: 'agent-aaaa', approver: 'person' } as never)
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  await clock.advance(5_000)
+  await $.session.state({ status: 'busy' })
+  await $.classic.PostToolUse({ tool_name: 'WebFetch', tool_input: { url: 'https://a.example' }, tool_use_id: 'tu-agent', agent_id: 'agent-aaaa', duration_ms: 10, tool_response: '' } as never)
+  await $.classic.PostToolUse({ tool_name: 'Bash', tool_input: { command: 'npm run build' }, tool_use_id: 'tu-build', duration_ms: 5_000, tool_response: '' } as never)
+  const ui = await $.ui.mount(pane())
+  expect(await lineWith(ui, /you answered in/)).toMatch(/you answered in 8\.0s/)
+  await ui.press({ key: 'turn:1' })
+  expect(await lineWith(ui, /model .* · you /)).toMatch(/ · you 3\.0s · /)
+  await ui.unmount()
+})
+
 test('a stall in one turn is not stuck in the next', async ($, on) => {
   mock.clock(on)
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
@@ -1586,6 +1612,11 @@ test('a stall in one turn is not stuck in the next', async ($, on) => {
   const ui = await $.ui.mount(pane())
   expect(await lineWith(ui, /stuck/)).toBeUndefined()
   await ui.unmount()
+  // the same failure once more in the new turn is its first, not a fourth
+  await callTool($, { tool: 'Bash', command: 'npm test' }, { error: 'exit 1' })
+  const after = await $.ui.mount(pane())
+  expect(await lineWith(after, /stuck/)).toBeUndefined()
+  await after.unmount()
 })
 
 test('a notification does not hold up the result of the call that set it off', { options: { notify: true } }, async ($, on) => {

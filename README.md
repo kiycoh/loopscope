@@ -43,10 +43,10 @@ Pressing a turn opens where its time went and what it did, by group; pressing a 
 ╰───────────────────────────────────────────────────────────
 ```
 
-A running subagent stays on Claude Code's own row under the prompt, with loopscope's part after the task (here on a subscription, captured live in Claude Code 2.1.340):
+A running subagent stays on Claude Code's own row under the prompt, with loopscope's part after the task (here on a subscription, captured live in Claude Code 2.1.340, the home folder renamed):
 
 ```text
-  ◯ Explore  Run sleep and list hooks dir · Bash sleep 12 && ls /home/kiycoh/Docume…   12s · ↓ 25.3k tokens
+  ◯ Explore  Run sleep and list hooks dir · Bash sleep 12 && ls /home/me/Documents/…   12s · ↓ 25.3k tokens
 ```
 
 The footer, when turned on, with an API key and on a subscription:

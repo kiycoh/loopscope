@@ -469,13 +469,15 @@ const openAsks = (a: Activity) =>
 // The call a permission prompt is about: the newest one asked and not yet answered.
 const openAsk = (a: Activity) => openAsks(a).pop()
 
-// Every ask open across a wait is counted through the wait alone; whether one of them is the main thread's.
-function markAsks(a: Activity): { marked: Activity; hasMainAsk: boolean } {
-  const asks = openAsks(a)
+// Every ask open across a wait is counted through the wait alone; whether one of them is the main thread's. An ask
+// already counted had its prompt: an approved call still running stays open (no ranAt until it ends), and is not it.
+// A wait that opens on no new ask is taken as the main thread's.
+function markAsks(a: Activity, isOpening: boolean): { marked: Activity; hasMainAsk: boolean } {
+  const asks = openAsks(a).filter(t => !t.isWaitCounted)
   const ids = new Set(asks.map(t => t.id))
   return {
     marked: asks.length === 0 ? a : { ...a, tools: a.tools.map(t => (ids.has(t.id) ? { ...t, isWaitCounted: true } : t)) },
-    hasMainAsk: asks.length === 0 || asks.some(t => t.agentId === undefined),
+    hasMainAsk: asks.some(t => t.agentId === undefined) || (isOpening && asks.length === 0),
   }
 }
 
@@ -487,12 +489,12 @@ function markAsks(a: Activity): { marked: Activity; hasMainAsk: boolean } {
 function trackWaiting(a: Activity, isPermissionWait: boolean, now: number): Activity {
   if (isPermissionWait) {
     if (a.waiting !== undefined) return a
-    const { marked, hasMainAsk } = markAsks(a)
+    const { marked, hasMainAsk } = markAsks(a, true)
     return { ...marked, waiting: { since: now, hasMainAsk } }
   }
   if (a.waiting === undefined) return a
   const waitedMs = Math.max(0, now - a.waiting.since)
-  const { marked, hasMainAsk } = markAsks(a)
+  const { marked, hasMainAsk } = markAsks(a, false)
   const counted: Activity = {
     ...marked,
     waiting: undefined,
@@ -1049,9 +1051,9 @@ function activeStalls(a: Activity): Stall[] {
   const turn = runningTurn(a)
   const isTurnRunning = turn !== undefined
   const agentById = new Map(a.agents.filter(ag => ag.agentId).map(ag => [ag.agentId!, ag]))
-  return findStalls(a.tools).filter(stall => {
-    // A main-thread stall ends with its turn: the next prompt starts clean.
-    if (stall.agentId === undefined) return stall.turn === turn?.turn
+  // A main-thread stall is counted within its turn: the next prompt starts clean.
+  return findStalls(a.tools.filter(t => t.agentId !== undefined || t.turn === turn?.turn)).filter(stall => {
+    if (stall.agentId === undefined) return isTurnRunning
     const agent = agentById.get(stall.agentId)
     return agent ? agent.status === 'run' : isTurnRunning
   })
