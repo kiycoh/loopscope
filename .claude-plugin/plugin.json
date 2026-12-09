@@ -1,7 +1,7 @@
 {
   "name": "loopscope",
-  "version": "0.3.0",
-  "description": "An oscilloscope for Claude Code's agent loop: a live pane with every request's tokens, time to first token and cache use, the subagent tree with cost, what fills the context, why each tool call was allowed or refused, a stuck-loop alert, and an optional footer",
+  "version": "0.3.1",
+  "description": "An oscilloscope for Claude Code's agent loop: a live pane with every request's tokens, cost, time to first token and cache use, each turn's cost, the subagent tree, what fills the context and when it compacts, why each tool call was allowed or refused, the time hooks take, a stuck-loop alert, and an optional footer. It only watches: no hook on tool.call or tool.run",
   "author": {
     "name": "kiycoh",
     "url": "https://github.com/kiycoh"
