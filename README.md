@@ -52,8 +52,8 @@ A running subagent stays on Claude Code's own row under the prompt, with loopsco
 The footer, when turned on, with an API key and on a subscription:
 
 ```text
-▲ stuck Bash ×3   opus-5-5   ctx ━━━━━━━╌╌╌╌╌ 62% 124k   ~$1.87   cache ● 37m
-▲ stuck Bash ×3   opus-5-5   ctx ━━━━━━━╌╌╌╌╌ 62% 124k   5h ━━━╌╌╌╌╌ 34% used   7d ━━━━━╌╌╌ 61% used   resets 5h 2h7m · 7d 1d   cache ● 37m
+opus-5-5   ctx ━━━━━━━╌╌╌╌╌ 62% 124k   ~$1.87   cache ● 37m   ▲ stuck Bash ×3
+opus-5-5   ctx ━━━━━━━╌╌╌╌╌ 62% 124k   5h ━━━╌╌╌╌╌ 34% used   7d ━━━━━╌╌╌ 61% used   resets 5h 2h7m · 7d 1d   cache ● 37m   ▲ stuck Bash ×3
 ```
 
 The pane samples were drawn by the mod itself through Claude Code's test kit, from one scripted session whose turns add up to its total (`tests/loopscope.test.tsx`, "the README sample"), at the 60 columns of a docked pane. The footer lines come from the same kit. The agent row was captured from a live session.
@@ -70,7 +70,7 @@ Each fact has one home. Sections with nothing to show are left out, and every ro
 | **Turns** | Each turn of the main thread, newest first, the live one marked `▶`: the prompt's first line, how it ended when not by an answer (`✗ <error>`, `⊘ refusal`, `■ you stopped it`, `■ Claude Code stopped it`, `■ another session stopped it`, `↶ rewind`, `⊘ permission denied`), its duration and its spend. `earlier` carries spend before the oldest turn listed, so the column adds up to the header. An open turn splits its time into model, tools, you and hooks, and groups its requests (agent, `req N`, model, time to first token, output, generation speed, spend), its calls (failures first, each with its whole command and permission verdicts), its agents (spend, status, the size of the task handed over and of the report) and its hooks (runs, time, text handed to the model, blocks) | `turn.start`, `turn.complete`, `turn.step`, `classic.Interrupt`, `agent.spawn`, `agent.report`, the classic hook events |
 | **Agent rows** | Claude Code's own row for each subagent or teammate, with loopscope's part after the task: the call it is running (40 characters at most) and, once it has run a minute, for how long (`for 2m`), `▲ stuck ×N`, `▲ over limit`, and its spend with an API key. The engine keeps its own columns: time and tokens | `ui.render` `AgentRow` |
 | **Band** | One row above the prompt, only while a running loop is stuck, with a button that opens the pane | `ui.render` `AbovePrompt` |
-| **Footer** | Off by default. A stuck loop and a cold cache first, then the model, context, the session's spend with an API key, the limit windows, their resets in one box, and the cache, as boxes that wrap onto the next row when the terminal is narrow. With the footer on, the pane leaves the model, the context fill, the cache and the session's spend to it | `ui.render` `StatusLine`, `session.measure` |
+| **Footer** | Off by default. The model, context, the limit windows, the session's spend with an API key, the windows' resets in one box, the cache (warm or cold) and, last, a stuck loop, as boxes that wrap onto the next row when the terminal is narrow. With the footer on, the pane leaves the model, the context fill, the cache and the session's spend to it | `ui.render` `StatusLine`, `session.measure` |
 | **Notifications** | On by default. One desktop notification when a loop gets stuck, and one when an agent passes its limit | `$.ui.notify` |
 
 A call's row shows as much of its command as fits; opened, the command is whole, over up to eight lines, and loopscope asks Claude Code to bring that call's row in the conversation into view. An agent's row in Turns, and a stuck or over-limit agent in Now, opens that agent's transcript in the main view instead. Where Claude Code does not move, the open row says why in a `chat` line, in Claude Code's own words.

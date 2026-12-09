@@ -1589,16 +1589,17 @@ function turnsSection(v: View, room: number): Section {
   return { title: 'Turns', topRight: head, ruleRight: head, rows: fitRows(rows, room, open, block) }
 }
 
-/** The footer's instruments: alerts first, then model, ctx, spend, the windows, their resets in one box, cache. */
+/** The footer's instruments: model, ctx, the windows, spend, their resets in one box, cache, then a stuck loop. */
 function footerBoxes(a: Activity, now: number, who: (agentId?: string) => string): Line[] {
-  const anomalies: Line[] = activeStalls(a).slice(0, 1).map(stall => [
+  // Last, so the steady boxes keep their places when it comes and goes.
+  const stuck: Line[] = activeStalls(a).slice(0, 1).map(stall => [
     seg(`▲ stuck ${stall.agentId === undefined ? '' : `${who(stall.agentId)} `}${stall.tool} ×${stall.count}`, { color: 'warning' }),
   ])
   const cache = a.cache
   const cacheLeft = cache?.expiresAt === undefined ? 0 : cache.expiresAt - now
-  let cacheBox: Line | undefined
-  if (cache && cacheLeft > 0) cacheBox = [dim('cache '), seg('●', { color: cacheLeft < 60_000 ? 'warning' : 'success' }), seg(` ${countdown(cacheLeft)}`)]
-  else if (cache) anomalies.push([dim('cache '), seg('○ cold', { color: 'error' }), ...(cache.recacheTokens ? [dim(` · rewrites ${k(cache.recacheTokens)}`)] : [])])
+  const cacheBox: Line | undefined = !cache ? undefined
+    : cacheLeft > 0 ? [dim('cache '), seg('●', { color: cacheLeft < 60_000 ? 'warning' : 'success' }), seg(` ${countdown(cacheLeft)}`)]
+    : [dim('cache '), seg('○ cold', { color: 'error' }), ...(cache.recacheTokens ? [dim(` · rewrites ${k(cache.recacheTokens)}`)] : [])]
 
   const lastModel = [...a.live, ...a.steps].filter(s => s.agentId === undefined).map(s => s.model).pop()
   const context = a.context
@@ -1610,16 +1611,16 @@ function footerBoxes(a: Activity, now: number, who: (agentId?: string) => string
   // Each reset is named, so a window without one leaves no gap to misread.
   const resets = a.rateLimits.flatMap(limit => (limit.resetsAt === undefined ? [] : [`${nameOf(limit.kind)} ${span(limit.resetsAt - now)}`]))
   return [
-    ...anomalies,
     ...(lastModel ? [[dim(shortModel(lastModel))]] : []),
     ...(context?.percent === undefined ? [] : [[
       dim('ctx '), ...gaugeSegs(context.percent / 100, 12, heat(context.percent)),
       seg(` ${Math.round(context.percent)}%`), ...(context.tokens === undefined ? [] : [dim(` ${k(context.tokens)}`)]),
     ]]),
-    ...(a.sessionCostUsd === undefined || !isBilledInDollars(a.billing) ? [] : [[seg(usd(a.sessionCostUsd))]]),
     ...windows,
+    ...(a.sessionCostUsd === undefined || !isBilledInDollars(a.billing) ? [] : [[seg(usd(a.sessionCostUsd))]]),
     ...(resets.length === 0 ? [] : [[dim(`resets ${resets.join(' · ')}`)]]),
     ...(cacheBox ? [cacheBox] : []),
+    ...stuck,
   ]
 }
 
