@@ -437,7 +437,8 @@ function toolRow(tool: string, args: unknown, id: string, agentId: string | unde
   }
 }
 
-// Where a call's work went, by the tool's name alone: a shell command is shell whatever it runs.
+// Where a call's work went, by the tool's name alone: a shell command is shell whatever it runs, and an MCP server
+// named for a browser is browser.
 const STATION_OF: Record<string, string> = {
   Read: 'files', Write: 'files', Edit: 'files', NotebookEdit: 'files', Grep: 'files', Glob: 'files', LSP: 'files',
   Bash: 'shell', PowerShell: 'shell', Monitor: 'shell',
@@ -445,8 +446,12 @@ const STATION_OF: Record<string, string> = {
   Agent: 'agents', Workflow: 'agents', SendMessage: 'agents', TaskStop: 'agents',
   Skill: 'skills', ToolSearch: 'skills',
 }
-const STATIONS = ['files', 'shell', 'web', 'mcp', 'agents', 'skills', 'other']
-const stationOf = (tool: string) => (tool.startsWith('mcp__') ? 'mcp' : STATION_OF[tool] ?? 'other')
+const BROWSER_SERVER = /chrome|browser|playwright|puppeteer/i
+const STATIONS = ['files', 'shell', 'browser', 'web', 'mcp', 'agents', 'skills', 'other']
+export function stationOf(tool: string): string {
+  if (!tool.startsWith('mcp__')) return STATION_OF[tool] ?? 'other'
+  return BROWSER_SERVER.test(tool.split('__')[1] ?? '') ? 'browser' : 'mcp'
+}
 
 const addCall = (a: Activity, row: ToolRow): Activity => {
   const station = stationOf(row.tool)
@@ -809,7 +814,7 @@ export function wrap(text: string, max: number, limit: number): string[] {
 
 // ── lines of colored segments ───────────────────────────────────────────────
 
-type Style = { color?: string; dim?: boolean; bold?: boolean }
+type Style = { color?: string; dim?: boolean; bold?: boolean; inverse?: boolean }
 /** A run of text in one style; a `gauge` segment is a bar whose length the line decides. */
 type Seg = Style & { text: string; gauge?: number }
 type Line = Seg[]
@@ -1104,45 +1109,93 @@ const phaseText = (l: LiveStep) =>
   : l.phase === 'calling' ? `calling ${l.tool ?? '?'}`
   : 'waiting'
 
-/** What runs now and what to look at now: the main thread and agents with no row of their own, then anomalies. */
+// A call as its station's row names it: an MCP tool by its server and its own name, a browser's by its own alone.
+function callText(t: ToolRow): string {
+  const name = !t.tool.startsWith('mcp__') ? t.tool
+    : stationOf(t.tool) === 'browser' ? t.tool.split('__').pop()!
+    : t.tool.slice('mcp__'.length).replace('__', ' ')
+  return `${name} ${t.summary}`.trimEnd()
+}
+
+export type SessionState = { label: string; color: string; phaseSince?: number }
+
+/**
+ * What the session does now, the most pressing first: a prompt waiting on you, a stuck loop, the main thread's calls
+ * running, then its model's phase. Idle only when nothing of the main thread is live and no turn runs.
+ */
+export function sessionState(a: Activity, stalls: readonly Stall[]): SessionState {
+  if (a.waiting !== undefined) return { label: 'WAITING ON YOU', color: 'warning' }
+  const stall = stalls[0]
+  if (stall !== undefined) return { label: `STUCK ×${stall.count}`, color: 'error' }
+  const calls = a.tools.filter(t => t.status === 'run' && t.agentId === undefined).length
+  if (calls > 0) return { label: calls > 1 ? `CALLING ×${calls}` : 'CALLING', color: 'suggestion' }
+  const step = a.live.filter(l => l.agentId === undefined).pop()
+  if (step !== undefined) {
+    const phaseSince = step.phaseSince
+    // Writing a tool call is output too.
+    return step.phase === 'thinking' ? { label: 'THINKING', color: 'claude', phaseSince }
+      : step.phase === 'waiting' ? { label: 'WAITING', color: 'permission', phaseSince }
+      : { label: 'WRITING', color: 'success', phaseSince }
+  }
+  return runningTurn(a) === undefined ? { label: 'IDLE', color: 'inactive' } : { label: 'WAITING', color: 'permission' }
+}
+
+/**
+ * The pane's first line: the session's state, how long the model has been in its phase, and the last turn. Idle
+ * carries no time: the timer rests while nothing runs, and a time would stand still.
+ */
+function stateLine(a: Activity, now: number, state: SessionState): { left: Line; right: Line } {
+  const last = a.turns[a.turns.length - 1]
+  return {
+    left: [
+      seg(` ${state.label} `, { color: state.color, inverse: true, bold: true }),
+      ...(state.phaseSince === undefined ? [] : [seg(` ${secs(now - state.phaseSince)}`, { color: state.color })]),
+    ],
+    right: last === undefined ? [] : [dim(`turn ${last.turn} · ${secs(last.durationMs ?? now - last.startedAt)}`)],
+  }
+}
+
+const NAME_CELLS = 8
+// Narrower than this, a station's row leaves out its count: the call says more.
+const MIN_COLUMNS_FOR_COUNT = 50
+
+/**
+ * What runs now, station by station: you while a prompt waits on your answer, the main thread's model, then where its
+ * calls went. What to look at sits under the station it concerns. A roomy pane lists every station used; a tighter
+ * one, those at work or with something under them.
+ */
 function nowSection(v: View): Section | undefined {
   const { a, now } = v
   const turn = runningTurn(a)
   const cap = v.isRoomy ? 4 : v.isFramed ? 2 : 1
   const warning = { color: 'warning' }
-
-  const loops = new Set<string | undefined>()
-  if (turn !== undefined) loops.add(undefined)
-  for (const l of a.live) loops.add(l.agentId)
-  for (const t of a.tools) if (t.status === 'run') loops.add(t.agentId)
-  // A prompt waiting on you is said on the asking agent's own live row when it has one, else on a row of its own.
+  const under = new Map<string, Row[]>()
+  const putUnder = (station: string, row: Row) => under.set(station, [...(under.get(station) ?? []), row])
+  // The call a prompt asks about is yours until it is answered.
   const asked = a.waiting === undefined ? undefined : openAsk(a)
-  const waitingOn = (t: ToolRow) => `${t.tool.replace(/^mcp__/, '')} ${t.summary}`
-  let isWaitShown = false
-  const live: Row[] = []
-  for (const agentId of [...loops].sort((x, y) => (x === undefined ? -1 : y === undefined ? 1 : 0))) {
-    if (agentId !== undefined && hasVisibleRow(v.agentById.get(agentId))) continue
+  // Narrower than this, the model would cut the phase short: the phase says more. The footer shows it when on.
+  const modelName = (model: string | undefined) =>
+    model !== undefined && !v.isFooterOn && v.width >= MIN_COLUMNS_FOR_MODEL ? [dim(`${shortModel(model)}  `)] : []
+
+  // Agents Claude Code draws no row for are live under agents; the call a prompt asks about is the you row's.
+  const agentIds = new Set<string>()
+  for (const l of a.live) if (l.agentId !== undefined) agentIds.add(l.agentId)
+  for (const t of a.tools) if (t.status === 'run' && t.agentId !== undefined) agentIds.add(t.agentId)
+  const agentRows: Row[] = []
+  for (const agentId of agentIds) {
+    if (hasVisibleRow(v.agentById.get(agentId))) continue
     const step = a.live.filter(l => l.agentId === agentId).pop()
-    const call = a.tools.filter(t => t.status === 'run' && t.agentId === agentId).pop()
+    const call = a.tools.filter(t => t.status === 'run' && t.agentId === agentId && t !== asked).pop()
     if (step === undefined && call === undefined) continue
     const model = step?.model ?? a.steps.filter(s => s.agentId === agentId).pop()?.model
-    const isWaiting = asked !== undefined && asked.agentId === agentId
-    if (isWaiting) isWaitShown = true
-    live.push({
-      line: [
-        seg(agentId === undefined ? '◆ ' : '⟳ ', { color: agentId === undefined ? 'claude' : 'warning' }),
-        seg(`${v.who(agentId)}  `),
-        // Narrower than this, the model would cut the phase short: the phase says more.
-        ...(model !== undefined && !v.isFooterOn && v.width >= MIN_COLUMNS_FOR_MODEL ? [dim(`${shortModel(model)}  `)] : []),
-        ...(isWaiting
-          ? [seg('◷ waiting on you', warning), seg(`  ${waitingOn(asked)}`)]
-          : [seg(step ? phaseText(step) : `calling ${call!.tool} ${call!.summary}`)]),
-      ],
-      right: [seg(secs(now - (isWaiting ? a.waiting!.since : step?.startedAt ?? call!.startedAt)))],
+    agentRows.push({
+      line: [seg('⟳ ', warning), seg(`${v.who(agentId)}  `), ...modelName(model), seg(step ? phaseText(step) : `calling ${call!.tool} ${call!.summary}`)],
+      right: [seg(secs(now - (step?.startedAt ?? call!.startedAt)))],
     })
   }
+  for (const row of agentRows.slice(0, cap)) putUnder('agents', row)
 
-  const stuck: Row[] = v.stalls.slice(0, 2).map((stall, i) => {
+  v.stalls.slice(0, 2).forEach((stall, i) => {
     const since = a.steps.filter(s => s.agentId === stall.agentId && s.startedAt >= stall.firstAt)
     const spent = since.length === 0 ? '' : spendText(
       a.billing,
@@ -1150,7 +1203,7 @@ function nowSection(v: View): Section | undefined {
       since.reduce((n, s) => n + tokensIn(s), 0),
       since.reduce((n, s) => n + s.output, 0),
     )
-    return {
+    putUnder(stall.agentId === undefined ? stationOf(stall.tool) : 'agents', {
       key: `stall:${i}`,
       line: [seg('▲ stuck', warning), seg(`  ${v.who(stall.agentId)}  `), seg(`${stall.tool} ${stall.summary}`)],
       right: [
@@ -1165,10 +1218,19 @@ function nowSection(v: View): Section | undefined {
         ...(stall.agentId === undefined ? [] : chatDetail(v.chatRefusal)),
       ],
       viewAgentId: stall.agentId === undefined ? undefined : viewableAgent(v.agentById.get(stall.agentId)),
-    }
+    })
   })
 
-  const cacheRows: Row[] = []
+  for (const ag of agentsOverLimit(a, v.limits)) {
+    putUnder('agents', {
+      key: `limit:${ag.agentId}`,
+      line: [seg('▲ ', warning), seg(`${ag.type} over limit`), dim(`  ${ag.description}`)],
+      right: [seg(agentSpend(a, ag))],
+      details: chatDetail(v.chatRefusal),
+      viewAgentId: viewableAgent(ag),
+    })
+  }
+
   const cache = a.cache
   if (cache !== undefined && !v.isFooterOn) {
     const left = cache.expiresAt === undefined ? 0 : cache.expiresAt - now
@@ -1176,9 +1238,9 @@ function nowSection(v: View): Section | undefined {
     const atStake = a.context?.tokens === undefined ? [] : [dim(` · ${k(a.context.tokens)} at stake`)]
     if (left <= 0) {
       const rewrite = cache.recacheTokens ? [dim(` · next rewrites ${k(cache.recacheTokens)}`)] : []
-      cacheRows.push({ key: 'cache', line: [seg('▲ cache cold', warning), ...rewrite], details: causes })
+      putUnder('model', { key: 'cache', line: [seg('▲ cache cold', warning), ...rewrite], details: causes })
     } else if (left < WARM_CACHE_SHOWN_MS) {
-      cacheRows.push({
+      putUnder('model', {
         key: 'cache',
         line: [seg('● ', { color: left < 60_000 ? 'warning' : 'success' }), seg(`cache ${countdown(left)} left`), ...atStake],
         details: causes,
@@ -1187,56 +1249,97 @@ function nowSection(v: View): Section | undefined {
   }
 
   // What happened in this turn: it stays until the turn ends, then lives in the turn's details.
-  const events: Row[] = []
+  const events: { station: string; row: Row }[] = []
   if (turn !== undefined) {
     for (const s of a.steps.filter(s => s.turn === turn.turn).reverse()) {
+      const station = s.agentId === undefined ? 'model' : 'agents'
       const where = dim(`  ${v.who(s.agentId)} req ${s.reqNo}`)
       const pointer = (kind: string) => ({ key: `now:${kind}:${s.key}`, target: `turn:${turn.turn}/requests/${s.key}` })
-      if (s.stop === NO_RESPONSE) events.push({ ...pointer('none'), line: [seg('✗ no response', { color: 'error' }), where] })
+      if (s.stop === NO_RESPONSE) events.push({ station, row: { ...pointer('none'), line: [seg('✗ no response', { color: 'error' }), where] } })
       if (s.askedModel !== undefined) {
-        events.push({ ...pointer('fallback'), line: [seg('▲ fallback', warning), where], right: [dim(`${shortModel(s.model)} for ${shortModel(s.askedModel)}`)] })
+        events.push({ station, row: { ...pointer('fallback'), line: [seg('▲ fallback', warning), where], right: [dim(`${shortModel(s.model)} for ${shortModel(s.askedModel)}`)] } })
       }
       if (s.typicalTtftMs !== undefined && s.ttftMs !== undefined) {
-        events.push({ ...pointer('slow'), line: [seg('▲ slow start', warning), where], right: [dim(`${secs(s.ttftMs)} · typical ${secs(s.typicalTtftMs)}`)] })
+        events.push({ station, row: { ...pointer('slow'), line: [seg('▲ slow start', warning), where], right: [dim(`${secs(s.ttftMs)} · typical ${secs(s.typicalTtftMs)}`)] } })
       }
       if (s.cacheMissTokens !== undefined && !s.isAfterCompaction) {
-        events.push({ ...pointer('rewrote'), line: [seg(`▲ rewrote ${k(s.cacheMissTokens)}`, warning), where] })
+        events.push({ station, row: { ...pointer('rewrote'), line: [seg(`▲ rewrote ${k(s.cacheMissTokens)}`, warning), where] } })
       }
     }
     for (const h of a.hooks.filter(h => h.turn === turn.turn && h.maxMs >= SLOW_HOOK_MS)) {
-      events.push({ key: `now:hook:${h.event}`, target: `turn:${turn.turn}/hooks`, line: [seg('▲ slow hook', warning), dim(`  ${h.event}`)], right: [seg(secs(h.maxMs))] })
+      events.push({ station: 'hooks', row: { key: `now:hook:${h.event}`, target: `turn:${turn.turn}/hooks`, line: [seg('▲ slow hook', warning), dim(`  ${h.event}`)], right: [seg(secs(h.maxMs))] } })
     }
     for (const c of v.churn) {
       events.push({
-        line: [
-          seg('↻ ', warning),
-          seg(`${c.kind === 'edited' ? 're-edited' : 're-read'} ${c.count}×  `),
-          dim(`${c.agentId === undefined ? '' : `${v.who(c.agentId)}: `}${c.summary}`),
-        ],
+        station: c.agentId === undefined ? 'files' : 'agents',
+        row: {
+          line: [
+            seg('↻ ', warning),
+            seg(`${c.kind === 'edited' ? 're-edited' : 're-read'} ${c.count}×  `),
+            dim(`${c.agentId === undefined ? '' : `${v.who(c.agentId)}: `}${c.summary}`),
+          ],
+        },
       })
     }
   }
+  for (const { station, row } of events.slice(0, cap)) putUnder(station, row)
 
-  const limitRows: Row[] = agentsOverLimit(a, v.limits).map(ag => ({
-    key: `limit:${ag.agentId}`,
-    line: [seg('▲ ', warning), seg(`${ag.type} over limit`), dim(`  ${ag.description}`)],
-    right: [seg(agentSpend(a, ag))],
-    details: chatDetail(v.chatRefusal),
-    viewAgentId: viewableAgent(ag),
-  }))
-  const waitingRows: Row[] = []
-  if (a.waiting !== undefined && !isWaitShown) {
-    waitingRows.push({
-      line: [
-        seg('◷ waiting on you', warning),
-        ...(asked === undefined ? [] : [seg(`  ${asked.agentId === undefined ? '' : `${v.who(asked.agentId)}: `}${waitingOn(asked)}`)]),
-      ],
-      right: [seg(secs(now - a.waiting.since))],
-    })
+  const rows: Row[] = []
+  const hasCount = v.width >= MIN_COLUMNS_FOR_COUNT
+  const stationRow = (glyph: Seg, name: string, text: Line, count: number | undefined, time: string, isAtWork: boolean): Row => ({
+    line: [glyph, seg(` ${name.padEnd(NAME_CELLS)}`), ...text],
+    // Padded only to keep the count's column: without it the time stands flush right alone.
+    right: hasCount
+      ? [dim((count === undefined ? '' : String(count)).padStart(4)), isAtWork ? seg(time.padStart(7)) : dim(time.padStart(7))]
+      : [isAtWork ? seg(time) : dim(time)],
+  })
+  // What sits under a station is indented, so it reads as that station's.
+  const add = (station: string, row: Row, isAtWork: boolean, isUsed: boolean) => {
+    const beneath = under.get(station) ?? []
+    if (!isAtWork && beneath.length === 0 && !(v.isRoomy && isUsed)) return
+    rows.push(row, ...beneath.map(r => ({ ...r, line: [seg('  '), ...r.line] })))
   }
-  const rows = [...live.slice(0, cap), ...stuck, ...limitRows, ...waitingRows, ...cacheRows, ...events.slice(0, cap)]
+
+  if (a.waiting !== undefined) {
+    const who = asked?.agentId === undefined ? '' : `${v.who(asked.agentId)}: `
+    add('you', stationRow(seg('◷', warning), 'you', [seg(asked === undefined ? 'permission prompt' : `${who}${callText(asked)}`)], undefined, secs(now - a.waiting.since), true), true, true)
+  }
+
+  const step = a.live.filter(l => l.agentId === undefined).pop()
+  const lastStep = a.steps.filter(s => s.agentId === undefined).pop()
+  const requests = a.reqCounts.main
+  add('model', step !== undefined
+    ? stationRow(seg('●', { color: 'claude' }), 'model', [...modelName(step.model), seg(phaseText(step))], requests, secs(now - step.startedAt), true)
+    : stationRow(
+      lastStep?.stop === NO_RESPONSE ? seg('✗', { color: 'error' }) : dim('·'), 'model',
+      lastStep === undefined ? [] : [...modelName(lastStep.model), dim(`${k(lastStep.output)} out`)],
+      requests, lastStep === undefined ? '' : secs(lastStep.durationMs), false,
+    ), step !== undefined, (requests ?? 0) > 0)
+
+  const mainCalls = a.tools.filter(t => t.agentId === undefined && t !== asked)
+  for (const station of STATIONS) {
+    const calls = mainCalls.filter(t => stationOf(t.tool) === station)
+    const running = calls.filter(t => t.status === 'run')
+    const shown = running[running.length - 1] ?? calls[calls.length - 1]
+    const isAtWork = shown?.status === 'run'
+    const glyph = isAtWork ? seg('●', { color: 'claude' })
+      : shown?.status === 'err' ? seg('✗', { color: 'error' })
+      : shown?.status === 'deny' ? seg('⊘', { color: 'error' })
+      : dim('·')
+    const time = shown === undefined ? '' : isAtWork ? secs(now - shown.startedAt) : shown.durationMs === undefined ? '' : secs(shown.durationMs)
+    const text = shown === undefined ? [] : [isAtWork ? seg(callText(shown)) : dim(callText(shown))]
+    add(station, stationRow(glyph, station, text, a.stations[station], time, isAtWork), isAtWork, (a.stations[station] ?? 0) > 0)
+  }
+
+  // shortcut: a.hooks keeps each event's totals per turn for the last turns, not single runs: no run in progress, no last
+  // run's time, and the count covers the turns kept; keep runs with their times if this row should say more.
+  const lastHook = a.hooks[a.hooks.length - 1]
+  const hookRuns = a.hooks.reduce((n, h) => n + h.runs, 0)
+  add('hooks', stationRow(dim('·'), 'hooks', lastHook === undefined ? [] : [dim(lastHook.event)], hookRuns > 0 ? hookRuns : undefined, '', false), false, hookRuns > 0)
+
   if (rows.length === 0) return undefined
-  const head = turn === undefined ? [dim('idle')] : [seg(`turn ${turn.turn} · ${secs(now - turn.startedAt)}`)]
+  const calls = Object.values(a.stations).reduce((n, count) => n + count, 0)
+  const head = calls === 0 ? [] : [dim(`${calls} call${calls === 1 ? '' : 's'}`)]
   return { title: 'Now', topRight: head, ruleRight: head, rows }
 }
 
@@ -1254,7 +1357,7 @@ export function requestsUntilCompaction(a: Activity): number | undefined {
 
 const clockTime = (at: number) => new Date(at).toTimeString().slice(0, 5)
 
-/** What fills the main conversation's context: the fixed part by source, its calls by station, the results that grew it, compactions. */
+/** What fills the main conversation's context: the fixed part by source, the results that grew it, compactions. */
 function contextSection(v: View): Section | undefined {
   const { a } = v
   const context = a.context
@@ -1270,9 +1373,7 @@ function contextSection(v: View): Section | undefined {
     .filter(r => r.tokens >= HOG_MIN_TOKENS)
     .sort((x, y) => y.tokens - x.tokens)
     .slice(0, v.isRoomy ? 3 : v.isFramed ? 2 : 0)
-  // Only in a framed layout, as the results and the compactions: the tightest one keeps its rows for Turns.
-  const stations = v.isFramed ? STATIONS.filter(station => (a.stations[station] ?? 0) > 0) : []
-  if (context === undefined && results.length === 0 && a.compactions.length === 0 && stations.length === 0) return undefined
+  if (context === undefined && results.length === 0 && a.compactions.length === 0) return undefined
 
   const rows: Row[] = []
   const sources = context?.sources ?? []
@@ -1282,15 +1383,6 @@ function contextSection(v: View): Section | undefined {
       line: [seg(`fixed ${k(context?.baselineTokens ?? 0)}`), dim(`  ${sources.map(x => `${x.name} ${k(x.tokens)}`).join(' · ')}`)],
       right: [dim('▸')],
       details: sources.map(x => [seg(k(x.tokens).padStart(5)), dim(`  ${x.name}`)]),
-    })
-  }
-  if (stations.length > 0) {
-    const running = new Set(a.tools.filter(t => t.status === 'run' && t.agentId === undefined).map(t => stationOf(t.tool)))
-    rows.push({
-      line: [seg('stations'), ...stations.flatMap((station, i) => [
-        dim(`${i === 0 ? '  ' : ' · '}${station} ${a.stations[station]}`),
-        ...(running.has(station) ? [seg('●', { color: 'claude' })] : []),
-      ])],
     })
   }
   for (const r of results) {
@@ -2108,8 +2200,8 @@ export const register: Register = (on, options) => {
       sections = [nowSection(v), contextSection(v), permissionsSection(v, stalls.length > 0 || a.waiting !== undefined)]
         .filter((section): section is Section => section !== undefined)
       const rowsOf = (openKey: string) => sections.reduce((n, section) => n + sectionRows(section, isFramed, openKey), 0)
-      // Frames stand one blank line apart.
-      const room = height - (isFramed ? 2 + sections.length : 1)
+      // The state line is one line; frames stand one blank line apart.
+      const room = height - 1 - (isFramed ? 2 + sections.length : 1)
       // The layout is chosen with every row closed: a row's details, once opened, must not change the layout under
       // the press and take the row away with it.
       const fits = room - rowsOf('') >= 3
@@ -2118,7 +2210,7 @@ export const register: Register = (on, options) => {
     }
 
     const lineElement = (line: Line, key: number) => (
-      <Text key={`line${key}`}>{line.map((s, i) => <Text key={`seg${i}`} color={s.color} dimColor={s.dim} bold={s.bold}>{s.text}</Text>)}</Text>
+      <Text key={`line${key}`}>{line.map((s, i) => <Text key={`seg${i}`} color={s.color} dimColor={s.dim} bold={s.bold} inverse={s.inverse}>{s.text}</Text>)}</Text>
     )
     const title = (text: string): Line => [seg(text, { bold: true, color: 'claude' })]
     const press = (row: Row, isOpen: boolean) => () => {
@@ -2163,6 +2255,12 @@ export const register: Register = (on, options) => {
         </Box>
       )
     }
-    return <Box flexDirection="column">{sections.map(drawSection)}</Box>
+    const state = stateLine(a, now, sessionState(a, stalls))
+    return (
+      <Box flexDirection="column">
+        {lineElement(bodyLine(state.left, state.right, width, false, false), -1)}
+        {sections.map(drawSection)}
+      </Box>
+    )
   })
 }

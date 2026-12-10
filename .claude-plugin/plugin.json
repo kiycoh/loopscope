@@ -1,10 +1,10 @@
 {
   "name": "loopscope",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "engines": {
     "claude-code": ">=2.1.335"
   },
-  "description": "An oscilloscope for Claude Code's agent loop, live in the terminal: a pane that says what needs you now (a stuck loop, a prompt waiting on you, an agent past its limit), what fills the context and when it compacts, who decided each permission, and what each turn cost and where its time went; each subagent's current call on Claude Code's own agent row; units that follow billing; an optional footer and notifications. It only watches: no hook on tool.call, tool.run or PreToolUse",
+  "description": "An oscilloscope for Claude Code's agent loop, live in the terminal: a pane that says what the session is doing and where its calls go, station by station, what needs you now (a stuck loop, a prompt waiting on you, an agent past its limit), what fills the context and when it compacts, who decided each permission, and what each turn cost and where its time went; each subagent's current call on Claude Code's own agent row; units that follow billing; an optional footer and notifications. It only watches: no hook on tool.call, tool.run or PreToolUse",
   "author": {
     "name": "kiycoh",
     "url": "https://github.com/kiycoh"

@@ -1,7 +1,7 @@
 import type { AgentInfo, TurnUsage } from 'claude-code'
 import { expect, mock, test, type TestBody } from 'claude-code/testing'
 
-import { addFriction, agentRowLabel, billingOf, overLimit, cells, contextSources, findChurn, findStalls, hashCall, listPriceDetail, parentPath, requestsUntilCompaction, secs, spendText, suggestRule, turnTitle, wrap } from '../hooks/register'
+import { addFriction, agentRowLabel, billingOf, overLimit, cells, contextSources, findChurn, findStalls, hashCall, listPriceDetail, parentPath, requestsUntilCompaction, secs, sessionState, spendText, stationOf, suggestRule, turnTitle, wrap } from '../hooks/register'
 import type { Activity } from '../types'
 
 // The README's samples are printed by its sample test: the kit passes console output through.
@@ -229,12 +229,13 @@ test('the main thread live shows its model, phase and time in Now; the model onl
   await stream.next()
   await stream.next()
   const ui = await $.ui.mount(pane())
-  expect(await lineWith(ui, /^╭─ Now/)).toMatch(/ turn 1 · 0\.0s ──$/)
-  expect(await lineWith(ui, /◆ main/)).toMatch(/^ {2}◆ main {2}opus-5-5 {2}writing \d+ +0\.0s {2}$/)
+  // the state line says the state, how long the model has been in it, and the turn
+  expect(await lineWith(ui, /WRITING/)).toMatch(/^ {2}WRITING {2}0\.0s +turn 1 · 0\.0s $/)
+  expect(await lineWith(ui, /● model/)).toMatch(/^ {2}● model {3}opus-5-5 {2}writing \d+ +1 {3}0\.0s {2}$/)
   await ui.unmount()
-  // a narrow pane keeps the phase and leaves out the model
+  // a narrow pane keeps the phase and leaves out the model and the count
   const narrow = await $.ui.mount(pane(30, 40))
-  expect(await lineWith(narrow, /◆ main/, 30)).toMatch(/^ {2}◆ main {2}writing \d+ +0\.0s {2}$/)
+  expect(await lineWith(narrow, /● model/, 30)).toMatch(/^ {2}● model {3}writing \d+ +0\.0s {2}$/)
   await narrow.unmount()
   while (!(await stream.next()).done) {}
 })
@@ -252,7 +253,7 @@ test('with the footer on, the main row leaves the model to the footer', { option
   await stream.next()
   await stream.next()
   const ui = await $.ui.mount(pane())
-  expect(await lineWith(ui, /◆ main/)).toMatch(/^ {2}◆ main {2}thinking \d+ +0\.0s {2}$/)
+  expect(await lineWith(ui, /● model/)).toMatch(/^ {2}● model {3}thinking \d+ +1 {3}0\.0s {2}$/)
   await ui.unmount()
   while (!(await stream.next()).done) {}
 })
@@ -274,7 +275,7 @@ test('parallel tool calls each keep their row and finish', async ($, on) => {
   ])
   const ui = await $.ui.mount(pane())
   await ui.press({ key: 'turn:1' })
-  expect(await lineWith(ui, /calls/)).toMatch(/calls \(3\)/)
+  expect(await lineWith(ui, /calls \(/)).toMatch(/calls \(3\)/)
   await ui.press({ key: 'turn:1/calls' })
   expect(await lineWith(ui, /echo uno/)).toBeDefined()
   expect(await lineWith(ui, /echo due/)).toBeDefined()
@@ -297,10 +298,16 @@ test('a response stopped early closes the stream beneath and leaves no live row'
   })
   const stream = $.turn.step({ turnId: 't2', index: 0, model: 'claude-opus-5-5', messageCount: 1 })
   await stream.next()
+  // a request streams with no turn seen to begin: the state line is not idle
+  const streaming = await $.ui.mount(pane())
+  expect(await lineWith(streaming, /IDLE/)).toBeUndefined()
+  expect(await lineWith(streaming, /● model/)).toBeDefined()
+  await streaming.unmount()
   await stream.return(undefined as never)
   expect(isBeneathClosed).toBe(true)
   const ui = await $.ui.mount(pane())
-  expect(await lineWith(ui, /^╭─ Now/)).toBeUndefined()
+  expect(await lineWith(ui, /● model/)).toBeUndefined()
+  expect(await lineWith(ui, /IDLE/)).toBeDefined()
   await ui.unmount()
 })
 
@@ -328,14 +335,14 @@ test('a request that rewrote its prompt shows in Now for the turn, and a cold ca
   // the second request read 1k of the 50k the first one cached
   const rewrites = (await linesOf(ui)).filter(line => /rewrote/.test(line))
   expect(rewrites).toHaveLength(1)
-  expect(rewrites[0]).toMatch(/^ ▲ rewrote 49k {2}main req 2 +$/)
+  expect(rewrites[0]).toMatch(/^ {3}▲ rewrote 49k {2}main req 2 +$/)
   // an hour left is the footer's to show, or nobody's
   expect(await lineWith(ui, /cache/)).toBeUndefined()
   await ui.unmount()
 
   await clock.advance(3_600_001)
   const later = await $.ui.mount(pane())
-  expect(await lineWith(later, /cache/)).toMatch(/^ ▲ cache cold +$/)
+  expect(await lineWith(later, /cache/)).toMatch(/^ {3}▲ cache cold +$/)
   await later.press({ key: 'cache' })
   expect(await lineWith(later, /└ miss/)).toMatch(/└ miss {5}tools_changed/)
   await later.unmount()
@@ -377,12 +384,12 @@ test('while idle, the cache countdown moves on the open pane and stops once the 
   })
   const ui = await $.ui.mount(pane())
   const cacheLine = () => lineWith(ui, /cache/)
-  expect(await lineWith(ui, /^╭─ Now/)).toMatch(/ idle ──$/)
-  expect(await cacheLine()).toMatch(/^ {2}● cache 100s left +$/)
+  expect(await lineWith(ui, /IDLE/)).toMatch(/^ {2}IDLE +$/)
+  expect(await cacheLine()).toMatch(/^ {4}● cache 100s left +$/)
   await clock.advance(15_000)
-  expect(await cacheLine()).toMatch(/^ {2}● cache 85s left +$/)
+  expect(await cacheLine()).toMatch(/^ {4}● cache 85s left +$/)
   await clock.advance(90_000)
-  expect(await cacheLine()).toMatch(/^ {2}▲ cache cold +$/)
+  expect(await cacheLine()).toMatch(/^ {4}▲ cache cold +$/)
   await ui.unmount()
 })
 
@@ -396,7 +403,7 @@ test('a cold cache shows in Now with the footer off', async ($, on) => {
   on('session.measure', () => ({ changed: ['promptCache'] }))
   await measureColdCache($)
   const ui = await $.ui.mount(pane())
-  expect(await lineWith(ui, /cache/)).toMatch(/^ {2}▲ cache cold · next rewrites 124k +$/)
+  expect(await lineWith(ui, /cache/)).toMatch(/^ {4}▲ cache cold · next rewrites 124k +$/)
   await ui.unmount()
 })
 
@@ -541,7 +548,10 @@ test('a loop repeating one failing call is stuck in Now and in the band, until t
   }
 
   const ui = await $.ui.mount(pane())
-  expect(await lineWith(ui, /stuck/)).toMatch(/^ ▲ stuck {2}main {2}Bash npm test +×3 {2}0\.0s {2}$/)
+  expect(await lineWith(ui, /STUCK/)).toMatch(/^ {2}STUCK ×3 +turn 1 · 0\.0s $/)
+  // under the station the call went to
+  expect(await lineWith(ui, /shell/)).toMatch(/^ {2}✗ shell {3}Bash npm test +3 {3}0\.0s {2}$/)
+  expect(await lineWith(ui, /▲ stuck/)).toMatch(/^ {3}▲ stuck {2}main {2}Bash npm test +×3 {2}0\.0s {2}$/)
   await ui.press({ key: 'stall:0' })
   expect(await lineWith(ui, /└ error/)).toMatch(/└ error {4}Error: Cannot find module vitest\./)
   await ui.unmount()
@@ -572,7 +582,7 @@ test('a loop repeating one identical call is flagged, a command that sleeps to p
   // the model's wording of the call changes, the call does not
   for (let i = 0; i < 3; i += 1) await callTool($, { tool: 'Read', file_path: '/repo/README.md', description: `look ${i}` })
   const ui = await $.ui.mount(pane())
-  expect(await lineWith(ui, /stuck/)).toMatch(/^ ▲ stuck {2}main {2}Read repo\/README\.md +×3 {2}0\.0s {2}$/)
+  expect(await lineWith(ui, /stuck/)).toMatch(/^ {3}▲ stuck {2}main {2}Read repo\/README\.md +×3 {2}0\.0s {2}$/)
   // the stall says it: the same three reads are not listed again as churn
   expect(await lineWith(ui, /↻/)).toBeUndefined()
   await ui.unmount()
@@ -678,7 +688,7 @@ test('context shows the fixed part by source, merged results and each compaction
   await ui.unmount()
 })
 
-test("context counts the main thread's calls by station, marks a running one, and leaves a subagent's out", async ($, on) => {
+test("Now lists the main thread's calls by station, marks a running one, and leaves a subagent's out", async ($, on) => {
   mock.clock(on)
   on('tool.call', () => ({ result: {} }))
   on('classic.PostToolUse', () => ({}))
@@ -687,6 +697,8 @@ test("context counts the main thread's calls by station, marks a running one, an
   await callTool($, { tool: 'Grep', pattern: 'x' })
   // a shell command is shell whatever it runs
   await callTool($, { tool: 'Bash', command: 'curl https://example.com' }, { error: 'exit 7' })
+  // an MCP server named for a browser is browser; any other is mcp
+  await callTool($, { tool: 'mcp__claude-in-chrome__navigate', url: 'http://x.dev' })
   await callTool($, { tool: 'mcp__docs__query', q: 'x' })
   await callTool($, { tool: 'TodoWrite', todos: [] })
   await callTool($, { tool: 'Read', file_path: '/repo/b.ts', agentId: 'a1' })
@@ -694,7 +706,97 @@ test("context counts the main thread's calls by station, marks a running one, an
   await $.tool.call({ tool: 'WebFetch', url: 'https://example.com', tool_use_id: 'tu-open' } as never)
 
   const ui = await $.ui.mount(pane())
-  expect(await lineWith(ui, /stations/)).toMatch(/^ {2}stations {2}files 2 · shell 1 · web 1● · mcp 1 · other 1 *$/)
+  expect(await lineWith(ui, /^╭─ Now/)).toMatch(/ 7 calls ──$/)
+  expect((await linesOf(ui)).filter(line => /^ {2}[·●✗⊘] /.test(line))).toEqual([
+    expect.stringMatching(/^ {2}· files {3}Grep x +2 {3}0\.0s {2}$/),
+    expect.stringMatching(/^ {2}✗ shell {3}Bash curl https:\/\/example\.com +1 {3}0\.0s {2}$/),
+    expect.stringMatching(/^ {2}· browser navigate http:\/\/x\.dev +1 {3}0\.0s {2}$/),
+    expect.stringMatching(/^ {2}● web {5}WebFetch https:\/\/example\.com +1 {3}0\.0s {2}$/),
+    expect.stringMatching(/^ {2}· mcp {5}docs query +1 {3}0\.0s {2}$/),
+    expect.stringMatching(/^ {2}· other {3}TodoWrite +1 {3}0\.0s {2}$/),
+  ])
+  // one home: the calls by station are Now's, no longer Context's
+  expect(await lineWith(ui, /stations/)).toBeUndefined()
+  expect(await lineWith(ui, /CALLING/)).toMatch(/^ {2}CALLING +$/)
+  await ui.unmount()
+  expect([
+    'mcp__plugin_ecc_chrome-devtools__click', 'mcp__playwright__browser_click', 'mcp__linear__get_issue', 'Monitor', 'Skill',
+  ].map(stationOf)).toEqual(['browser', 'browser', 'mcp', 'shell', 'skills'])
+})
+
+test('the state line names one state, the most pressing first, and idle only with nothing of the main thread live', () => {
+  const base = storedActivity([]) as unknown as Activity
+  const turnRow = { turn: 1, title: 'go', startedAt: 0, tokensIn: 0, tokensOut: 0, modelMs: 0, thinkMs: 0, writeMs: 0, toolsMs: 0, youMs: 0, hooksMs: 0, requests: 0, calls: 0, agents: 0 }
+  const live = (phase: 'waiting' | 'thinking' | 'writing' | 'calling', agentId?: string) => ({
+    key: `k-${phase}`, index: 0, agentId, model: 'claude-opus-5-5', startedAt: 0, turn: 1, reqNo: 1, phase,
+    thinkingChars: 0, textChars: 0, inputChars: 0, phaseSince: 5, thinkMs: 0, writeMs: 0,
+  })
+  const call = (id: string, agentId?: string) => ({ id, tool: 'Bash', summary: 'x', callHash: id, turn: 1, startedAt: 0, status: 'run' as const, agentId })
+  const stall = { tool: 'Bash', summary: 'x', count: 3, firstAt: 0, turn: 1, sameAs: 'h' }
+  const label = (a: Partial<Activity>, stalls: typeof stall[] = []) => sessionState({ ...base, ...a }, stalls).label
+
+  expect(sessionState(base, [])).toEqual({ label: 'IDLE', color: 'inactive' })
+  // a turn runs with nothing streaming: between a call's end and the next request
+  expect(label({ turn: 1, turns: [turnRow] })).toBe('WAITING')
+  // a request with no turn seen to begin is not idle; the phase carries its time
+  expect(sessionState({ ...base, live: [live('waiting')] }, [])).toEqual({ label: 'WAITING', color: 'permission', phaseSince: 5 })
+  expect(label({ live: [live('thinking')] })).toBe('THINKING')
+  expect(label({ live: [live('writing')] })).toBe('WRITING')
+  // writing a tool call is writing
+  expect(label({ live: [live('calling')] })).toBe('WRITING')
+  // a subagent's request runs inside the main thread's Agent call
+  expect(label({ live: [live('thinking', 'a1')] })).toBe('IDLE')
+  expect(label({ live: [live('thinking')], tools: [call('c1')] })).toBe('CALLING')
+  expect(label({ tools: [call('c1'), call('c2'), call('c3', 'a1')] })).toBe('CALLING ×2')
+  expect(label({ tools: [call('c1')] }, [stall])).toBe('STUCK ×3')
+  expect(label({ tools: [call('c1')], waiting: { since: 0 } }, [stall])).toBe('WAITING ON YOU')
+})
+
+test('a call approved after an ask runs at its station, and the state line says calling', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('session.state', (_, e) => ({ status: e.status }))
+  on('tool.check', () => ({ decision: 'ask', reason: 'Bash needs approval' }))
+  await $.turn.start({ text: 'clean', turnId: 't1' })
+  await $.tool.check({ tool: 'Bash', input: { command: 'rm -rf build' }, tool_use_id: 'tu-rm', approver: 'person' } as never)
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  await clock.advance(3000)
+  // you said yes: the call runs, and has no ranAt until it ends
+  await $.session.state({ status: 'busy' })
+  await clock.advance(2000)
+  const ui = await $.ui.mount(pane())
+  expect(await lineWith(ui, /CALLING/)).toMatch(/^ {2}CALLING +turn 1 · 5\.0s $/)
+  expect(await lineWith(ui, /shell/)).toMatch(/^ {2}● shell {3}Bash rm -rf build +1 {3}5\.0s {2}$/)
+  expect(await lineWith(ui, /◷/)).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a shorter pane lists only the stations at work and keeps its frames and Turns', async ($, on) => {
+  mock.clock(on)
+  on('tool.call', () => ({ result: {} }))
+  on('classic.PostToolUse', () => ({}))
+  on('classic.PostToolUseFailure', () => ({}))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: 'ok' }))
+  for (const turnId of ['t1', 't2', 't3']) {
+    await $.turn.start({ text: `turn ${turnId}`, turnId })
+    for (const tool of ['Read', 'Bash', 'mcp__claude-in-chrome__navigate', 'WebFetch', 'mcp__docs__query', 'Agent', 'Skill', 'TodoWrite']) {
+      await callTool($, { tool, command: `${tool} ${turnId}` })
+    }
+    if (turnId !== 't3') await $.turn.complete({ turnId, answer: 'ok', durationMs: 1, reason: 'answer' } as never)
+  }
+  await $.tool.call({ tool: 'Bash', command: 'npm run dev', tool_use_id: 'tu-dev' } as never)
+
+  const roomy = await $.ui.mount(pane(WIDTH, 40))
+  expect((await linesOf(roomy)).filter(line => /^ {2}[·●] /.test(line))).toHaveLength(8)
+  await roomy.unmount()
+
+  const ui = await $.ui.mount(pane(WIDTH, 24))
+  const lines = await linesOf(ui)
+  expect(lines.filter(line => /^ {2}[·●] /.test(line))).toEqual([expect.stringMatching(/^ {2}● shell {3}Bash npm run dev/)])
+  expect(lines.some(line => line.startsWith('╭─ Turns'))).toBe(true)
+  expect(lines.filter(line => /^ [▶ ] \d {2}turn t/.test(line))).toHaveLength(3)
+  expect(lines.length).toBeLessThanOrEqual(24)
   await ui.unmount()
 })
 
@@ -928,7 +1030,7 @@ test('hook runs get a group in their turn, and a compaction a row; work done ahe
   expect(await lineWith(ui, /hooks \(/)).toMatch(/hooks \(2 runs · 0\.4s\)/)
   await ui.press({ key: 'turn:1/hooks' })
   expect(await lineWith(ui, /UserPromptSubmit/)).toMatch(/ UserPromptSubmit {2}1× {2}\+1\.2k chars +0\.4s {2}$/)
-  expect(await lineWith(ui, /Stop {2}/)).toMatch(/ Stop {2}1× {2}blocked 1× +0\.0s {2}$/)
+  expect(await lineWith(ui, /Stop {2}1×/)).toMatch(/ Stop {2}1× {2}blocked 1× +0\.0s {2}$/)
   expect(await lineWith(ui, /SubagentStart/)).toBeUndefined()
   await ui.unmount()
 })
@@ -952,8 +1054,8 @@ test('work done over within a turn is listed in Now', async ($, on) => {
   await measure(1.42)
 
   const ui = await $.ui.mount(pane(WIDTH, 60))
-  expect(await lineWith(ui, /re-read/)).toMatch(/^ {2}↻ re-read 3× {2}auth\/session\.ts +$/)
-  expect(await lineWith(ui, /re-edited/)).toMatch(/^ {2}↻ re-edited 5× {2}auth\/login\.ts +$/)
+  expect(await lineWith(ui, /re-read/)).toMatch(/^ {4}↻ re-read 3× {2}auth\/session\.ts +$/)
+  expect(await lineWith(ui, /re-edited/)).toMatch(/^ {4}↻ re-edited 5× {2}auth\/login\.ts +$/)
   await ui.unmount()
 })
 
@@ -1219,7 +1321,7 @@ test('an agent whose row is hidden is listed live in Now', async ($, on) => {
   const shown = await $.ui.mount(agentRow('terminal'))
   await shown.unmount()
   const before = await $.ui.mount(pane())
-  expect(await lineWith(before, /◆ main/)).toBeDefined()
+  expect(await lineWith(before, /● agents/)).toMatch(/● agents {2}Agent map the auth flow/)
   expect(await lineWith(before, /⟳ Explore/)).toBeUndefined()
   await before.unmount()
   // the person's settings hide it: Now shows it
@@ -1238,6 +1340,18 @@ test('an agent the engine draws no row for is listed live in Now', async ($, on)
   await ui.unmount()
 })
 
+test("a subagent's ask is said once, on the you row", async ($, on) => {
+  mock.clock(on)
+  const stored = agentSeed('api', false, [
+    { id: 'tu-a1', tool: 'Agent', summary: 'map the auth flow', callHash: 'h-a1', turn: 1, startedAt: 0, status: 'run' },
+    { id: 'tu-run', tool: 'Bash', summary: 'npm test', callHash: 'h-run', turn: 1, startedAt: 0, status: 'run', agentId: 'a1', permission: { decision: 'ask', approver: 'person' } },
+  ])
+  seed(on as never, { ...stored, waiting: { since: 0 } })
+  const ui = await $.ui.mount(pane())
+  expect((await linesOf(ui)).filter(line => /npm test/.test(line))).toEqual([expect.stringMatching(/◷ you {5}Explore: Bash npm test/)])
+  await ui.unmount()
+})
+
 test('a permission prompt shows as waiting on you in Now, and its exact wait counts once', async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 })
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
@@ -1250,8 +1364,9 @@ test('a permission prompt shows as waiting on you in Now, and its exact wait cou
   await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
   await clock.advance(47_000)
   const waiting = await $.ui.mount(pane())
-  // one row: the main thread's own says what it waits on
-  expect(await lineWith(waiting, /◷/)).toMatch(/^ {2}◆ main {2}◷ waiting on you {2}Bash rm -rf build +47s {2}$/)
+  // one row: yours, with the call it asks about; the state line says what the session waits on
+  expect(await lineWith(waiting, /◷/)).toMatch(/^ {2}◷ you {5}Bash rm -rf build +47s {2}$/)
+  expect(await lineWith(waiting, /WAITING ON YOU/)).toMatch(/^ {2}WAITING ON YOU +turn 1 · 47s $/)
   expect((await linesOf(waiting)).filter(line => /rm -rf build/.test(line))).toHaveLength(1)
   await waiting.unmount()
   // the person says yes; the call runs a second
@@ -1279,7 +1394,7 @@ test('a wait with no open ask still shows, and a dialog is not a wait on a permi
   await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
   await clock.advance(12_000)
   const ui = await $.ui.mount(pane())
-  expect(await lineWith(ui, /◷/)).toMatch(/◷ waiting on you +12s {2}$/)
+  expect(await lineWith(ui, /◷/)).toMatch(/◷ you {5}permission prompt +12s {2}$/)
   await ui.unmount()
 })
 
