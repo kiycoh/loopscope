@@ -4,7 +4,7 @@ An oscilloscope for Claude Code's agent loop: what it's doing, where its calls g
 
 Install this [mod](https://code.claude.com/docs/en/plugins/mods/overview) and a pane beside the chat shows, live, what each turn does and costs and when a loop goes in circles; it reads Claude Code's own events and only watches.
 
-![loopscope pane beside a Claude Code session, catching a stuck loop](.github/assets/demo.gif)
+![loopscope's pane through one Claude Code turn: thinking, a read, an Explore agent, then the same failing npm test three times, caught as STUCK ×3](.github/assets/demo.gif)
 
 ## Install
 
