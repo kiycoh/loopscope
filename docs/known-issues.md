@@ -36,7 +36,6 @@ From the owner's notes of 2026-12-09; the code has changed since (0.5, 0.6), so 
 - Without frames (a pane under ~20 rows) Permissions leaves out the `ok` group, so an open call keeps its rows.
 - A Sessions row cuts or pads a folder name by characters: a name with wide characters shifts its row (`shortcut:` in `register.tsx`).
 - Another session's new STUCK reaches this pane at its next beat, up to 5 s late; a wait reaches it at once.
-
 - One session resumed in two terminals at once: both write one key and overwrite each other.
 - Sessions on another machine, in the cloud or under Remote Control are not seen: the store is local.
 - A marketplace copy and a `--plugin-dir` copy probably keep separate stores and do not see each other's sessions.
