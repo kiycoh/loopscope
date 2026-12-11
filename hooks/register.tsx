@@ -65,7 +65,7 @@ const EMPTY: Activity = {
   compactions: [], hooks: [], turns: [],
 }
 // Change the tag when Activity's fields change: an old stored value is declined.
-const activity = atom({ plugin: 'loopscope', key: 'activity' } as const, EMPTY, { shape: 'activity-11' })
+const activity = atom({ plugin: 'loopscope', key: 'activity' } as const, EMPTY, { shape: 'activity-12' })
 const tick = atom({ plugin: 'loopscope', key: 'tick' } as const, 0)
 const expanded = atom({ plugin: 'loopscope', key: 'expanded' } as const, '')
 const chatRefusal = atom({ plugin: 'loopscope', key: 'chatRefusal' } as const, '')
@@ -1117,14 +1117,15 @@ function callText(t: ToolRow): string {
   return `${name} ${t.summary}`.trimEnd()
 }
 
-export type SessionState = { label: string; color: string; phaseSince?: number }
+export type SessionState = { label: string; color: string; phaseSince?: number; waitingFor?: string }
 
 /**
- * What the session does now, the most pressing first: a prompt waiting on you, a stuck loop, the main thread's calls
- * running, then its model's phase. Idle only when nothing of the main thread is live and no turn runs.
+ * What the session does now, the most pressing first: anything waiting on you, a stuck loop, the main thread's calls
+ * running, then its model's phase; with no turn running, subagents still at work. Idle only when none of these holds.
  */
 export function sessionState(a: Activity, stalls: readonly Stall[]): SessionState {
-  if (a.waiting !== undefined) return { label: 'WAITING ON YOU', color: 'warning' }
+  if (a.personWait !== undefined) return { label: 'WAITING ON YOU', color: 'warning', waitingFor: a.personWait.waitingFor }
+  if (a.waiting !== undefined) return { label: 'WAITING ON YOU', color: 'warning', waitingFor: 'permission prompt' }
   const stall = stalls[0]
   if (stall !== undefined) return { label: `STUCK ×${stall.count}`, color: 'error' }
   const calls = a.tools.filter(t => t.status === 'run' && t.agentId === undefined).length
@@ -1137,7 +1138,9 @@ export function sessionState(a: Activity, stalls: readonly Stall[]): SessionStat
       : step.phase === 'waiting' ? { label: 'WAITING', color: 'permission', phaseSince }
       : { label: 'WRITING', color: 'success', phaseSince }
   }
-  return runningTurn(a) === undefined ? { label: 'IDLE', color: 'inactive' } : { label: 'WAITING', color: 'permission' }
+  if (runningTurn(a) !== undefined) return { label: 'WAITING', color: 'permission' }
+  const agents = a.agents.filter(ag => ag.status === 'run').length
+  return agents > 0 ? { label: `AGENTS ×${agents}`, color: 'merged' } : { label: 'IDLE', color: 'inactive' }
 }
 
 /**
@@ -1851,7 +1854,13 @@ export const register: Register = (on, options) => {
     try {
       const now = await $.clock.now()
       const isPermissionWait = e.status === 'waiting' && e.waitingFor === 'permission prompt'
-      await update($, activity, a => trackWaiting(a, isPermissionWait, now))
+      // Every wait for the chip, kept apart from the permission wait the figures time.
+      const waitingFor = e.status === 'waiting' ? e.waitingFor ?? 'input needed' : undefined
+      await update($, activity, a => ({
+        ...trackWaiting(a, isPermissionWait, now),
+        personWait: waitingFor === undefined ? undefined
+          : a.personWait?.waitingFor === waitingFor ? a.personWait : { waitingFor, since: now },
+      }))
     } catch {}
     return next(e)
   })

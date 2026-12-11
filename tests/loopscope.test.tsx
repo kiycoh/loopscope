@@ -596,7 +596,7 @@ const storedActivity = (tools: unknown[], turns: unknown[] = []) => ({
 })
 type SeedOn = (event: 'state.get', hook: (_: unknown, e: { key: string }, next: (e: unknown) => unknown) => unknown) => void
 const seed = (on: SeedOn, stored: unknown) =>
-  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-11', value: stored }, version: 1 } } : next(e)))
+  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-12', value: stored }, version: 1 } } : next(e)))
 
 test('approvals stored earlier draw the allow suggestion and the time you answered in', async ($, on) => {
   mock.clock(on)
@@ -750,6 +750,13 @@ test('the state line names one state, the most pressing first, and idle only wit
   expect(label({ tools: [call('c1'), call('c2'), call('c3', 'a1')] })).toBe('CALLING ×2')
   expect(label({ tools: [call('c1')] }, [stall])).toBe('STUCK ×3')
   expect(label({ tools: [call('c1')], waiting: { since: 0 } }, [stall])).toBe('WAITING ON YOU')
+  // every wait on the person, a dialog or a question too, carrying what it waits on
+  expect(sessionState({ ...base, personWait: { waitingFor: 'dialog open', since: 0 } }, [])).toEqual({ label: 'WAITING ON YOU', color: 'warning', waitingFor: 'dialog open' })
+  const agent = (status: 'run' | 'completed', toolUseId = `x-${status}`) => ({ toolUseId, type: 'Explore', description: 'd', isBackground: true, turn: 1, startedAt: 0, status })
+  // subagents at work with no turn running: the person can type, but work goes on
+  expect(sessionState({ ...base, agents: [agent('run'), agent('run', 'x2'), agent('completed')] }, [])).toEqual({ label: 'AGENTS ×2', color: 'merged' })
+  // a turn running wins over background agents
+  expect(label({ turn: 1, turns: [turnRow], agents: [agent('run')] })).toBe('WAITING')
 })
 
 test('a call approved after an ask runs at its station, and the state line says calling', async ($, on) => {
@@ -1398,6 +1405,22 @@ test('a wait with no open ask still shows, and a dialog is not a wait on a permi
   const ui = await $.ui.mount(pane())
   expect(await lineWith(ui, /◷/)).toMatch(/◷ you {5}permission prompt +12s {2}$/)
   await ui.unmount()
+})
+
+test('every wait on the person reads WAITING ON YOU, and only a permission prompt is timed as yours', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const stateOf = watchState(on as never)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('session.state', (_, e) => ({ status: e.status }))
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  await clock.advance(5000)
+  const ui = await $.ui.mount(pane())
+  expect(await lineWith(ui, /WAITING ON YOU/)).toMatch(/^ {2}WAITING ON YOU /)
+  await ui.unmount()
+  await $.session.state({ status: 'busy' })
+  expect(stateOf().friction.waitedOnPersonMs).toBe(0)
+  expect(stateOf().personWait).toBeUndefined()
 })
 
 test('an interrupt marks the turn with who stopped it', async ($, on) => {

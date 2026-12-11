@@ -264,6 +264,8 @@ export type Activity = {
   /** Since when the session has waited on a person's answer to a permission prompt; absent while it does not. */
   /** A permission prompt is open: since when, and whether a main-thread call was among those asked when it opened. */
   waiting?: { since: number; hasMainAsk?: boolean }
+  /** The session waits on the person, for anything (a permission, a question, a dialog), as `session.state` says. */
+  personWait?: { waitingFor: string; since: number }
   /** Requests begun so far by each agent (`main` for the main thread). */
   reqCounts: Record<string, number>
   live: LiveStep[]
