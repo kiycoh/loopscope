@@ -5,7 +5,7 @@ import type {
   Activity, AgentRow, Billing, CacheState, Compaction, ContextState, Friction, HookCost, LiveStep, LoopTotals, Permission, Phase,
   StepRow, ToolRow, Totals, TurnRow,
 } from '../types'
-import { byUrgency, deleteKeys, isActive, keysToDelete, PEER_PREFIX, readRows, type PeerRow } from './sessions'
+import { byUrgency, deleteKeys, isActive, keysToDelete, PEER_PREFIX, projectOf, readRows, stateKind, type PeerRow } from './sessions'
 
 const PANE = 'loopscope'
 const MAX_LIVE = 6
@@ -1510,7 +1510,8 @@ function permissionsSection(v: View, isStuckOrWaiting: boolean, itemRoom = Infin
   }
   if (rows.length + suggestion.length === 0 && waited === 0) return undefined
   const asked = a.tools.filter(t => t.permission?.decision === 'ask').length
-  const refused = a.tools.filter(t => t.status === 'deny').length
+  // As the groups count: the session's, past the calls kept.
+  const refused = a.outcomes.deny
   const counts = [asked > 0 ? `${asked} asked` : '', refused > 0 ? `${refused} refused` : ''].filter(Boolean).join(' · ')
   const head = counts === '' ? [] : [seg(counts)]
   const answered = waited > 0 ? [dim(`you answered in ${secs(waited)}`)] : undefined
@@ -1810,7 +1811,8 @@ async function beatOnce($: EngineInterface): Promise<void> {
   // The session may have ended while this read.
   if (sharing === undefined) return
   const state = sessionState(a, activeStalls(a))
-  if (state.label !== sharing.label) sharing = { ...sharing, label: state.label, since: now }
+  if (sharing.label === undefined || stateKind(state.label) !== stateKind(sharing.label)) sharing = { ...sharing, since: now }
+  sharing = { ...sharing, label: state.label }
   const key = `${PEER_PREFIX}${id}`
   // A /clear or a resume goes on under another id, and no session.start says so.
   if (sharing.lastKey !== undefined && sharing.lastKey !== key) await $.store.delete(sharing.lastKey)
@@ -1820,7 +1822,8 @@ async function beatOnce($: EngineInterface): Promise<void> {
     state: state.label, color: state.color, waitingFor: state.waitingFor, since: sharing.since, beatAt: now,
   }
   if (sharing === undefined) return
-  await $.store.set(key, row)
+  // A write not made (the lock not had in time) does not keep this session from reading the others.
+  await quiet($.store.set(key, row))
   const others = byUrgency(Object.entries(await readRows($)).filter(([k, r]) => k !== key && isActive(r, now)).map(([, r]) => r))
   // Written while any other runs, so its time on the pane moves with the beat.
   if (others.length > 0 || (await read($, peers)).length > 0) await update($, peers, () => others)
@@ -1884,8 +1887,11 @@ export const register: Register = (on, options) => {
     // The last session to end clears the store; with another active, only its own row goes.
     if (wasSharing) {
       await quiet((async () => {
+        // Its own row first: the scan after it may not finish inside the engine's bound.
+        const own = `${PEER_PREFIX}${e.sessionId}`
+        await $.store.delete(own)
         const now = await $.clock.now()
-        await deleteKeys($, keysToDelete(await readRows($), `${PEER_PREFIX}${e.sessionId}`, now, true))
+        await deleteKeys($, keysToDelete(await readRows($), own, now, true))
       })())
     }
     return answered
@@ -1897,7 +1903,7 @@ export const register: Register = (on, options) => {
     sharing = undefined
     if (e.isInteractive) {
       const now = await $.clock.now()
-      sharing = { project: e.cwd.split('/').filter(Boolean).pop() ?? e.cwd, since: now }
+      sharing = { project: projectOf(e.cwd), since: now }
       // The first session to start with none other active clears the store; otherwise only the stale rows go.
       void quiet((async () => {
         const id = await $.session.id()
@@ -2301,8 +2307,10 @@ export const register: Register = (on, options) => {
     await read($, tick) // redraw on the timer while something runs
     const open = await read($, expanded)
     const refusal = await read($, chatRefusal)
-    const others = await read($, peers)
+    const shownPeers = await read($, peers)
     const now = await $.clock.now()
+    // Rows gone stale since the last read: a session whose reads fail would keep them otherwise.
+    const others = shownPeers.filter(row => isActive(row, now))
     const width = Math.max(30, e.props.bodyColumns)
     const height = Math.max(12, e.props.scroll.bodyRows)
     const canFrame = height >= FRAMED_ROWS && e.props.placement !== 'inline'
@@ -2324,7 +2332,7 @@ export const register: Register = (on, options) => {
     for (const layout of layouts) {
       const v: View = { a, now, width, ...layout, who, agentById, stalls, churn, open, chatRefusal: refusal, isFooterOn: options.footer === true, limits: notifySettings.limits, peers: others }
       isFramed = layout.isFramed
-      const isStuckOrWaiting = stalls.length > 0 || a.waiting !== undefined
+      const isStuckOrWaiting = stalls.length > 0 || a.waiting !== undefined || a.personWait !== undefined
       const present = (list: (Section | undefined)[]) => list.filter((section): section is Section => section !== undefined)
       const rowsOf = (list: Section[], openKey: string) => list.reduce((n, section) => n + sectionRows(section, isFramed, openKey), 0)
       const above = [nowSection(v), sessionsSection(v), contextSection(v)]

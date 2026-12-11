@@ -30,9 +30,20 @@ export const byUrgency = (rows: readonly PeerRow[]): PeerRow[] =>
 export async function readRows($: EngineInterface): Promise<Record<string, PeerRow>> {
   const keys = (await $.store.keys()).filter(key => key.startsWith(PEER_PREFIX))
   const values = await Promise.all(keys.map(key => $.store.get(key)))
-  return Object.fromEntries(keys.flatMap((key, i) => (values[i] === undefined ? [] : [[key, values[i] as PeerRow]])))
+  // A value this mod did not write is left out, not read.
+  return Object.fromEntries(keys.flatMap((key, i) => (isRow(values[i]) ? [[key, values[i] as PeerRow]] : [])))
 }
 
 export async function deleteKeys($: EngineInterface, keys: readonly string[]): Promise<void> {
   for (const key of keys) if (key.startsWith(PEER_PREFIX)) await $.store.delete(key)
 }
+
+/** A state without its count: `CALLING ×2` is still the state `CALLING` began. */
+export const stateKind = (label: string) => label.replace(/ ×\d+$/, '')
+
+/** The last part of the session's folder, on any platform. */
+export const projectOf = (cwd: string) => cwd.split(/[\\/]/).filter(Boolean).pop() ?? cwd
+
+const isRow = (value: unknown): value is PeerRow =>
+  typeof value === 'object' && value !== null && typeof (value as PeerRow).beatAt === 'number'
+  && typeof (value as PeerRow).state === 'string' && typeof (value as PeerRow).since === 'number'

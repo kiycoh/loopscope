@@ -32,17 +32,6 @@ From the owner's notes of 2026-12-09; the code has changed since (0.5, 0.6), so 
 - A press on a pane row from tmux (no pane focus).
 - The footer's row count when its boxes wrap on a narrow terminal (`shortcut:` in `register.tsx`).
 
-## Reported at the 0.7 final review, deferred
-
-- A session's `since` restarts when its label's count changes (`CALLING ×1` → `×2`, `STUCK ×3` → `×4`), which skews its time and order in other panes.
-- Past 120 calls the Permissions header's `N refused` (kept calls) and the `refused (N)` group (session counter) can disagree.
-- While this session's store writes keep failing, it stops reading the others, and the pane keeps listing them with growing times.
-- A malformed `session:*` value in the store makes every beat's read of the others fail silently.
-- `session.end` reads every row before deleting its own, inside the engine's 1.5 s bound.
-- A session's folder name is the whole path on Windows (`cwd` split on `/` only).
-- The allow suggestion hides while a permission prompt is open, not while a question or a dialog is.
-- A call dropped from the 120 kept while still running never reaches the Permissions counts.
-
 ## Accepted limits (0.7)
 
 - Without frames (a pane under ~20 rows) Permissions leaves out the `ok` group, so an open call keeps its rows.

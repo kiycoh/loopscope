@@ -2,7 +2,7 @@ import type { AgentInfo, TurnUsage } from 'claude-code'
 import { expect, mock, test, type TestBody } from 'claude-code/testing'
 
 import { addFriction, agentRowLabel, billingOf, overLimit, cells, contextSources, findChurn, findStalls, hashCall, listPriceDetail, parentPath, requestsUntilCompaction, secs, sessionState, spendText, stationOf, suggestRule, turnTitle, wrap } from '../hooks/register'
-import { byUrgency, isActive, keysToDelete, type PeerRow } from '../hooks/sessions'
+import { byUrgency, isActive, keysToDelete, projectOf, stateKind, type PeerRow } from '../hooks/sessions'
 import type { Activity } from '../types'
 
 // The README's samples are printed by its sample test: the kit passes console output through.
@@ -612,6 +612,8 @@ test("permission counts are the session's, past the calls kept", async ($, on) =
   const ui = await $.ui.mount(pane())
   const groups = (await linesOf(ui)).filter(line => /^ [⟳⊘✗✓] [a-z]+ \(\d+\)/.test(line)).map(line => line.trimEnd())
   expect(groups).toEqual([' ⊘ refused (2)', ' ✗ failed (4)', ' ✓ ok (130)'])
+  // the header counts as the groups do, past the calls kept
+  expect(await lineWith(ui, /^╭─ Permissions/)).toMatch(/ 2 refused ──$/)
   await ui.press({ key: 'perm/ok' })
   expect(await lineWith(ui, /not kept/)).toMatch(/^ +… 127 not kept/)
   await ui.unmount()
@@ -2004,7 +2006,7 @@ test('session rows: stale after 30 s, cleared when no other is active, the waiti
 
 type StoreOn = (event: string, hook: (_: unknown, e: { key: string; value?: unknown }) => unknown) => void
 // The plugin's store, kept in the test where it can read it: the kit's \$ has no store of its own.
-const memoryStore = (on: StoreOn, entries: Record<string, unknown>, beforeSet?: (value: unknown) => Promise<void>) => {
+const memoryStore = (on: StoreOn, entries: Record<string, unknown>, beforeSet?: (value: unknown) => Promise<void>, canList = () => true) => {
   const kept = new Map(Object.entries(entries))
   on('store.get', (_, e) => ({ value: kept.get(e.key) }))
   on('store.set', async (_, e) => {
@@ -2013,7 +2015,7 @@ const memoryStore = (on: StoreOn, entries: Record<string, unknown>, beforeSet?: 
     return { value: undefined }
   })
   on('store.delete', (_, e) => (kept.delete(e.key), { value: undefined }))
-  on('store.keys', () => ({ value: [...kept.keys()] }))
+  on('store.keys', () => (canList() ? { value: [...kept.keys()] } : { deny: 'lock not had in time' }))
   return kept
 }
 
@@ -2153,4 +2155,75 @@ test('a beat that read an older state never lands after a newer one', { timeoutM
   await clock.advance(1000)
   await new Promise<void>(resolve => setTimeout(() => resolve(), 50))
   expect((store.get('session:sA') as PeerRow).state).toBe('WAITING ON YOU')
+})
+
+test('a state keeps its time while only its count changes, and a folder is named on any platform', () => {
+  expect(stateKind('CALLING ×2')).toBe(stateKind('CALLING'))
+  expect(stateKind('STUCK ×4')).toBe(stateKind('STUCK ×3'))
+  expect(stateKind('AGENTS ×1')).not.toBe(stateKind('IDLE'))
+  expect(projectOf('/home/me/loopscope')).toBe('loopscope')
+  expect(projectOf('C:\\Users\\me\\api\\')).toBe('api')
+})
+
+test('the allow suggestion also waits while a question or a dialog is open', async ($, on) => {
+  mock.clock(on)
+  seed(on as never, { ...storedActivity([]), personWait: { waitingFor: 'input needed', since: 0 } })
+  const ui = await $.ui.mount(pane())
+  expect(await lineWith(ui, /→ allow/)).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a call still running when 120 newer ones come is kept, and counted when it ends', async ($, on) => {
+  mock.clock(on)
+  const stateOf = watchState(on as never)
+  on('tool.call', () => ({ result: {} }))
+  on('classic.PostToolUse', () => ({}))
+  on('classic.PostToolUseFailure', () => ({}))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await $.tool.call({ tool: 'Agent', prompt: 'long work', tool_use_id: 'tu-long' } as never)
+  for (let i = 0; i < 120; i += 1) await callTool($, { tool: 'Bash', command: `echo ${i}` })
+  await $.classic.PostToolUse({ tool_name: 'Agent', tool_input: { prompt: 'long work' }, tool_use_id: 'tu-long', tool_response: 'done' } as never)
+  expect(stateOf().outcomes.ok).toBe(121)
+})
+
+test('a malformed row in the store does not hide the other sessions', { timeoutMs: 20_000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: NOW_PEERS })
+  memoryStore(on as never, { 'session:bad': null, 'session:sB': peer('sB', 'nexus', 'IDLE', NOW_PEERS + 4000) })
+  await startSession($, on, () => 'sA')
+  await clock.advance(5000)
+  const ui = await $.ui.mount(pane())
+  expect(await lineWith(ui, /^ +nexus +IDLE/)).toBeDefined()
+  await ui.unmount()
+})
+
+test('while its own writes fail a session still reads the others, and drops them once they go stale', { timeoutMs: 30_000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: NOW_PEERS })
+  let canRead = true
+  const kept = memoryStore(on as never, { 'session:sB': peer('sB', 'nexus', 'IDLE', NOW_PEERS + 4000) }, async () => { throw new Error('lock not had in time') }, () => canRead)
+  await startSession($, on, () => 'sA')
+  await clock.advance(5000)
+  expect(kept.has('session:sA')).toBe(false)
+  const ui = await $.ui.mount(pane())
+  expect(await lineWith(ui, /^ +nexus +IDLE/)).toBeDefined()
+  await ui.unmount()
+  // reads fail too, and sB stops beating: its row goes stale and leaves the pane
+  canRead = false
+  await clock.advance(35_000)
+  const later = await $.ui.mount(pane())
+  expect(await lineWith(later, /nexus/)).toBeUndefined()
+  await later.unmount()
+})
+
+test('an ending session deletes its own row first, even when the cleanup scan fails', { timeoutMs: 20_000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: NOW_PEERS })
+  let canList = true
+  const kept = memoryStore(on as never, {}, undefined, () => canList)
+  on('session.end', () => ({ sessionId: 'sA' }))
+  await startSession($, on, () => 'sA')
+  await clock.advance(5000)
+  expect(kept.has('session:sA')).toBe(true)
+  canList = false
+  await $.session.end({ reason: 'prompt_input_exit', sessionId: 'sA', resume: { id: 'sA' } } as never)
+  expect(kept.has('session:sA')).toBe(false)
 })
