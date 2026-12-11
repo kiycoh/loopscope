@@ -773,7 +773,9 @@ test('the state line names one state, the most pressing first, and idle only wit
   expect(sessionState({ ...base, personWait: { waitingFor: 'dialog open', since: 0 } }, [])).toEqual({ label: 'WAITING ON YOU', color: 'warning', waitingFor: 'dialog open' })
   const agent = (status: 'run' | 'completed', toolUseId = `x-${status}`) => ({ toolUseId, type: 'Explore', description: 'd', isBackground: true, turn: 1, startedAt: 0, status })
   // subagents at work with no turn running: the person can type, but work goes on
-  expect(sessionState({ ...base, agents: [agent('run'), agent('run', 'x2'), agent('completed')] }, [])).toEqual({ label: 'AGENTS ×2', color: 'merged' })
+  expect(sessionState({ ...base, engineStatus: 'busy', agents: [agent('run'), agent('run', 'x2'), agent('completed')] }, [])).toEqual({ label: 'AGENTS ×2', color: 'merged' })
+  // an agent row still marked running once the engine says the session is idle: its end went unheard
+  expect(label({ engineStatus: 'idle', agents: [agent('run')] })).toBe('IDLE')
   // a turn running wins over background agents
   expect(label({ turn: 1, turns: [turnRow], agents: [agent('run')] })).toBe('WAITING')
 })
@@ -2002,10 +2004,14 @@ test('session rows: stale after 30 s, cleared when no other is active, the waiti
 
 type StoreOn = (event: string, hook: (_: unknown, e: { key: string; value?: unknown }) => unknown) => void
 // The plugin's store, kept in the test where it can read it: the kit's \$ has no store of its own.
-const memoryStore = (on: StoreOn, entries: Record<string, unknown>) => {
+const memoryStore = (on: StoreOn, entries: Record<string, unknown>, beforeSet?: (value: unknown) => Promise<void>) => {
   const kept = new Map(Object.entries(entries))
   on('store.get', (_, e) => ({ value: kept.get(e.key) }))
-  on('store.set', (_, e) => (kept.set(e.key, JSON.parse(JSON.stringify(e.value))), { value: undefined }))
+  on('store.set', async (_, e) => {
+    await beforeSet?.(e.value)
+    kept.set(e.key, JSON.parse(JSON.stringify(e.value)))
+    return { value: undefined }
+  })
   on('store.delete', (_, e) => (kept.delete(e.key), { value: undefined }))
   on('store.keys', () => ({ value: [...kept.keys()] }))
   return kept
@@ -2106,4 +2112,45 @@ test('a -p run writes nothing and draws no Sessions', { timeoutMs: 20_000 }, asy
   const ui = await $.ui.mount(pane())
   expect(await lineWith(ui, /Sessions/)).toBeUndefined()
   await ui.unmount()
+})
+
+test('opening a Permissions group keeps the layout it was pressed in, inside the pane', async ($, on) => {
+  mock.clock(on)
+  // refused calls carry a note each: an open group of them is twice as tall as its count
+  seed(on as never, { ...storedActivity(Array.from({ length: 10 }, (_, i) => ({ id: `t${i}`, tool: 'Bash', summary: `rm ${i}`, callHash: `h${i}`, turn: 0, startedAt: 0, status: 'deny', denied: 'blocked by Bash(rm:*)', permission: { decision: 'deny', by: 'rule', source: 'Bash(rm:*)' }, durationMs: 10 }))), outcomes: { ok: 0, err: 0, deny: 10 } })
+  const ui = await $.ui.mount(pane(60, 20))
+  expect(await lineWith(ui, /^╭─ Permissions/)).toBeDefined()
+  await ui.press({ key: 'perm/deny' })
+  const lines = await linesOf(ui)
+  expect(lines.some(line => line.startsWith('╭─ Permissions'))).toBe(true)
+  expect(lines.some(line => /^ ⊘ refused \(10\)/.test(line))).toBe(true)
+  expect(lines.length).toBeLessThanOrEqual(20)
+  await ui.unmount()
+})
+
+test('a beat after the session ends does not write its row back', { timeoutMs: 20_000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: NOW_PEERS })
+  const store = memoryStore(on as never, {})
+  on('session.end', () => ({ sessionId: 'sA' }))
+  await startSession($, on, () => 'sA')
+  await clock.advance(5000)
+  expect(store.has('session:sA')).toBe(true)
+  await $.session.end({ reason: 'prompt_input_exit', sessionId: 'sA', resume: { id: 'sA' } } as never)
+  await clock.advance(10_000)
+  expect([...store.keys()]).toEqual([])
+})
+
+test('a beat that read an older state never lands after a newer one', { timeoutMs: 20_000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: NOW_PEERS })
+  let release = () => {}
+  const held = new Promise<void>(resolve => { release = () => resolve() })
+  // the first write, of the state before the wait, is held until the wait's own write has been asked for
+  const store = memoryStore(on as never, {}, async value => { if ((value as PeerRow).state === 'IDLE') await held })
+  on('session.state', (_, e) => ({ status: e.status }))
+  await startSession($, on, () => 'sA')
+  await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
+  release()
+  await clock.advance(1000)
+  await new Promise<void>(resolve => setTimeout(() => resolve(), 50))
+  expect((store.get('session:sA') as PeerRow).state).toBe('WAITING ON YOU')
 })

@@ -266,6 +266,8 @@ export type Activity = {
   waiting?: { since: number; hasMainAsk?: boolean }
   /** The session waits on the person, for anything (a permission, a question, a dialog), as `session.state` says. */
   personWait?: { waitingFor: string; since: number }
+  /** What `session.state` last said: `busy` while a turn or a background agent runs. */
+  engineStatus?: 'busy' | 'waiting' | 'idle'
   /** Requests begun so far by each agent (`main` for the main thread). */
   reqCounts: Record<string, number>
   live: LiveStep[]

@@ -1142,7 +1142,8 @@ export function sessionState(a: Activity, stalls: readonly Stall[]): SessionStat
       : { label: 'WRITING', color: 'success', phaseSince }
   }
   if (runningTurn(a) !== undefined) return { label: 'WAITING', color: 'permission' }
-  const agents = a.agents.filter(ag => ag.status === 'run').length
+  // Only while the engine says busy: an agent whose end went unheard would hold the state forever.
+  const agents = a.engineStatus === 'busy' ? a.agents.filter(ag => ag.status === 'run').length : 0
   return agents > 0 ? { label: `AGENTS ×${agents}`, color: 'merged' } : { label: 'IDLE', color: 'inactive' }
 }
 
@@ -1481,7 +1482,7 @@ function permissionItem(v: View, t: ToolRow, key: string): Row {
 }
 
 /** Every call of the session by outcome, one row per group, the open group's calls under it. */
-function permissionsSection(v: View, isStuckOrWaiting: boolean): Section | undefined {
+function permissionsSection(v: View, isStuckOrWaiting: boolean, itemRoom = Infinity): Section | undefined {
   const { a, open } = v
   const [rule, approvals] = Object.entries(a.friction.approvals).sort((x, y) => y[1] - x[1])[0] ?? []
   const suggestion: Row[] = rule !== undefined && approvals! >= RULE_MIN_APPROVALS && !isStuckOrWaiting
@@ -1505,7 +1506,7 @@ function permissionsSection(v: View, isStuckOrWaiting: boolean): Section | undef
       key, opens: true,
       line: [seg(`${STATUS_ICON[group.status]} `, { color: statusColor(group.status) }), seg(`${group.name} `), dim(`(${group.count})`)],
     })
-    if (isOnPath(key, open)) rows.push(...groupItems([...group.calls].reverse().map(t => permissionItem(v, t, `${key}/${t.id}`)), open, group.count))
+    if (isOnPath(key, open)) rows.push(...fitRows(groupItems([...group.calls].reverse().map(t => permissionItem(v, t, `${key}/${t.id}`)), open, group.count), itemRoom, open))
   }
   if (rows.length + suggestion.length === 0 && waited === 0) return undefined
   const asked = a.tools.filter(t => t.permission?.decision === 'ask').length
@@ -1781,13 +1782,33 @@ function sessionsSection(v: View): Section | undefined {
   return { title: 'Sessions', topRight: head, ruleRight: head, rows }
 }
 
-// This session's part in the store, for an interactive session only: undefined for a -p run or an SDK script.
+// This session's part in the store, for an interactive session only: undefined for a -p run or an SDK script, and
+// once the session ends.
 let sharing: { project: string; lastKey?: string; label?: string; since: number } | undefined
+let beating: Promise<void> | undefined
+let isBeatAsked = false
+
+/** One beat at a time: one asked while another runs follows it, so the newest state is the last written. */
+function beat($: EngineInterface): Promise<void> {
+  if (beating !== undefined) {
+    isBeatAsked = true
+    return beating
+  }
+  beating = (async () => {
+    do {
+      isBeatAsked = false
+      await quiet(beatOnce($))
+    } while (isBeatAsked)
+  })().finally(() => { beating = undefined })
+  return beating
+}
 
 /** Write this session's row, and read the others' into `peers`. */
-async function beat($: EngineInterface): Promise<void> {
+async function beatOnce($: EngineInterface): Promise<void> {
   if (sharing === undefined) return
   const [a, now, id] = await Promise.all([read($, activity), $.clock.now(), $.session.id()])
+  // The session may have ended while this read.
+  if (sharing === undefined) return
   const state = sessionState(a, activeStalls(a))
   if (state.label !== sharing.label) sharing = { ...sharing, label: state.label, since: now }
   const key = `${PEER_PREFIX}${id}`
@@ -1798,6 +1819,7 @@ async function beat($: EngineInterface): Promise<void> {
     sessionId: id, project: sharing.project, title: a.turns[a.turns.length - 1]?.title ?? '',
     state: state.label, color: state.color, waitingFor: state.waitingFor, since: sharing.since, beatAt: now,
   }
+  if (sharing === undefined) return
   await $.store.set(key, row)
   const others = byUrgency(Object.entries(await readRows($)).filter(([k, r]) => k !== key && isActive(r, now)).map(([, r]) => r))
   // Written while any other runs, so its time on the pane moves with the beat.
@@ -1854,10 +1876,13 @@ export const register: Register = (on, options) => {
   }
   // A /clear or a resume in this process starts another conversation: its turns, and the pane's, start over.
   on('session.end', async ($, e, next) => {
+    const wasSharing = sharing !== undefined
+    // No beat may write the row back once it is gone; a /clear or a resume goes on sharing under its new id.
+    if (e.reason !== 'clear' && e.reason !== 'resume') sharing = undefined
     const answered = await next(e)
     if (e.reason === 'clear' || e.reason === 'resume') await quiet(update($, activity, () => EMPTY))
     // The last session to end clears the store; with another active, only its own row goes.
-    if (sharing !== undefined) {
+    if (wasSharing) {
       await quiet((async () => {
         const now = await $.clock.now()
         await deleteKeys($, keysToDelete(await readRows($), `${PEER_PREFIX}${e.sessionId}`, now, true))
@@ -1949,6 +1974,7 @@ export const register: Register = (on, options) => {
       const waitingFor = e.status === 'waiting' ? e.waitingFor ?? 'input needed' : undefined
       await update($, activity, a => ({
         ...trackWaiting(a, isPermissionWait, now),
+        engineStatus: e.status,
         personWait: waitingFor === undefined ? undefined
           : a.personWait?.waitingFor === waitingFor ? a.personWait : { waitingFor, since: now },
       }))
@@ -2298,15 +2324,20 @@ export const register: Register = (on, options) => {
     for (const layout of layouts) {
       const v: View = { a, now, width, ...layout, who, agentById, stalls, churn, open, chatRefusal: refusal, isFooterOn: options.footer === true, limits: notifySettings.limits, peers: others }
       isFramed = layout.isFramed
-      sections = [nowSection(v), sessionsSection(v), contextSection(v), permissionsSection(v, stalls.length > 0 || a.waiting !== undefined)]
-        .filter((section): section is Section => section !== undefined)
-      const rowsOf = (openKey: string) => sections.reduce((n, section) => n + sectionRows(section, isFramed, openKey), 0)
+      const isStuckOrWaiting = stalls.length > 0 || a.waiting !== undefined
+      const present = (list: (Section | undefined)[]) => list.filter((section): section is Section => section !== undefined)
+      const rowsOf = (list: Section[], openKey: string) => list.reduce((n, section) => n + sectionRows(section, isFramed, openKey), 0)
+      const above = [nowSection(v), sessionsSection(v), contextSection(v)]
+      // The layout is chosen with every row closed, a Permissions group too: a row opened must not change the layout
+      // under the press and take the row away with it.
+      const closed = present([...above, permissionsSection({ ...v, open: '' }, isStuckOrWaiting)])
       // The state line is one line; frames stand one blank line apart.
-      const room = height - 1 - (isFramed ? 2 + sections.length : 1)
-      // The layout is chosen with every row closed: a row's details, once opened, must not change the layout under
-      // the press and take the row away with it.
-      const fits = room - rowsOf('') >= 3
-      sections.push(turnsSection(v, room - rowsOf(open)))
+      const room = height - 1 - (isFramed ? 2 + closed.length : 1)
+      const spare = room - rowsOf(closed, '')
+      const fits = spare >= 3
+      // An open group's calls take the room Turns can spare.
+      sections = present([...above, permissionsSection(v, isStuckOrWaiting, Math.max(1, spare - 3))])
+      sections.push(turnsSection(v, room - rowsOf(sections, open)))
       if (fits) break
     }
 
