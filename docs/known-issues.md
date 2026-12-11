@@ -1,0 +1,41 @@
+# Known issues
+
+Misbehaviours known and not fixed, and limits accepted on purpose. Each entry: what happens, where it came from,
+and its status. Fix one → delete its entry in the same change.
+
+## Reported at the 0.4 final review, not re-verified against 0.6
+
+From the owner's notes of 2026-12-09; the code has changed since (0.5, 0.6), so some may be gone.
+
+- A request's cost detail shows `~$` while billing is still unknown.
+- Now says `idle` while main streams if the turn's start was not seen. (0.6 replaced Now's live rows: check the state
+  line instead.)
+- A new agent shows in Now up to 5 s before `hasRow` arrives.
+- A stuck or over-limit row of an agent with no transcript keeps a stale `chat` detail.
+- State is written when nothing changed (`notifyNew`, `turn.start`).
+- The 50-key notified list could send a notification again once a key falls out.
+- Duplicate helpers: `tokensIn` / `promptOf`, two `nameOf`.
+- Two comments sit above the wrong code.
+- `1 turns` (no singular).
+- A refusal with no rule is labelled `auto`.
+- On a plan, `earlier` undercounts after 40+ subagents.
+- A 30×14 pane leaves Permissions empty.
+- The README footer lines come from a throwaway test, not a kept one.
+- The band shows the whole call summary, uncut.
+- The stuck count caps at ×120 (the calls kept).
+
+## Not verified live
+
+- `rateLimits` with an API key (billing read as `api` from the types alone).
+- `classic.Interrupt` on a rewind or a denied permission (only Esc seen).
+- A desktop notification (tmux shows none).
+- A press on a pane row from tmux (no pane focus).
+- The footer's row count when its boxes wrap on a narrow terminal (`shortcut:` in `register.tsx`).
+
+## Accepted limits (0.7, sessions)
+
+- One session resumed in two terminals at once: both write one key and overwrite each other.
+- Sessions on another machine, in the cloud or under Remote Control are not seen: the store is local.
+- A marketplace copy and a `--plugin-dir` copy probably keep separate stores and do not see each other's sessions.
+- A crashed session's row stays in the store until it is 30 s stale and the next session starts.
+- The turn title, an excerpt of a prompt, is written to the plugin's store file under `~/.claude`.

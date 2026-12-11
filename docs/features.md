@@ -1,0 +1,87 @@
+# loopscope features and their decisions
+
+One entry per product function: what it is in a line, then the owner's decisions on it, newest first, each with
+where it was taken. Behaviour in full is in [reference.md](reference.md); the reasoning is in the linked specs. A
+decision that replaces another says so and the old one is struck through.
+
+Specs: [0.2](loopscope-0.2-design.md) · [0.4](superpowers/specs/2026-12-09-loopscope-0.4-design.md) ·
+[0.5](superpowers/specs/2026-12-09-loopscope-think-write-time-design.md) ·
+[0.7](superpowers/specs/2026-12-11-loopscope-0.7-design.md). 0.6 has no spec: its decisions come from the owner's
+review of a mockup (2026-12-10) and are recorded here.
+
+## Whole product
+
+- Visibility only: no side effects on Claude Code. Never hook `tool.call`, `tool.run` (documented effects);
+  `classic.PreToolUse` avoided as a precaution. Every hook returns what `next(e)` answered. (2026-12-09)
+- Live only: no history; `/usage`, `session-report`, ccusage cover that. (0.4) Exception: the shared session store
+  (0.7), which keeps nothing once the sessions are gone.
+- Units follow billing: plan in tokens and windows, dollars only as `≈$ … not billed` in details; API key `~$`. (0.4)
+- One home per fact; other surfaces alert or point. (0.4) Yielded for Permissions listing every call. (0.7)
+- Engines `>=2.1.335`. (0.4)
+
+## State line
+
+The pane's first line: IDLE, AGENTS ×N, WAITING, THINKING, WRITING, CALLING ×N, STUCK ×N, WAITING ON YOU; the later wins.
+- `AGENTS ×N` when no main turn runs and N subagents work, instead of IDLE. (0.7)
+- Every wait on the person shows WAITING ON YOU (permission, question, dialog), not only permission prompts. (0.7)
+- No text in the middle; time only while the model streams. (0.6, departure from the mockup kept)
+
+## Now
+
+What runs now and what needs you, by station (you, model, files, shell, browser, web, mcp, agents, skills, other,
+hooks), anomalies indented under their station.
+- By station, replacing the per-agent live rows and the one-row `stations` in Context. (0.6) ~~A wait on you is said
+  on the asking agent's own row (0.4)~~: now Now's `you` row. (0.6)
+- Every station only in a roomy pane; rows not pressable; hooks row has no time. (0.6)
+
+## Sessions (0.7, planned)
+
+The other interactive sessions on this machine, their state, the ones waiting on you first.
+- In the pane, not in Claude Code's agent list; subagents stay on their own rows. (0.7)
+- Shared through `$.store`, one key per session, active = beat within 30 s. (0.7)
+- Store cleared before the last active session closes, or at a start with no other active. (0.7)
+
+## Context
+
+Fill, `fixed` sources, results that grew the prompt, compactions and the forecast.
+- Compaction forecast counted in requests, from 50 requests away. (0.3)
+
+## Permissions
+
+- Grouped by outcome over every call: waiting, refused, failed, ok; each group opens. (0.7)
+  ~~Only calls that were decided, the latest four (0.4).~~
+- Who decided each: `your rule`, `auto`, `hook`, `you`, `host`. Suggests an allow rule after 3 approvals; never writes
+  settings. (0.4)
+
+## Turns
+
+Each main-thread turn, newest first, with its spend, its time split and its requests, calls, agents and hooks.
+- Model time split into think and write. (0.5, option a)
+- 30 turns kept; `earlier` carries what is not listed so the column adds up. (0.4)
+
+## Agent rows
+
+loopscope's part on Claude Code's own row for each subagent: the call running, for how long, stuck, over limit,
+spend with a key.
+- Running subagents live there, not in a tree in the pane. (0.4) The owner calls this list "the drawer". (0.5)
+
+## Band
+
+One row above the prompt, only while a running loop is stuck, with a button to the pane. (0.2)
+
+## Footer
+
+Off by default (`footer = true`). Model, ctx, 5h, 7d, `~$` with a key, cache, tt · ttu · ot, a stuck loop last.
+- Each reset beside its window. (0.7) ~~Both resets in one box (0.4.1).~~
+- The first four are always model, ctx, 5h, 7d; the stuck alert last. (0.4.2; 0.4.1's alerts-first rejected)
+- tt · ttu · ot: main thread's think, tool and output time since the session began, footer only. (0.5)
+
+## Notifications
+
+On by default: one when a loop gets stuck, one when an agent passes its limit. Not for waits: Claude Code notifies
+its own prompts. (0.4)
+
+## Stall and churn detection
+
+- Stuck: the same call or error 3× in a row in one agent; Bash's description ignored; `sleep` is polling. (0.2/0.3)
+- `↻` re-read 3× with no edit between, or one file edited 5×; counted anew after a compaction. (0.3)

@@ -1,0 +1,20 @@
+# Ideas
+
+Ideas to plan, not decided. One line each here; an idea that gets worked out gets its own file in this folder
+(`YYYY-MM-DD-<topic>.md`). Once the owner decides to build one, it moves to a spec in `docs/superpowers/specs/` and
+leaves this list.
+
+## Open
+
+- **ToolUse row notes:** loopscope's word (stuck, re-read, slow) on the call's own row in the conversation.
+- **Cache-expiry toast:** a notice a minute before the main prompt cache goes cold.
+- **Live thinking line:** the model's current thinking, one line, while it streams.
+- **OTel collector:** export what the pane shows to an OpenTelemetry endpoint (conflicts with "local only").
+- **Animated station map** (lot-map style, github.com/alexeyw/lot-map, MIT): costed at ~150–200 lines static, far more
+  animated; the one-row form was chosen in 0.5 and the station rows in 0.6.
+- **Sessions, more than state:** another session's spend, its context fill, or opening its transcript. 0.7 shows state
+  only, as the owner asked.
+
+## Moved to a spec
+
+- Other sessions in the pane → [0.7](../superpowers/specs/2026-12-11-loopscope-0.7-design.md).
