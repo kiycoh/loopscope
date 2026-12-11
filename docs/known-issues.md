@@ -25,6 +25,8 @@ From the owner's notes of 2026-12-09; the code has changed since (0.5, 0.6), so 
 
 ## Not verified live
 
+- `AGENTS ×N` and its color (`merged`); a crashed session's row going stale; `/clear` moving a session's key.
+
 - `rateLimits` with an API key (billing read as `api` from the types alone).
 - `classic.Interrupt` on a rewind or a denied permission (only Esc seen).
 - A desktop notification (tmux shows none).
@@ -38,6 +40,6 @@ From the owner's notes of 2026-12-09; the code has changed since (0.5, 0.6), so 
 - Another session's new STUCK reaches this pane at its next beat, up to 5 s late; a wait reaches it at once.
 - One session resumed in two terminals at once: both write one key and overwrite each other.
 - Sessions on another machine, in the cloud or under Remote Control are not seen: the store is local.
-- A marketplace copy and a `--plugin-dir` copy probably keep separate stores and do not see each other's sessions.
+- A marketplace copy and a `--plugin-dir` copy keep separate stores (the file is named by the plugin id) and do not see each other's sessions.
 - A crashed session's row stays in the store until it is 30 s stale and the next session starts.
 - The turn title, an excerpt of a prompt, is written to the plugin's store file under `~/.claude`.
