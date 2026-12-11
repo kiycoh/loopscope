@@ -2,6 +2,7 @@ import type { AgentInfo, TurnUsage } from 'claude-code'
 import { expect, mock, test, type TestBody } from 'claude-code/testing'
 
 import { addFriction, agentRowLabel, billingOf, overLimit, cells, contextSources, findChurn, findStalls, hashCall, listPriceDetail, parentPath, requestsUntilCompaction, secs, sessionState, spendText, stationOf, suggestRule, turnTitle, wrap } from '../hooks/register'
+import { byUrgency, isActive, keysToDelete, type PeerRow } from '../hooks/sessions'
 import type { Activity } from '../types'
 
 // The README's samples are printed by its sample test: the kit passes console output through.
@@ -1980,4 +1981,21 @@ test('a /clear starts the pane over', async ($, on) => {
   const ui = await $.ui.mount(pane())
   expect(await lineWith(ui, /before the clear/)).toBeUndefined()
   await ui.unmount()
+})
+
+test('session rows: stale after 30 s, cleared when no other is active, the waiting first', () => {
+  const row = (id: string, beatAt: number, state = 'IDLE', since = 0): PeerRow => ({ sessionId: id, project: id, title: '', state, color: 'inactive', since, beatAt })
+  const NOW = 100_000
+  expect(isActive(row('a', NOW - 30_000), NOW)).toBe(true)
+  expect(isActive(row('a', NOW - 30_001), NOW)).toBe(false)
+  const rows = { 'session:me': row('me', NOW), 'session:old': row('old', NOW - 60_000), 'session:b': row('b', NOW - 1000) }
+  // another is active: only the stale go, and the ending session's own
+  expect(keysToDelete(rows, 'session:me', NOW, false)).toEqual(['session:old'])
+  expect(keysToDelete(rows, 'session:me', NOW, true).sort()).toEqual(['session:me', 'session:old'])
+  // none other active: every row goes, at the start as at the end
+  const alone = { 'session:me': row('me', NOW), 'session:old': row('old', NOW - 60_000) }
+  expect(keysToDelete(alone, 'session:me', NOW, true).sort()).toEqual(['session:me', 'session:old'])
+  expect(keysToDelete(alone, 'session:me', NOW, false).sort()).toEqual(['session:me', 'session:old'])
+  expect(byUrgency([row('i', 0, 'IDLE', 1), row('s', 0, 'STUCK ×3', 5), row('w2', 0, 'WAITING ON YOU', 9), row('w1', 0, 'WAITING ON YOU', 2)]).map(r => r.sessionId))
+    .toEqual(['w1', 'w2', 's', 'i'])
 })
