@@ -816,9 +816,10 @@ test('the footer draws its instruments only when turned on, in their order', { o
   } as never)
   const texts = (await footer.findAll({ type: 'Text' })).map(found => found.text ?? '')
   // a gateway's spend window: dollars stay, and the window reads like the others
-  const boxes = ['ctx ━━━━━━━╌╌╌╌╌ 62% 124k', 'spend ━━━╌╌╌╌╌ 34% used', '~$1.23', 'resets spend 2h10m', 'cache ● 38m']
+  const boxes = ['ctx ━━━━━━━╌╌╌╌╌ 62% 124k', 'spend ━━━╌╌╌╌╌ 34% used · 2h10m', '~$1.23', 'cache ● 38m']
   expect(boxes.map(box => texts.indexOf(box))).toEqual([...boxes.map(box => texts.indexOf(box))].sort((x, y) => x - y))
   for (const box of boxes) expect(texts).toContain(box)
+  expect(texts.some(text => text.startsWith('resets'))).toBe(false)
   await footer.unmount()
 })
 
@@ -1158,12 +1159,13 @@ test('a plan session never draws ~$ in the pane or the footer, and turns read in
     props: { text: null, isManaged: false, isWorking: false, maxRows: 5, columns: 234 },
   } as never)
   const texts = (await footer.findAll({ type: 'Text' })).map(found => found.text ?? '')
-  expect(texts).toContain('resets 5h 2h10m · 7d 2d')
+  expect(texts).toContain('5h ━━━╌╌╌╌╌ 34% used · 2h10m')
+  expect(texts).toContain('7d ━━━━━╌╌╌ 61% used · 2d')
   for (const text of texts) expect(text).not.toMatch(/~\$/)
   await footer.unmount()
 })
 
-test('on a plan the footer reads model, ctx, 5h, 7d, both resets, cache, then a stuck loop', { options: { footer: true } }, async ($, on) => {
+test('on a plan the footer reads model, ctx, 5h, 7d, each with its reset, cache, then a stuck loop', { options: { footer: true } }, async ($, on) => {
   const NOW = Date.parse('2026-12-08T10:00:00Z')
   mock.clock(on, { now: NOW })
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
@@ -1189,7 +1191,7 @@ test('on a plan the footer reads model, ctx, 5h, 7d, both resets, cache, then a 
     props: { text: null, isManaged: false, isWorking: false, maxRows: 5, columns: 234 },
   } as never)
   const texts = (await footer.findAll({ type: 'Text' })).map(found => found.text ?? '')
-  const boxes = ['opus-5-5', 'ctx ━━━━━━━╌╌╌╌╌ 62% 124k', '5h ━━━╌╌╌╌╌ 34% used', '7d ━━━━━╌╌╌ 61% used', 'resets 5h 2h10m · 7d 2d', 'cache ● 38m', '▲ stuck Bash ×3']
+  const boxes = ['opus-5-5', 'ctx ━━━━━━━╌╌╌╌╌ 62% 124k', '5h ━━━╌╌╌╌╌ 34% used · 2h10m', '7d ━━━━━╌╌╌ 61% used · 2d', 'cache ● 38m', '▲ stuck Bash ×3']
   // a one-segment box is found twice, as the box and as its segment
   expect([...new Set(texts.filter(text => boxes.includes(text)))]).toEqual(boxes)
   await footer.unmount()

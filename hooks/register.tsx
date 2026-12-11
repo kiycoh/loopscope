@@ -1730,7 +1730,7 @@ function turnsSection(v: View, room: number): Section {
   return { title: 'Turns', topRight: head, ruleRight: head, rows: fitRows(rows, room, open, block) }
 }
 
-/** The footer's instruments: model, ctx, the windows, spend, their resets in one box, cache, the main thread's time, then a stuck loop. */
+/** The footer's instruments: model, ctx, the windows each with its reset, spend, cache, the main thread's time, then a stuck loop. */
 function footerBoxes(a: Activity, now: number, who: (agentId?: string) => string): Line[] {
   // Last, so the steady boxes keep their places when it comes and goes.
   const stuck: Line[] = activeStalls(a).slice(0, 1).map(stall => [
@@ -1745,14 +1745,13 @@ function footerBoxes(a: Activity, now: number, who: (agentId?: string) => string
   const lastModel = [...a.live, ...a.steps].filter(s => s.agentId === undefined).map(s => s.model).pop()
   const context = a.context
   const nameOf = (kind: string) => RATE_LIMIT_NAMES[kind] ?? kind
-  // Used, not left: the glossary's reading of a window.
+  // Used, not left: the glossary's reading of a window; its reset beside it, when it has one.
   const windows: Line[] = a.rateLimits.map(limit => [
     dim(`${nameOf(limit.kind)} `), ...gaugeSegs(limit.percentUsed / 100, 8, heat(limit.percentUsed)), seg(` ${Math.round(limit.percentUsed)}% used`),
+    ...(limit.resetsAt === undefined ? [] : [dim(` · ${span(limit.resetsAt - now)}`)]),
   ])
-  // Each reset is named, so a window without one leaves no gap to misread.
   // The main thread's since the session began: a subagent's time is inside its Agent call.
   const time = a.main
-  const resets = a.rateLimits.flatMap(limit => (limit.resetsAt === undefined ? [] : [`${nameOf(limit.kind)} ${span(limit.resetsAt - now)}`]))
   return [
     ...(lastModel ? [[dim(shortModel(lastModel))]] : []),
     ...(context?.percent === undefined ? [] : [[
@@ -1761,7 +1760,6 @@ function footerBoxes(a: Activity, now: number, who: (agentId?: string) => string
     ]]),
     ...windows,
     ...(a.sessionCostUsd === undefined || !isBilledInDollars(a.billing) ? [] : [[seg(usd(a.sessionCostUsd))]]),
-    ...(resets.length === 0 ? [] : [[dim(`resets ${resets.join(' · ')}`)]]),
     ...(cacheBox ? [cacheBox] : []),
     ...(time.thinkMs + time.toolsMs + time.writeMs === 0 ? [] : [[
       dim('tt '), seg(secs(time.thinkMs)), dim(' · ttu '), seg(secs(time.toolsMs)), dim(' · ot '), seg(secs(time.writeMs)),
