@@ -464,7 +464,7 @@ test('agents spawned in a turn are listed in its details with their cost, status
   await ui.unmount()
 })
 
-test('permissions list only decided calls and who decided each', async ($, on) => {
+test('permissions group every call by outcome, each group listing its calls with who decided', async ($, on) => {
   const clock = mock.clock(on)
   // The engine runs its own permission chain under $.tool.call: tool.check, then tool.run for an allow.
   on('turn.complete', () => ({ text: 'done' }))
@@ -493,22 +493,29 @@ test('permissions list only decided calls and who decided each', async ($, on) =
   // an ask with nobody to answer it, as in a test, is refused: no event says so, the turn's end does
   await $.tool.call({ tool: 'Bash', command: 'rm -rf build', tool_use_id: 'tu-rm' } as never)
   const open = await $.ui.mount(pane())
-  // a call still waiting on its answer is not decided yet
-  expect(await lineWith(open, /[⊘✓] Bash rm -rf build/)).toBeUndefined()
+  // a call still waiting on its answer is in its own group, first
+  const groupsOf = async (ui: Mounted) => (await linesOf(ui)).filter(line => /^ [⟳⊘✗✓] [a-z]+ \(\d+\)/.test(line)).map(line => line.trimEnd())
+  expect(await groupsOf(open)).toEqual([' ⟳ waiting (1)', ' ⊘ refused (1)', ' ✓ ok (2)'])
   await open.unmount()
   await $.turn.complete({ turnId: 't6', answer: 'done', durationMs: 1, reason: 'answer' } as never)
 
   const ui = await $.ui.mount(pane())
   expect(await lineWith(ui, /^╭─ Permissions/)).toMatch(/ 1 asked · 2 refused ──$/)
-  const listed = (await linesOf(ui)).filter(line => /^ [⊘✓✗] |└ /.test(line)).map(line => line.replace(/ + $/, ''))
-  // newest first, each naming who decided, the rule or the reason beneath; the rule's silent allow of ls is not listed
-  expect(listed).toEqual([
-    /^ ⊘ Bash rm -rf build +you$/, /^ {3}└ Bash needs approval$/,
-    /^ ⊘ Bash git push --force +your rule$/, /^ {3}└ Bash\(git push:\*\)$/,
-    /^ ✓ Bash npm run build +auto$/, /^ {3}└ builds only touch dist\/$/,
+  expect(await groupsOf(ui)).toEqual([' ⊘ refused (2)', ' ✓ ok (2)'])
+  const items = async () => (await linesOf(ui)).filter(line => /^ {5}[⊘✓✗] |^ {7}└ /.test(line)).map(line => line.trimEnd())
+  // a group opens to its calls, newest first, each naming who decided, the rule or the reason beneath
+  await ui.press({ key: 'perm/deny' })
+  expect(await items()).toEqual([
+    /^ {5}⊘ Bash rm -rf build +you$/, /^ {7}└ Bash needs approval$/,
+    /^ {5}⊘ Bash git push --force +your rule$/, /^ {7}└ Bash\(git push:\*\)$/,
+  ].map(pattern => expect.stringMatching(pattern)))
+  await ui.press({ key: 'perm/ok' })
+  expect(await items()).toEqual([
+    /^ {5}✓ Bash ls +your rule$/, /^ {7}└ Bash\(ls\)$/,
+    /^ {5}✓ Bash npm run build +auto$/, /^ {7}└ builds only touch dist\/$/,
   ].map(pattern => expect.stringMatching(pattern)))
 
-  await ui.press({ key: 'tool:tu-build' })
+  await ui.press({ key: 'perm/ok/tu-build' })
   expect(await lineWith(ui, /├ judge/)).toMatch(/├ judge {4}allow · builds only touch dist\//)
   expect(await lineWith(ui, /├ waited/)).toMatch(/├ waited {3}5\.0s/)
   expect(await lineWith(ui, /[├└] ran/)).toMatch(/[├└] ran {6}0\.4s/)
@@ -591,12 +598,23 @@ test('a loop repeating one identical call is flagged, a command that sleeps to p
 const storedActivity = (tools: unknown[], turns: unknown[] = []) => ({
   turn: turns.length, billing: 'unknown', notified: [], reqCounts: {}, live: [], steps: [], agents: [], loops: [], rateLimits: [], compactions: [], hooks: [], turns,
   main: { requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, tools: 3, toolErrors: 0, lastPromptTokens: 0, lastOutputTokens: 0, thinkMs: 0, writeMs: 0, toolsMs: 0 },
-  tools, stations: { shell: tools.length },
+  tools, stations: { shell: tools.length }, outcomes: { ok: 0, err: 0, deny: 0 },
   friction: { waitedOnPersonMs: 24_000, ranMs: 6000, approvals: { 'Bash(npm test:*)': 3, 'Bash(ls)': 1 } },
 })
 type SeedOn = (event: 'state.get', hook: (_: unknown, e: { key: string }, next: (e: unknown) => unknown) => unknown) => void
 const seed = (on: SeedOn, stored: unknown) =>
   on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-12', value: stored }, version: 1 } } : next(e)))
+
+test("permission counts are the session's, past the calls kept", async ($, on) => {
+  mock.clock(on)
+  seed(on as never, { ...storedActivity([0, 1, 2].map(i => ({ id: `t${i}`, tool: 'Bash', summary: 'npm test', callHash: `h${i}`, turn: 0, startedAt: 0, status: 'ok', durationMs: 10 }))), outcomes: { ok: 130, err: 4, deny: 2 } })
+  const ui = await $.ui.mount(pane())
+  const groups = (await linesOf(ui)).filter(line => /^ [⟳⊘✗✓] [a-z]+ \(\d+\)/.test(line)).map(line => line.trimEnd())
+  expect(groups).toEqual([' ⊘ refused (2)', ' ✗ failed (4)', ' ✓ ok (130)'])
+  await ui.press({ key: 'perm/ok' })
+  expect(await lineWith(ui, /not kept/)).toMatch(/^ +… 127 not kept/)
+  await ui.unmount()
+})
 
 test('approvals stored earlier draw the allow suggestion and the time you answered in', async ($, on) => {
   mock.clock(on)
@@ -902,7 +920,7 @@ test('a narrow, short pane keeps every line inside its width, with every instrum
   await $.session.measure({ changed: ['context'], context: { window: 200_000, tokens: 124_000, percent: 62 }, rateLimits: [] })
   await clock.advance(1)
 
-  for (const [columns, rows] of [[30, 12], [30, 20], [44, 40]] as const) {
+  for (const [columns, rows] of [[30, 12], [30, 22], [44, 40]] as const) {
     const ui = await $.ui.mount(pane(columns, rows))
     const texts = (await ui.findAll({ type: 'Text' })).map(found => found.text ?? '')
     const drawnRows = texts.filter(text => cells(text) >= columns - 1)

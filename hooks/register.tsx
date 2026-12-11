@@ -61,7 +61,7 @@ const NO_TOTALS: Totals = {
 }
 const NO_FRICTION: Friction = { waitedOnPersonMs: 0, ranMs: 0, approvals: {} }
 const EMPTY: Activity = {
-  turn: 0, billing: 'unknown', notified: [], reqCounts: {}, live: [], steps: [], tools: [], stations: {}, agents: [], main: NO_TOTALS, loops: [], rateLimits: [], friction: NO_FRICTION,
+  turn: 0, billing: 'unknown', notified: [], reqCounts: {}, live: [], steps: [], tools: [], stations: {}, outcomes: { ok: 0, err: 0, deny: 0 }, agents: [], main: NO_TOTALS, loops: [], rateLimits: [], friction: NO_FRICTION,
   compactions: [], hooks: [], turns: [],
 }
 // Change the tag when Activity's fields change: an old stored value is declined.
@@ -485,7 +485,7 @@ function endTool(a: Activity, id: string, now: number, end: ToolEnd): Activity {
     error: status === 'err' ? end.text : undefined,
   }
   const ended = withLoop(
-    { ...changeTool(a, id, () => done), friction: addFriction(a.friction, done, durationMs) },
+    { ...changeTool(a, id, () => done), friction: addFriction(a.friction, done, durationMs), outcomes: { ...a.outcomes, [status]: a.outcomes[status] + 1 } },
     before.agentId,
     t => ({ ...t, tools: t.tools + 1, toolErrors: t.toolErrors + (status === 'err' ? 1 : 0) }),
   )
@@ -1451,15 +1451,6 @@ export function decider(t: ToolRow): string {
   return p?.source ?? 'auto'
 }
 
-// Decided by someone: asked and answered, refused, or let through by auto mode with a reason of its own.
-function isDecided(t: ToolRow): boolean {
-  if (t.status === 'run' && t.ranAt === undefined) return false
-  if (t.status === 'deny') return true
-  const auto = autoVerdict(t)
-  if (auto !== undefined) return !isStockReason(auto.reason)
-  return t.permission?.decision === 'ask'
-}
-
 /** The rule or the reason under a decided call. */
 function decisionNote(t: ToolRow): string | undefined {
   const p = t.permission
@@ -1469,30 +1460,51 @@ function decisionNote(t: ToolRow): string | undefined {
   return p?.source ?? t.denied
 }
 
+/** A call under its Permissions group: who decided it on the right, the rule or the reason beneath. */
+function permissionItem(v: View, t: ToolRow, key: string): Row {
+  const note = decisionNote(t)
+  return {
+    key,
+    line: [
+      seg(`${ITEM}${STATUS_ICON[t.status]} `, { color: statusColor(t.status) }),
+      seg(`${t.agentId === undefined ? '' : `${v.who(t.agentId)}: `}${t.tool.replace(/^mcp__/, '')} `),
+      seg(t.summary),
+    ],
+    right: [dim(decider(t))],
+    notes: note === undefined ? [] : [[dim(`${NOTE}└ `), seg(note, { dim: t.status !== 'deny' })]],
+    details: toolDetails(t, v.width, v.chatRefusal),
+    transcriptId: t.id,
+  }
+}
+
+/** Every call of the session by outcome, one row per group, the open group's calls under it. */
 function permissionsSection(v: View, isStuckOrWaiting: boolean): Section | undefined {
-  const { a } = v
-  const decided = a.tools.filter(isDecided).reverse().slice(0, v.isRoomy ? 4 : v.isFramed ? 2 : 1)
+  const { a, open } = v
   const [rule, approvals] = Object.entries(a.friction.approvals).sort((x, y) => y[1] - x[1])[0] ?? []
   const suggestion: Row[] = rule !== undefined && approvals! >= RULE_MIN_APPROVALS && !isStuckOrWaiting
     ? [{ line: [seg(`→ allow ${rule}? `, { color: 'suggestion' }), dim(`approved ${approvals}×`)] }]
     : []
   const waited = a.friction.waitedOnPersonMs
-  if (decided.length + suggestion.length === 0 && waited === 0) return undefined
-  const rows: Row[] = decided.map(t => {
-    const note = decisionNote(t)
-    return {
-      key: `tool:${t.id}`,
-      line: [
-        seg(`${STATUS_ICON[t.status]} `, { color: statusColor(t.status) }),
-        seg(`${t.agentId === undefined ? '' : `${v.who(t.agentId)}: `}${t.tool.replace(/^mcp__/, '')} `),
-        seg(t.summary),
-      ],
-      right: [dim(decider(t))],
-      notes: note === undefined ? [] : [[dim('  └ '), seg(note, { dim: t.status !== 'deny' })]],
-      details: toolDetails(t, v.width, v.chatRefusal),
-      transcriptId: t.id,
-    }
-  })
+  const kept = (status: ToolRow['status']) => a.tools.filter(t => t.status === status)
+  const waiting = openAsks(a)
+  // The waiting are counted live; the rest by the session's counters, past the calls kept.
+  const groups = [
+    { key: 'waiting', name: 'waiting', status: 'run', count: waiting.length, calls: waiting },
+    { key: 'deny', name: 'refused', status: 'deny', count: a.outcomes.deny, calls: kept('deny') },
+    { key: 'err', name: 'failed', status: 'err', count: a.outcomes.err, calls: kept('err') },
+    { key: 'ok', name: 'ok', status: 'ok', count: a.outcomes.ok, calls: kept('ok') },
+  ] as const
+  const rows: Row[] = []
+  // Without frames the pane is too short for calls that went fine: their rows go to an open call's details.
+  for (const group of groups.filter(g => g.count > 0 && (g.key !== 'ok' || v.isFramed))) {
+    const key = `perm/${group.key}`
+    rows.push({
+      key, opens: true,
+      line: [seg(`${STATUS_ICON[group.status]} `, { color: statusColor(group.status) }), seg(`${group.name} `), dim(`(${group.count})`)],
+    })
+    if (isOnPath(key, open)) rows.push(...groupItems([...group.calls].reverse().map(t => permissionItem(v, t, `${key}/${t.id}`)), open, group.count))
+  }
+  if (rows.length + suggestion.length === 0 && waited === 0) return undefined
   const asked = a.tools.filter(t => t.permission?.decision === 'ask').length
   const refused = a.tools.filter(t => t.status === 'deny').length
   const counts = [asked > 0 ? `${asked} asked` : '', refused > 0 ? `${refused} refused` : ''].filter(Boolean).join(' · ')
@@ -1607,6 +1619,20 @@ const withGap = (text: string) => (text === '' ? [] : [seg(`  ${text}`)])
 
 const isOnPath = (key: string, open: string) => open === key || open.startsWith(`${key}/`)
 
+/** An open group's items: the first few and the open one, how many more, and how many of `total` were not kept. */
+function groupItems(items: Row[], open: string, total: number): Row[] {
+  const openAt = items.findIndex(item => item.key !== undefined && isOnPath(item.key, open))
+  const shown = openAt < MAX_GROUP_ITEMS ? items.slice(0, MAX_GROUP_ITEMS) : [...items.slice(0, MAX_GROUP_ITEMS - 1), items[openAt]!]
+  const more = items.length - shown.length
+  // The session keeps so many rows: an old one may be gone.
+  const lost = total - items.length
+  return [
+    ...shown,
+    ...(more > 0 ? [{ line: [dim(`${ITEM}… ${more} more`)] }] : []),
+    ...(lost > 0 ? [{ line: [dim(`${ITEM}… ${lost} not kept`)] }] : []),
+  ]
+}
+
 /** An open turn's rows: its time split, then a row per group, the open group's items under it. */
 function turnChildren(v: View, t: TurnRow): Row[] {
   const { a, open } = v
@@ -1633,14 +1659,7 @@ function turnChildren(v: View, t: TurnRow): Row[] {
     rows.push({ key, opens: true, line: [seg(`${GROUP}${group.name} `), dim(`(${group.label})`)] })
     if (!isOnPath(key, open)) continue
     const items = group.items()
-    const openAt = items.findIndex(item => item.key !== undefined && isOnPath(item.key, open))
-    const shown = openAt < MAX_GROUP_ITEMS ? items.slice(0, MAX_GROUP_ITEMS) : [...items.slice(0, MAX_GROUP_ITEMS - 1), items[openAt]!]
-    rows.push(...shown)
-    const more = items.length - shown.length
-    const lost = group.count - items.length
-    if (more > 0) rows.push({ line: [dim(`${ITEM}… ${more} more`)] })
-    // The session keeps so many rows: an old turn's may be gone.
-    if (group.name !== 'hooks' && lost > 0) rows.push({ line: [dim(`${ITEM}… ${lost} not kept`)] })
+    rows.push(...groupItems(items, open, group.name === 'hooks' ? items.length : group.count))
   }
   return rows
 }

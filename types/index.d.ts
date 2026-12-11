@@ -273,6 +273,8 @@ export type Activity = {
   tools: ToolRow[]
   /** The main thread's calls of the whole session by station (stationOf), past the rows kept in `tools`. */
   stations: Record<string, number>
+  /** How the session's calls ended, past the rows kept in `tools`: ran fine, ran and errored, never ran. */
+  outcomes: { ok: number; err: number; deny: number }
   agents: AgentRow[]
   main: Totals
   loops: LoopTotals[]

@@ -31,7 +31,7 @@ No configuration is needed: the install says four options are not set yet, and e
 - **State line:** the pane's first line, always there: `IDLE`, `WAITING`, `THINKING`, `WRITING`, `CALLING ×N`, `STUCK ×N` or `WAITING ON YOU`, and the last turn with its time.
 - **Now:** what runs now and what needs you, station by station (`you`, `model`, `files`, `shell`, `browser`, `web`, `mcp`, `agents`, `skills`, `other`, `hooks`), each anomaly under its station: a stuck loop, an agent over its limit, a failed, fallen-back or slow request, a slow hook, work done over.
 - **Context:** how full it is and when it compacts next, what every request carries before the conversation, the tool results that grew the prompt, and each compaction.
-- **Permissions:** only calls that were decided, with who decided each (`your rule`, `auto`, `hook`, `you`, `host`) and the reason; after three approvals one allow rule would cover, it suggests the rule.
+- **Permissions:** every call by outcome (waiting, refused, failed, ok), each group opening to its calls with who decided each (`your rule`, `auto`, `hook`, `you`, `host`) and the reason; after three approvals one allow rule would cover, it suggests the rule.
 - **Turns:** each turn of the main thread with its duration and spend (tokens on a subscription); opened, where its time went (model, tools, you, hooks) and its requests, calls, agents and hooks.
 - **Agent rows:** Claude Code's own row for each subagent, with the call it is running, `▲ stuck ×N`, `▲ over limit`, and its spend with an API key.
 - **Band and notifications:** a row above the prompt while a loop is stuck, and a desktop notification when a loop gets stuck or an agent passes its limit.
@@ -53,10 +53,9 @@ No configuration is needed: the install says four options are not set yet, and e
   ⇣ compacted 09:15  168k → 41k
 ╰─ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌ ────────
 ╭─ Permissions ────────────────────── 1 asked · 2 refused ──
- ⊘ Bash rm -rf build                                  you
-   └ Bash needs approval
- ⊘ Bash git push --force                        your rule
-   └ Bash(git push:*)
+ ⊘ refused (2)
+ ✗ failed (3)
+ ✓ ok (1)
 ╰───────────────────────────────────────────────────────────
 ╭─ Turns ───────────────────────────────── session ~$1.87 ──
  ▶ 3  fix the auth tests                     3.9s  ~$0.42
