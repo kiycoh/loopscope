@@ -28,8 +28,9 @@ No configuration is needed: the install says four options are not set yet, and e
 
 ## What you see
 
-- **State line:** the pane's first line, always there: `IDLE`, `WAITING`, `THINKING`, `WRITING`, `CALLING ×N`, `STUCK ×N` or `WAITING ON YOU`, and the last turn with its time.
+- **State line:** the pane's first line, always there: `IDLE`, `AGENTS ×N` (subagents still at work after the turn), `WAITING`, `THINKING`, `WRITING`, `CALLING ×N`, `STUCK ×N` or `WAITING ON YOU` (a permission, a question or a dialog), and the last turn with its time.
 - **Now:** what runs now and what needs you, station by station (`you`, `model`, `files`, `shell`, `browser`, `web`, `mcp`, `agents`, `skills`, `other`, `hooks`), each anomaly under its station: a stuck loop, an agent over its limit, a failed, fallen-back or slow request, a slow hook, work done over.
+- **Sessions:** your other Claude Code sessions on this machine and what each is doing, the ones waiting on you first.
 - **Context:** how full it is and when it compacts next, what every request carries before the conversation, the tool results that grew the prompt, and each compaction.
 - **Permissions:** every call by outcome (waiting, refused, failed, ok), each group opening to its calls with who decided each (`your rule`, `auto`, `hook`, `you`, `host`) and the reason; after three approvals one allow rule would cover, it suggests the rule.
 - **Turns:** each turn of the main thread with its duration and spend (tokens on a subscription); opened, where its time went (model, tools, you, hooks) and its requests, calls, agents and hooks.
@@ -69,7 +70,7 @@ No configuration is needed: the install says four options are not set yet, and e
 ## It only watches
 
 - **Live only:** it shows the session in front of you and keeps nothing after it; `/clear` starts the pane over.
-- **Local only:** the mod makes no network requests, writes no files and runs no processes.
+- **Local only:** the mod makes no network requests and runs no processes; its only file is its own store under `~/.claude`, where each running session keeps one row for the others to read, cleared when the last one ends.
 - **It watches; it does not decide:** every hook returns exactly what the chain beneath it answered, and none is on `tool.call`, `tool.run` or `classic.PreToolUse`.
 
 ## Options

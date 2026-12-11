@@ -34,7 +34,7 @@ hooks), anomalies indented under their station.
   on the asking agent's own row (0.4)~~: now Now's `you` row. (0.6)
 - Every station only in a roomy pane; rows not pressable; hooks row has no time. (0.6)
 
-## Sessions (0.7, planned)
+## Sessions (0.7)
 
 The other interactive sessions on this machine, their state, the ones waiting on you first.
 - In the pane, not in Claude Code's agent list; subagents stay on their own rows. (0.7)

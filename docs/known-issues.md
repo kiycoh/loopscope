@@ -19,7 +19,6 @@ From the owner's notes of 2026-12-09; the code has changed since (0.5, 0.6), so 
 - `1 turns` (no singular).
 - A refusal with no rule is labelled `auto`.
 - On a plan, `earlier` undercounts after 40+ subagents.
-- A 30×14 pane leaves Permissions empty.
 - The README footer lines come from a throwaway test, not a kept one.
 - The band shows the whole call summary, uncut.
 - The stuck count caps at ×120 (the calls kept).
@@ -32,7 +31,11 @@ From the owner's notes of 2026-12-09; the code has changed since (0.5, 0.6), so 
 - A press on a pane row from tmux (no pane focus).
 - The footer's row count when its boxes wrap on a narrow terminal (`shortcut:` in `register.tsx`).
 
-## Accepted limits (0.7, sessions)
+## Accepted limits (0.7)
+
+- Without frames (a pane under ~20 rows) Permissions leaves out the `ok` group, so an open call keeps its rows.
+- A Sessions row cuts or pads a folder name by characters: a name with wide characters shifts its row (`shortcut:` in `register.tsx`).
+- Another session's new STUCK reaches this pane at its next beat, up to 5 s late; a wait reaches it at once.
 
 - One session resumed in two terminals at once: both write one key and overwrite each other.
 - Sessions on another machine, in the cloud or under Remote Control are not seen: the store is local.
