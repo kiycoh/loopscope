@@ -5,6 +5,7 @@ import type {
   Activity, AgentRow, Billing, CacheState, Compaction, ContextState, Friction, HookCost, LiveStep, LoopTotals, Permission, Phase,
   StepRow, ToolRow, Totals, TurnRow,
 } from '../types'
+import { byUrgency, deleteKeys, isActive, keysToDelete, PEER_PREFIX, readRows, type PeerRow } from './sessions'
 
 const PANE = 'loopscope'
 const MAX_LIVE = 6
@@ -67,6 +68,7 @@ const EMPTY: Activity = {
 // Change the tag when Activity's fields change: an old stored value is declined.
 const activity = atom({ plugin: 'loopscope', key: 'activity' } as const, EMPTY, { shape: 'activity-12' })
 const tick = atom({ plugin: 'loopscope', key: 'tick' } as const, 0)
+const peers = atom({ plugin: 'loopscope', key: 'peers' } as const, [] as PeerRow[])
 const expanded = atom({ plugin: 'loopscope', key: 'expanded' } as const, '')
 const chatRefusal = atom({ plugin: 'loopscope', key: 'chatRefusal' } as const, '')
 
@@ -1002,6 +1004,7 @@ type View = {
   /** The footer shows the session's glance values: the pane leaves them out. */
   isFooterOn: boolean
   limits: AgentLimits
+  peers: PeerRow[]
 }
 
 // Stalls of loops still at work: the main thread while a turn runs, a subagent while it runs.
@@ -1752,6 +1755,55 @@ function turnsSection(v: View, room: number): Section {
   return { title: 'Turns', topRight: head, ruleRight: head, rows: fitRows(rows, room, open, block) }
 }
 
+const PEER_NAME_CELLS = 10
+// Without frames, this many sessions, then how many more.
+const MAX_PEERS_UNFRAMED = 2
+
+/** The other sessions of this machine: what each is doing, the ones waiting on you first. */
+function sessionsSection(v: View): Section | undefined {
+  const { peers: others, now } = v
+  if (others.length === 0) return undefined
+  const shown = v.isFramed ? others : others.slice(0, MAX_PEERS_UNFRAMED)
+  const rows: Row[] = shown.map(p => ({
+    line: [
+      // shortcut: pads by characters, so a wide-character folder name shifts its row; measure cells if one shows up.
+      seg(`${(cells(p.project) > PEER_NAME_CELLS ? cutTo(p.project, PEER_NAME_CELLS) : p.project).padEnd(PEER_NAME_CELLS)}  `),
+      seg(p.state, { color: p.color }),
+      ...(p.waitingFor === undefined ? [] : [dim(` · ${p.waitingFor}`)]),
+    ],
+    right: [dim(secs(now - p.since))],
+    notes: v.isRoomy && p.title !== '' && (p.state === 'WAITING ON YOU' || p.state.startsWith('STUCK'))
+      ? [[dim(`${' '.repeat(PEER_NAME_CELLS + 2)}${p.title}`)]]
+      : [],
+  }))
+  if (shown.length < others.length) rows.push({ line: [dim(`… ${others.length - shown.length} more`)] })
+  const head = [seg(`${others.length} active`)]
+  return { title: 'Sessions', topRight: head, ruleRight: head, rows }
+}
+
+// This session's part in the store, for an interactive session only: undefined for a -p run or an SDK script.
+let sharing: { project: string; lastKey?: string; label?: string; since: number } | undefined
+
+/** Write this session's row, and read the others' into `peers`. */
+async function beat($: EngineInterface): Promise<void> {
+  if (sharing === undefined) return
+  const [a, now, id] = await Promise.all([read($, activity), $.clock.now(), $.session.id()])
+  const state = sessionState(a, activeStalls(a))
+  if (state.label !== sharing.label) sharing = { ...sharing, label: state.label, since: now }
+  const key = `${PEER_PREFIX}${id}`
+  // A /clear or a resume goes on under another id, and no session.start says so.
+  if (sharing.lastKey !== undefined && sharing.lastKey !== key) await $.store.delete(sharing.lastKey)
+  sharing = { ...sharing, lastKey: key }
+  const row: PeerRow = {
+    sessionId: id, project: sharing.project, title: a.turns[a.turns.length - 1]?.title ?? '',
+    state: state.label, color: state.color, waitingFor: state.waitingFor, since: sharing.since, beatAt: now,
+  }
+  await $.store.set(key, row)
+  const others = byUrgency(Object.entries(await readRows($)).filter(([k, r]) => k !== key && isActive(r, now)).map(([, r]) => r))
+  // Written while any other runs, so its time on the pane moves with the beat.
+  if (others.length > 0 || (await read($, peers)).length > 0) await update($, peers, () => others)
+}
+
 /** The footer's instruments: model, ctx, the windows each with its reset, spend, cache, the main thread's time, then a stuck loop. */
 function footerBoxes(a: Activity, now: number, who: (agentId?: string) => string): Line[] {
   // Last, so the steady boxes keep their places when it comes and goes.
@@ -1804,15 +1856,35 @@ export const register: Register = (on, options) => {
   on('session.end', async ($, e, next) => {
     const answered = await next(e)
     if (e.reason === 'clear' || e.reason === 'resume') await quiet(update($, activity, () => EMPTY))
+    // The last session to end clears the store; with another active, only its own row goes.
+    if (sharing !== undefined) {
+      await quiet((async () => {
+        const now = await $.clock.now()
+        await deleteKeys($, keysToDelete(await readRows($), `${PEER_PREFIX}${e.sessionId}`, now, true))
+      })())
+    }
     return answered
   })
 
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'loopscope', description: 'Open the loopscope pane: the agent loop, request by request' })
     void $.ui.open({ id: PANE, title: 'loopscope' })
+    sharing = undefined
+    if (e.isInteractive) {
+      const now = await $.clock.now()
+      sharing = { project: e.cwd.split('/').filter(Boolean).pop() ?? e.cwd, since: now }
+      // The first session to start with none other active clears the store; otherwise only the stale rows go.
+      void quiet((async () => {
+        const id = await $.session.id()
+        await deleteKeys($, keysToDelete(await readRows($), `${PEER_PREFIX}${id}`, now, false))
+        await beat($)
+      })())
+    }
     let ticks = 0
     $.clock.every(1000, () => {
       ticks += 1
+      // Busy or idle: the other sessions drop a row not written for 30 s.
+      if (ticks % AGENT_REFRESH_TICKS === 0) void quiet(beat($))
       if (isBusy()) {
         void quiet(update($, tick, n => n + 1))
         if (ticks % AGENT_REFRESH_TICKS === 0) void quiet(refreshAgents($))
@@ -1880,6 +1952,8 @@ export const register: Register = (on, options) => {
         personWait: waitingFor === undefined ? undefined
           : a.personWait?.waitingFor === waitingFor ? a.personWait : { waitingFor, since: now },
       }))
+      // A wait reaches the other sessions now, not at the next beat.
+      void quiet(beat($))
     } catch {}
     return next(e)
   })
@@ -2201,6 +2275,7 @@ export const register: Register = (on, options) => {
     await read($, tick) // redraw on the timer while something runs
     const open = await read($, expanded)
     const refusal = await read($, chatRefusal)
+    const others = await read($, peers)
     const now = await $.clock.now()
     const width = Math.max(30, e.props.bodyColumns)
     const height = Math.max(12, e.props.scroll.bodyRows)
@@ -2221,9 +2296,9 @@ export const register: Register = (on, options) => {
     let isFramed = false
     let sections: Section[] = []
     for (const layout of layouts) {
-      const v: View = { a, now, width, ...layout, who, agentById, stalls, churn, open, chatRefusal: refusal, isFooterOn: options.footer === true, limits: notifySettings.limits }
+      const v: View = { a, now, width, ...layout, who, agentById, stalls, churn, open, chatRefusal: refusal, isFooterOn: options.footer === true, limits: notifySettings.limits, peers: others }
       isFramed = layout.isFramed
-      sections = [nowSection(v), contextSection(v), permissionsSection(v, stalls.length > 0 || a.waiting !== undefined)]
+      sections = [nowSection(v), sessionsSection(v), contextSection(v), permissionsSection(v, stalls.length > 0 || a.waiting !== undefined)]
         .filter((section): section is Section => section !== undefined)
       const rowsOf = (openKey: string) => sections.reduce((n, section) => n + sectionRows(section, isFramed, openKey), 0)
       // The state line is one line; frames stand one blank line apart.

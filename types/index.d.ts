@@ -290,6 +290,24 @@ export type Activity = {
   sessionCostUsd?: number
 }
 
+/** One running session's row in the plugin's store, shared by every session on this machine. */
+export type PeerRow = {
+  sessionId: string
+  /** The last part of the folder the session runs in. */
+  project: string
+  /** The running or last turn's title. */
+  title: string
+  /** What its own state line says, and in which color. */
+  state: string
+  color: string
+  /** What it waits on, in the engine's words, while it waits on the person. */
+  waitingFor?: string
+  /** When its state last changed. */
+  since: number
+  /** Its last write: a row not written for PEER_STALE_MS belongs to a session that is gone. */
+  beatAt: number
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'loopscope': {
@@ -299,6 +317,8 @@ declare module 'claude-code' {
       expanded: string
       /** Why the conversation did not move to the tool call last pressed, in the engine's words; empty when it moved. */
       chatRefusal: string
+      /** The other interactive sessions of this machine that are active, the most pressing first. */
+      peers: PeerRow[]
     }
   }
 }

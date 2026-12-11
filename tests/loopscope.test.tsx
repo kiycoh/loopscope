@@ -1999,3 +1999,111 @@ test('session rows: stale after 30 s, cleared when no other is active, the waiti
   expect(byUrgency([row('i', 0, 'IDLE', 1), row('s', 0, 'STUCK ×3', 5), row('w2', 0, 'WAITING ON YOU', 9), row('w1', 0, 'WAITING ON YOU', 2)]).map(r => r.sessionId))
     .toEqual(['w1', 'w2', 's', 'i'])
 })
+
+type StoreOn = (event: string, hook: (_: unknown, e: { key: string; value?: unknown }) => unknown) => void
+// The plugin's store, kept in the test where it can read it: the kit's \$ has no store of its own.
+const memoryStore = (on: StoreOn, entries: Record<string, unknown>) => {
+  const kept = new Map(Object.entries(entries))
+  on('store.get', (_, e) => ({ value: kept.get(e.key) }))
+  on('store.set', (_, e) => (kept.set(e.key, JSON.parse(JSON.stringify(e.value))), { value: undefined }))
+  on('store.delete', (_, e) => (kept.delete(e.key), { value: undefined }))
+  on('store.keys', () => ({ value: [...kept.keys()] }))
+  return kept
+}
+
+const NOW_PEERS = 2_000_000
+const peer = (id: string, project: string, state: string, beatAt: number, more: Partial<PeerRow> = {}): PeerRow =>
+  ({ sessionId: id, project, title: '', state, color: 'inactive', since: beatAt, beatAt, ...more })
+type Body = Parameters<TestBody>
+// A session of this machine starting, with the id `id()` answers as $.session.id() at each call.
+const startSession = async ($: Body[0], on: Body[1], id: () => string, isInteractive = true) => {
+  on('command.register', () => ({ value: { command: 'loopscope' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.id', () => ({ value: id() }))
+  await $.session.start({ cwd: '/home/me/loopscope', surface: isInteractive ? 'terminal' : null, isInteractive })
+}
+
+test('another session waiting on you is listed first; a stale one is neither shown nor kept', { timeoutMs: 20_000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: NOW_PEERS })
+  const store = memoryStore(on as never, {
+    'session:sB': peer('sB', 'nexus', 'WAITING ON YOU', NOW_PEERS - 2000, { color: 'warning', waitingFor: 'permission prompt', since: NOW_PEERS - 120_000, title: 'fix footer resets' }),
+    'session:sC': peer('sC', 'api', 'IDLE', NOW_PEERS - 60_000),
+    'session:sD': peer('sD', 'docs', 'AGENTS ×2', NOW_PEERS - 1000, { color: 'merged' }),
+  })
+  await startSession($, on, () => 'sA')
+  await clock.advance(5000)
+  expect(store.get('session:sC')).toBeUndefined()
+  expect(store.get('session:sA')).toEqual(expect.objectContaining({ sessionId: 'sA', project: 'loopscope', state: 'IDLE' }))
+  const ui = await $.ui.mount(pane())
+  const lines = await linesOf(ui)
+  expect(lines.find(line => line.includes('Sessions'))).toMatch(/^╭─ Sessions ─+ 2 active ──$/)
+  const nexus = lines.findIndex(line => /^ +nexus +WAITING ON YOU · permission prompt +2m5s/.test(line))
+  const docs = lines.findIndex(line => /^ +docs +AGENTS ×2 /.test(line))
+  expect(nexus).toBeGreaterThan(-1)
+  expect(docs).toBeGreaterThan(nexus)
+  expect(lines.some(line => /^ +api /.test(line))).toBe(false)
+  await ui.unmount()
+})
+
+test('the last session to start alone clears the store', { timeoutMs: 20_000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: NOW_PEERS })
+  const store = memoryStore(on as never, { 'session:sX': peer('sX', 'gone', 'IDLE', NOW_PEERS - 60_000), 'session:sY': peer('sY', 'gone', 'IDLE', NOW_PEERS - 31_000) })
+  await startSession($, on, () => 'sA')
+  await clock.advance(5000)
+  expect([...store.keys()]).toEqual(['session:sA'])
+})
+
+test('the last session to end clears the store', { timeoutMs: 20_000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: NOW_PEERS })
+  const store = memoryStore(on as never, {})
+  on('session.end', () => ({ sessionId: 'sA' }))
+  await startSession($, on, () => 'sA')
+  await clock.advance(5000)
+  expect(store.has('session:sA')).toBe(true)
+  await $.session.end({ reason: 'prompt_input_exit', sessionId: 'sA', resume: { id: 'sA' } } as never)
+  expect([...store.keys()]).toEqual([])
+})
+
+test('a session ending while another is active takes only its own row', { timeoutMs: 20_000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: NOW_PEERS })
+  const store = memoryStore(on as never, { 'session:sB': peer('sB', 'nexus', 'IDLE', NOW_PEERS + 4000) })
+  on('session.end', () => ({ sessionId: 'sA' }))
+  await startSession($, on, () => 'sA')
+  await clock.advance(5000)
+  expect(store.has('session:sA')).toBe(true)
+  await $.session.end({ reason: 'prompt_input_exit', sessionId: 'sA', resume: { id: 'sA' } } as never)
+  expect([...store.keys()]).toEqual(['session:sB'])
+})
+
+test('an idle session keeps its row fresh', { timeoutMs: 30_000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: NOW_PEERS })
+  const store = memoryStore(on as never, {})
+  await startSession($, on, () => 'sA')
+  for (let i = 1; i <= 3; i += 1) {
+    await clock.advance(5000)
+    expect((store.get('session:sA') as PeerRow).beatAt).toBe(NOW_PEERS + 5000 * i)
+  }
+})
+
+test('a /clear moves the row to the new id', { timeoutMs: 20_000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: NOW_PEERS })
+  const store = memoryStore(on as never, {})
+  let id = 'sA'
+  await startSession($, on, () => id)
+  await clock.advance(5000)
+  id = 'sA2'
+  await clock.advance(5000)
+  expect([...store.keys()]).toEqual(['session:sA2'])
+})
+
+test('a -p run writes nothing and draws no Sessions', { timeoutMs: 20_000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: NOW_PEERS })
+  const store = memoryStore(on as never, { 'session:sB': peer('sB', 'nexus', 'IDLE', NOW_PEERS + 4000) })
+  await startSession($, on, () => 'sA', false)
+  await clock.advance(5000)
+  expect([...store.keys()]).toEqual(['session:sB'])
+  const ui = await $.ui.mount(pane())
+  expect(await lineWith(ui, /Sessions/)).toBeUndefined()
+  await ui.unmount()
+})
