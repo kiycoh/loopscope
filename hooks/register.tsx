@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionContextBreakdown, TurnStepChunk } from 'claude-code'
 
 import type {
-  Activity, AgentRow, Billing, CacheState, Compaction, ContextState, Friction, HookCost, LiveStep, LoopTotals, Permission, Phase,
+  Activity, AgentRow, Billing, CacheState, Compaction, ContextState, FileRow, Friction, HookCost, LiveStep, LoopTotals, Permission, Phase,
   StepRow, ToolRow, Totals, TurnRow,
 } from '../types'
 import { changedFilesOf, signaturesOf, trackFiles } from './files'
@@ -795,6 +795,20 @@ function cutTo(text: string, max: number): string {
     used += width
   }
   return out + '…'
+}
+
+// Cut to at most `max` cells, keeping the end behind an ellipsis: a path's last parts say which file it is.
+function cutStart(text: string, max: number): string {
+  if (cells(text) <= max) return text
+  let out = ''
+  let used = 0
+  for (const ch of [...text].reverse()) {
+    const width = charCells(ch)
+    if (used + width > max - 1) break
+    out = ch + out
+    used += width
+  }
+  return '…' + out
 }
 
 // Lines of at most `max` cells, `limit` lines at most: the last ends in an ellipsis when more is left.
@@ -1786,6 +1800,39 @@ function sessionsSection(v: View): Section | undefined {
   return { title: 'Sessions', topRight: head, ruleRight: head, rows }
 }
 
+// How many files Files lists before it says how many more: in a roomy pane, in a framed one, under a title rule.
+const FILES_SHOWN_ROOMY = 6
+const FILES_SHOWN_FRAMED = 4
+const FILES_SHOWN_UNFRAMED = 2
+const LETTER_COLOR: Record<FileRow['letter'], string> = { M: 'warning', A: 'success', D: 'error', R: 'warning', U: 'error' }
+
+/** The files git says changed since the conversation began, the latest change first, each with git's own figures. */
+function filesSection(v: View): Section | undefined {
+  const { rows: files, unknown } = v.a.files
+  if (files.length === 0 && unknown === undefined) return undefined
+  // A zero is left out: an untracked file has no figures at all, the engine counting no lines for it.
+  const figures = (added: number, removed: number, isDim = false): Line => [
+    ...(added > 0 ? [seg(`+${k(added)}`, isDim ? { dim: true } : { color: 'success' })] : []),
+    ...(removed > 0 ? [seg(`${added > 0 ? ' ' : ''}−${k(removed)}`, isDim ? { dim: true } : { color: 'error' })] : []),
+  ]
+  const shown = files.slice(0, v.isRoomy ? FILES_SHOWN_ROOMY : v.isFramed ? FILES_SHOWN_FRAMED : FILES_SHOWN_UNFRAMED)
+  // A row's room, as bodyLine lays it out: the margins, the letter and its space, the figures and theirs.
+  const inner = v.width - (v.isFramed ? 4 : 2)
+  const rows: Row[] = shown.map(f => {
+    // A file git no longer lists (committed, or put back) keeps the last figures it had, dim.
+    const right = figures(f.added, f.removed, !f.isInDiff)
+    const path = cutStart(f.path, inner - 2 - lineCells(right) - (right.length > 0 ? 1 : 0))
+    return { line: f.isInDiff ? [seg(f.letter, { color: LETTER_COLOR[f.letter] }), seg(` ${path}`)] : [dim(`${f.letter} ${path}`)], right }
+  })
+  if (shown.length < files.length) rows.push({ line: [dim(`… ${files.length - shown.length} more`)] })
+  if (unknown !== undefined) rows.push({ line: [dim(`not read: ${unknown}`)] })
+  const total = figures(files.reduce((n, f) => n + f.added, 0), files.reduce((n, f) => n + f.removed, 0))
+  const head: Line = files.length === 0 ? [] : [
+    seg(`${files.length} ${files.length === 1 ? 'file' : 'files'}`), ...(total.length > 0 ? [dim(' · '), ...total] : []),
+  ]
+  return { title: 'Files', topRight: head, ruleRight: head, rows }
+}
+
 // This session's part in the store, for an interactive session only: undefined for a -p run or an SDK script, and
 // once the session ends.
 let sharing: { project: string; lastKey?: string; label?: string; since: number } | undefined
@@ -2395,7 +2442,7 @@ export const register: Register = (on, options) => {
       const isStuckOrWaiting = stalls.length > 0 || a.waiting !== undefined || a.personWait !== undefined
       const present = (list: (Section | undefined)[]) => list.filter((section): section is Section => section !== undefined)
       const rowsOf = (list: Section[], openKey: string) => list.reduce((n, section) => n + sectionRows(section, isFramed, openKey), 0)
-      const above = [nowSection(v), sessionsSection(v), contextSection(v)]
+      const above = [nowSection(v), sessionsSection(v), contextSection(v), filesSection(v)]
       // The layout is chosen with every row closed, a Permissions group too: a row opened must not change the layout
       // under the press and take the row away with it.
       const closed = present([...above, permissionsSection({ ...v, open: '' }, isStuckOrWaiting)])

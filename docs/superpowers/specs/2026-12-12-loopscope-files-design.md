@@ -99,4 +99,22 @@ Names, the row caps' constants, colors, the exact wording of the reason row.
 
 ## As built
 
-To be written with the build.
+- **The baseline is a module variable**, not part of `Activity.files` (which is `{ rows, unknown? }`): a reload or a
+  new process takes the snapshot anew and the rows already listed stay; a `/clear` or a resume drops it before the
+  pane starts over, so a read that began before the clear and lands after it becomes the new snapshot.
+- **`oneAtATime(run, work)`** carries Sessions' one-beat-at-a-time loop for the reads too. The engine refuses a module
+  that hands `$` to anything but a top-level function, so it takes the run's state and a closure.
+- **Engines `>=2.1.346`** (was `>=2.1.335`): the version the `$.vcs` calls were checked on. The builder's call; an
+  older engine was not tried.
+- **An untracked file draws no figures** (the sketch showed `+58` on a new file): the engine counts no lines for it.
+- **One more known limit** than listed above: a file changed before the session and put back or committed during it
+  is not listed.
+- **The pure part** is `hooks/files.ts` (`changedFilesOf`, `signaturesOf`, `trackFiles`); the read and the box are in
+  `hooks/register.tsx` (`readFilesOnce`, `filesSection`).
+
+### Live check (2026-12-12, Claude Code 2.1.346, tmux, `--plugin-dir`, the marketplace copy off)
+
+In a scratch repository with seven files changed beforehand: no Files box at the start. One Bash call (`sed -i` on a
+file changed beforehand, a new file by redirection, an `rm`) → `3 files · +3 −3`: `D sub/inner.txt −1`, `M tracked.txt
++3 −2`, `A shell-made.txt`; none of the other files changed beforehand. `.git/index` kept its time across the reads.
+After a commit of two of them, their rows stayed, dim. After `/clear` the box was gone.

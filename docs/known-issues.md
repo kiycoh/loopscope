@@ -32,6 +32,21 @@ From the owner's notes of 2026-12-09; the code has changed since (0.5, 0.6), so 
 - A press on a pane row from tmux (no pane focus).
 - The footer's row count when its boxes wrap on a narrow terminal (`shortcut:` in `register.tsx`).
 
+- Files (0.8): a repository past 500 changed files (the `not read:` row was drawn in tests only); a folder with no
+  repository; a subagent's batch setting off a read; a resume; an engine older than 2.1.346.
+
+## Accepted limits (0.8)
+
+- Files lists a file changed by the person or by another session in the same folder: git cannot say who wrote.
+- A file already changed before the session and changed again shows its whole figures against HEAD.
+- An untracked file has no line count, and one that was already there when the session began is not seen changing.
+- A change that leaves a file's letter and counts as they were at the start is not seen.
+- A file changed before the session and put back or committed during it is not listed.
+- A change made before the session whose figures move when HEAD moves (a partial commit, a branch switch) is listed.
+- A change made and committed inside one batch of calls is never seen.
+- A subagent's work in its own worktree, a file outside the repository and a file git ignores are not listed.
+- Past 200 files the oldest rows fall out and the header's count stops (`shortcut:` in `hooks/files.ts`).
+
 ## Accepted limits (0.7)
 
 - Without frames (a pane under ~20 rows) Permissions leaves out the `ok` group, so an open call keeps its rows.

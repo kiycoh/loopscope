@@ -6,18 +6,21 @@ decision that replaces another says so and the old one is struck through.
 
 Specs: [0.2](loopscope-0.2-design.md) · [0.4](superpowers/specs/2026-12-09-loopscope-0.4-design.md) ·
 [0.5](superpowers/specs/2026-12-09-loopscope-think-write-time-design.md) ·
-[0.7](superpowers/specs/2026-12-11-loopscope-0.7-design.md). 0.6 has no spec: its decisions come from the owner's
+[0.7](superpowers/specs/2026-12-11-loopscope-0.7-design.md) ·
+[0.8](superpowers/specs/2026-12-12-loopscope-files-design.md). 0.6 has no spec: its decisions come from the owner's
 review of a mockup (2026-12-10) and are recorded here.
 
 ## Whole product
 
 - Visibility only: no side effects on Claude Code. Never hook `tool.call`, `tool.run` (documented effects);
   `classic.PreToolUse` avoided as a precaution. Every hook returns what `next(e)` answered. (2026-12-09)
+  Yielded for Files: the mod has Claude Code run its own read-only `git diff` and `git status`. (0.8)
 - Live only: no history; `/usage`, `session-report`, ccusage cover that. (0.4) Exception: the shared session store
   (0.7), which keeps nothing once the sessions are gone.
 - Units follow billing: plan in tokens and windows, dollars only as `≈$ … not billed` in details; API key `~$`. (0.4)
 - One home per fact; other surfaces alert or point. (0.4) Yielded for Permissions listing every call. (0.7)
-- Engines `>=2.1.335`. (0.4)
+- Engines `>=2.1.346`, the version Files' `$.vcs` calls were checked on. (0.8, the builder's call, for the owner to
+  confirm) ~~`>=2.1.335` (0.4).~~
 
 ## State line
 
@@ -45,6 +48,18 @@ The other interactive sessions on this machine, their state, the ones waiting on
 
 Fill, `fixed` sources, results that grew the prompt, compactions and the forecast.
 - Compaction forecast counted in requests, from 50 requests away. (0.3)
+
+## Files (0.8)
+
+The files changed in the session's repository since it began, the latest change first: a letter, the path, the lines
+added and removed.
+- Source: git, through `$.vcs.diff`, not the session's Edit and Write calls: a shell command's changes count. (0.8)
+  The calls as source were proposed first and dropped: blind to the shell, and their figures a sum of edits.
+- Session scope by a snapshot: what git lists at the start is the baseline; a file enters once it differs from it and
+  stays, a commit included. (0.8)
+- Figures are git's net ones against HEAD. (0.8)
+- Interactive sessions only; read at the start, after each batch of calls and at a turn's end, never awaited. (0.8)
+- Not built: who changed a file, the patch, pressable rows, files outside the repository. (0.8)
 
 ## Permissions
 

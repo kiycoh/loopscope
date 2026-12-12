@@ -2381,3 +2381,60 @@ test('with no repository git is not asked what changed; a list git refuses or fa
   expect(stateOf().files.unknown).toBeUndefined()
   expect(stateOf().files.rows.map(row => row.path)).toEqual(['new.ts'])
 })
+
+const fileRow = (path: string, letter: string, added: number, removed: number, changedAt: number, isInDiff = true) =>
+  ({ path, letter, added, removed, changedAt, isInDiff })
+
+test("Files lists what changed with its letter and git's figures, as the state orders them", async ($, on) => {
+  mock.clock(on)
+  seed(on as never, { ...storedActivity([]), files: { rows: [fileRow('hooks/register.tsx', 'M', 96, 31, 30), fileRow('docs/new.md', 'A', 0, 0, 20), fileRow('hooks/old.ts', 'D', 0, 1, 10, false)] } })
+  const ui = await $.ui.mount(pane())
+  const lines = await linesOf(ui)
+  expect(lines.find(line => line.includes('Files'))).toMatch(/^╭─ Files ─+ 3 files · \+96 −32 ──$/)
+  const at = (pattern: RegExp) => lines.findIndex(line => pattern.test(line))
+  const modified = at(/^ +M hooks\/register\.tsx +\+96 −31 +$/)
+  // an untracked file has no figures: the engine counts no lines for it
+  const added = at(/^ +A docs\/new\.md +$/)
+  const deleted = at(/^ +D hooks\/old\.ts +−1 +$/)
+  expect(modified).toBeGreaterThan(at(/^╭─ Context/))
+  expect(added).toBe(modified + 1)
+  expect(deleted).toBe(added + 1)
+  expect(at(/^╭─ Permissions/)).toBeGreaterThan(deleted)
+  await ui.unmount()
+})
+
+test('Files shows six files in a roomy pane, then how many more, and why git gave no list', async ($, on) => {
+  mock.clock(on)
+  seed(on as never, { ...storedActivity([]), files: { rows: Array.from({ length: 8 }, (_, i) => fileRow(`src/file-${i}.ts`, 'M', 1, 0, 100 - i)), unknown: 'too many files' } })
+  const ui = await $.ui.mount(pane())
+  const lines = await linesOf(ui)
+  expect(lines.find(line => line.includes('Files'))).toMatch(/ 8 files · \+8 ──$/)
+  expect(lines.filter(line => /^ +M src\/file-\d\.ts +\+1 +$/.test(line)).length).toBe(6)
+  expect(lines.some(line => /^ +… 2 more +$/.test(line))).toBe(true)
+  expect(lines.some(line => /^ +not read: too many files +$/.test(line))).toBe(true)
+  await ui.unmount()
+})
+
+test('with no file changed there is no Files box', async ($, on) => {
+  mock.clock(on)
+  seed(on as never, storedActivity([]))
+  const ui = await $.ui.mount(pane())
+  expect(await lineWith(ui, /Files/)).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a long path is cut from its start, and Files stays inside a narrow pane', async ($, on) => {
+  mock.clock(on)
+  seed(on as never, {
+    ...storedActivity([]),
+    files: { rows: [fileRow('a/very/long/path/that/goes/on/and/on/through/many/folders/世界/to/a-file-name.ts', 'M', 1234, 56, 10)], unknown: 'the repository holds more than 500 changed files' },
+  })
+  for (const [columns, rows] of [[30, 12], [30, 22], [44, 40]] as const) {
+    const ui = await $.ui.mount(pane(columns, rows))
+    for (const found of await ui.findAll({ type: 'Text' })) expect(cells(found.text ?? '')).toBeLessThanOrEqual(columns)
+    // the name's end is what a narrow row keeps: `…-file-name.ts` at 30 columns in a frame
+    expect(await lineWith(ui, /file-name\.ts/, columns)).toMatch(/^ +M …[^ ]*file-name\.ts \+1\.2k −56 +$/)
+    expect(await lineWith(ui, /not read: the repo/, columns)).toBeDefined()
+    await ui.unmount()
+  }
+})
