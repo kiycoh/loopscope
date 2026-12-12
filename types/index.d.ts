@@ -252,6 +252,21 @@ export type TurnRow = {
   error?: string
 }
 
+/** A file git lists as changed since the session began, as the last read found it. */
+export type FileRow = {
+  /** From the working copy's root, its parts joined by `/`. */
+  path: string
+  /** Modified, added (untracked too), deleted, renamed, in conflict. */
+  letter: 'M' | 'A' | 'D' | 'R' | 'U'
+  /** Lines against HEAD; both 0 for an untracked file, whose lines the engine does not count. */
+  added: number
+  removed: number
+  /** When a read last found its letter or figures moved. */
+  changedAt: number
+  /** False once git no longer lists it (committed, or put back): the figures are the last it had. */
+  isInDiff: boolean
+}
+
 /** How the session is paid for, read from its limit windows: see `billingOf`. */
 export type Billing = 'plan' | 'gateway' | 'api' | 'unknown'
 
@@ -286,6 +301,8 @@ export type Activity = {
   friction: Friction
   compactions: Compaction[]
   hooks: HookCost[]
+  /** The files changed in the session's repository since it began, the latest change first; `unknown` is why git's list was not read last. */
+  files: { rows: FileRow[]; unknown?: string }
   /** The turns, oldest first, the live one last. */
   turns: TurnRow[]
   /** The session's estimated cost so far, in US dollars. */

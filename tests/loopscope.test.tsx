@@ -2,6 +2,7 @@ import type { AgentInfo, TurnUsage } from 'claude-code'
 import { expect, mock, test, type TestBody } from 'claude-code/testing'
 
 import { addFriction, agentRowLabel, billingOf, overLimit, cells, contextSources, findChurn, findStalls, hashCall, listPriceDetail, parentPath, requestsUntilCompaction, secs, sessionState, spendText, stationOf, suggestRule, turnTitle, wrap } from '../hooks/register'
+import { changedFilesOf, signaturesOf, trackFiles, type ChangedFile } from '../hooks/files'
 import { byUrgency, isActive, keysToDelete, projectOf, stateKind, type PeerRow } from '../hooks/sessions'
 import type { Activity } from '../types'
 
@@ -2226,4 +2227,36 @@ test('an ending session deletes its own row first, even when the cleanup scan fa
   canList = false
   await $.session.end({ reason: 'prompt_input_exit', sessionId: 'sA', resume: { id: 'sA' } } as never)
   expect(kept.has('session:sA')).toBe(false)
+})
+
+test('pure helpers: a read gives each file its letter, and a file enters the list once it differs from the snapshot', () => {
+  const diffFile = (path: string, added: number, removed: number, more: { renamedFrom?: string; isUntracked?: boolean } = {}) =>
+    ({ path, added, removed, renamedFrom: more.renamedFrom ?? null, isBinary: false, isUntracked: more.isUntracked ?? false })
+  const read = changedFilesOf(
+    [diffFile('gone.ts', 0, 9), diffFile('staged.ts', 4, 0), diffFile('new.ts', 0, 0, { isUntracked: true }), diffFile('to.ts', 0, 0, { renamedFrom: 'from.ts' }), diffFile('both.ts', 2, 2), diffFile('plain.ts', 1, 1)],
+    [{ path: 'gone.ts', state: 'deleted' }, { path: 'staged.ts', state: 'added' }, { path: 'to.ts', state: 'added' }, { path: 'from.ts', state: 'deleted' }, { path: 'both.ts', state: 'conflict' }, { path: 'plain.ts', state: 'modified' }],
+  )
+  expect(read.map(f => `${f.letter} ${f.path}`)).toEqual(['D gone.ts', 'A staged.ts', 'A new.ts', 'R to.ts', 'U both.ts', 'M plain.ts'])
+  expect(read[3]).toMatchObject({ renamedFrom: 'from.ts' })
+  // with no status to read the letter from, an untracked file is new and the rest modified
+  expect(changedFilesOf([diffFile('gone.ts', 0, 9), diffFile('new.ts', 0, 0, { isUntracked: true })]).map(f => f.letter)).toEqual(['M', 'A'])
+
+  const file = (path: string, added: number, removed: number, letter: ChangedFile['letter'] = 'M'): ChangedFile => ({ path, letter, added, removed })
+  const baseline = signaturesOf([file('old.ts', 5, 2), file('again.ts', 1, 0)])
+  // old.ts stands as the snapshot had it; again.ts was changed again; new.ts was not there
+  const first = trackFiles([], baseline, [file('old.ts', 5, 2), file('again.ts', 3, 0), file('new.ts', 0, 0, 'A')], 10)
+  expect(first).toEqual([
+    { path: 'again.ts', letter: 'M', added: 3, removed: 0, changedAt: 10, isInDiff: true },
+    { path: 'new.ts', letter: 'A', added: 0, removed: 0, changedAt: 10, isInDiff: true },
+  ])
+  // again.ts leaves the diff (a commit) and keeps its figures; new.ts stands; later.ts comes, the newest change first
+  const second = trackFiles(first, baseline, [file('old.ts', 5, 2), file('new.ts', 0, 0, 'A'), file('later.ts', 1, 1)], 20)
+  expect(second).toEqual([
+    { path: 'later.ts', letter: 'M', added: 1, removed: 1, changedAt: 20, isInDiff: true },
+    { path: 'again.ts', letter: 'M', added: 3, removed: 0, changedAt: 10, isInDiff: false },
+    { path: 'new.ts', letter: 'A', added: 0, removed: 0, changedAt: 10, isInDiff: true },
+  ])
+  // a row whose figures move comes first; a file renamed after it was listed is listed once, under its new name
+  const third = trackFiles(second, baseline, [file('new.ts', 0, 0, 'A'), { ...file('moved.ts', 2, 0, 'R'), renamedFrom: 'later.ts' }, file('again.ts', 4, 1)], 30)
+  expect(third.map(r => `${r.letter} ${r.path} ${r.changedAt} ${r.isInDiff}`)).toEqual(['R moved.ts 30 true', 'M again.ts 30 true', 'A new.ts 10 true'])
 })
