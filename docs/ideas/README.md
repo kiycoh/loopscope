@@ -13,7 +13,11 @@ leaves this list.
 - **Animated station map** (lot-map style, github.com/alexeyw/lot-map, MIT): costed at ~150–200 lines static, far more
   animated; the one-row form was chosen in 0.5 and the station rows in 0.6.
 - **Sessions, more than state:** another session's spend, its context fill, or opening its transcript. 0.7 shows state
-  only, as the owner asked.
+  only, as the owner asked. (The row carries the fill and the limit windows since the agent-row spec; drawing them is
+  still this idea.)
+- **The row for an agent, further:** the session's name, when the limits were heard (`limitsAt`), the call running
+  now, a background shell said as such rather than `IDLE`, and the title kept when the last prompt is another
+  agent's message (today it reads `[agent message]`).
 - **Files, more than the list:** who changed each file (the session's own Edit and Write calls as a second source,
   which would also cover files outside the repository), a press that opens the patch or the call that wrote it.
 
@@ -21,3 +25,4 @@ leaves this list.
 
 - Other sessions in the pane → [0.7](../superpowers/specs/2026-12-11-loopscope-0.7-design.md).
 - A Files box → [0.8](../superpowers/specs/2026-12-12-loopscope-files-design.md).
+- Context fill and limit windows in the session row → [agent row](../superpowers/specs/2026-12-12-loopscope-agent-row-design.md).

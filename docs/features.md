@@ -43,6 +43,8 @@ The other interactive sessions on this machine, their state, the ones waiting on
 - In the pane, not in Claude Code's agent list; subagents stay on their own rows. (0.7)
 - Shared through `$.store`, one key per session, active = beat within 30 s. (0.7)
 - Store cleared before the last active session closes, or at a start with no other active. (0.7)
+- The row also carries the context's fill and the limit windows, for a reader with no pane (an agent coordinating
+  sessions reads the store's file); not drawn. ([agent row](superpowers/specs/2026-12-12-loopscope-agent-row-design.md), unreleased)
 
 ## Context
 

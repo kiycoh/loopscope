@@ -1876,6 +1876,9 @@ async function beatOnce($: EngineInterface): Promise<void> {
   const row: PeerRow = {
     sessionId: id, project: sharing.project, title: a.turns[a.turns.length - 1]?.title ?? '',
     state: state.label, color: state.color, waitingFor: state.waitingFor, since: sharing.since, beatAt: now,
+    // Absent rather than empty, so a reader tells "not heard yet" from "none".
+    ...(a.context?.tokens === undefined ? {} : { context: { tokens: a.context.tokens, window: a.context.window, ...(a.context.compactAt === undefined ? {} : { compactAt: a.context.compactAt }) } }),
+    ...(a.rateLimits.length === 0 ? {} : { limits: a.rateLimits }),
   }
   if (sharing === undefined) return
   // A write not made (the lock not had in time) does not keep this session from reading the others.
