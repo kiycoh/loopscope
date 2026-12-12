@@ -31,3 +31,9 @@ five-hour window stopped a coordinated run twice, at 85% forty minutes after it 
 
 `beatOnce` in `hooks/register.tsx` adds the two fields from the state it already reads; `PeerRow` in
 `types/index.d.ts` documents them. One test: the row has neither field before a response and both after one.
+
+## Live check
+
+2026-12-12 05:06 CET, Claude Code 2.1.346, a `--plugin-dir` session on a subscription in tmux, one short prompt: the
+row in `loopscope_inline-<hash>.json` read `context {tokens 58678, window 1000000, compactAt 367000}` and `limits`
+`five_hour 32%` and `seven_day 37%`, each with its `resetsAt`.
