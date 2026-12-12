@@ -45,11 +45,22 @@ From the owner's notes of 2026-12-09; the code has changed since (0.5, 0.6), so 
 - A change made before the session whose figures move when HEAD moves (a partial commit, a branch switch) is listed.
 - A change made and committed inside one batch of calls is never seen.
 - A subagent's work in its own worktree, a file outside the repository and a file git ignores are not listed.
-- Past 200 files the oldest rows fall out and the header's count stops (`shortcut:` in `hooks/files.ts`).
+- Of the files git no longer lists (committed, or put back) the latest 200 stay; a file git still lists always does.
+- Files reads the folder the session started in: after a `/cd` or a move to a worktree it still lists the first
+  folder's changes. What should happen to the snapshot and the rows on a move is not decided.
+- A pane just tall enough for its frames loses them once a file is listed: Files takes rows like any section.
+- When the first read fails (or the one after a `/clear`), the snapshot is taken at the next one: what changed in
+  between is not listed.
+- A file renamed twice after it was listed (`a` → `b` → `c`) leaves a dim `R b` row beside `R c`.
+- When git's status answers at one read and not at another, a file's letter changes with nothing changed on disk,
+  and a file changed before the session can enter the list (the letter is part of what is compared).
+- A read writes the state even when nothing changed; what a settings hook on `PostToolBatch` writes is seen at the
+  next read.
+- A control character in a file's name or in git's reason is drawn as `?`.
 
 ## Accepted limits (0.7)
 
-- Without frames (a pane under ~20 rows) Permissions leaves out the `ok` group, so an open call keeps its rows.
+- Without frames (a pane under ~20 rows, or one too full for them) Permissions leaves out the `ok` group, so an open call keeps its rows.
 - A Sessions row cuts or pads a folder name by characters: a name with wide characters shifts its row (`shortcut:` in `register.tsx`).
 - Another session's new STUCK reaches this pane at its next beat, up to 5 s late; a wait reaches it at once.
 - One session resumed in two terminals at once: both write one key and overwrite each other.

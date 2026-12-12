@@ -112,6 +112,20 @@ Names, the row caps' constants, colors, the exact wording of the reason row.
 - **The pure part** is `hooks/files.ts` (`changedFilesOf`, `signaturesOf`, `trackFiles`); the read and the box are in
   `hooks/register.tsx` (`readFilesOnce`, `filesSection`).
 
+### After the branch review (2026-12-12)
+
+- **No cap on the files git still lists.** The first build kept 200 rows in all: past that a row git still listed
+  fell out, entered again at the next read as just changed, and the list turned over at every read. Now only the rows
+  git no longer lists are capped, at the latest 200.
+- **The reason takes one of the box's rows**, so the box is no taller for it (a 12-row pane drew 13 lines).
+- **A control character** in a path or in git's reason is replaced by `?` where it enters: the engine refuses a whole
+  pane for one.
+- **Checked by a probe:** a session started in a sub-folder of the repository gets the whole copy from both `diff` and
+  `status`, paths from the root.
+- **Accepted, in `docs/known-issues.md`:** the folder read is the one the session started in; a pane just tall
+  enough for frames loses them once a file is listed; a late snapshot when the first read fails; a second rename
+  leaves two rows; the letter is part of the signature.
+
 ### Live check (2026-12-12, Claude Code 2.1.346, tmux, `--plugin-dir`, the marketplace copy off)
 
 In a scratch repository with seven files changed beforehand: no Files box at the start. One Bash call (`sed -i` on a

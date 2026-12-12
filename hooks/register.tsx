@@ -5,7 +5,7 @@ import type {
   Activity, AgentRow, Billing, CacheState, Compaction, ContextState, FileRow, Friction, HookCost, LiveStep, LoopTotals, Permission, Phase,
   StepRow, ToolRow, Totals, TurnRow,
 } from '../types'
-import { changedFilesOf, signaturesOf, trackFiles } from './files'
+import { changedFilesOf, printable, signaturesOf, trackFiles } from './files'
 import { byUrgency, deleteKeys, isActive, keysToDelete, PEER_PREFIX, projectOf, readRows, stateKind, type PeerRow } from './sessions'
 
 const PANE = 'loopscope'
@@ -1800,7 +1800,7 @@ function sessionsSection(v: View): Section | undefined {
   return { title: 'Sessions', topRight: head, ruleRight: head, rows }
 }
 
-// How many files Files lists before it says how many more: in a roomy pane, in a framed one, under a title rule.
+// How many rows Files has before it says how many more: in a roomy pane, in a framed one, under a title rule.
 const FILES_SHOWN_ROOMY = 6
 const FILES_SHOWN_FRAMED = 4
 const FILES_SHOWN_UNFRAMED = 2
@@ -1815,7 +1815,8 @@ function filesSection(v: View): Section | undefined {
     ...(added > 0 ? [seg(`+${k(added)}`, isDim ? { dim: true } : { color: 'success' })] : []),
     ...(removed > 0 ? [seg(`${added > 0 ? ' ' : ''}−${k(removed)}`, isDim ? { dim: true } : { color: 'error' })] : []),
   ]
-  const shown = files.slice(0, v.isRoomy ? FILES_SHOWN_ROOMY : v.isFramed ? FILES_SHOWN_FRAMED : FILES_SHOWN_UNFRAMED)
+  // The reason takes one of the rows: the box is no taller for it.
+  const shown = files.slice(0, (v.isRoomy ? FILES_SHOWN_ROOMY : v.isFramed ? FILES_SHOWN_FRAMED : FILES_SHOWN_UNFRAMED) - (unknown === undefined ? 0 : 1))
   // A row's room, as bodyLine lays it out: the margins, the letter and its space, the figures and theirs.
   const inner = v.width - (v.isFramed ? 4 : 2)
   const rows: Row[] = shown.map(f => {
@@ -1911,7 +1912,7 @@ async function readFilesOnce($: EngineInterface): Promise<void> {
   if (diff.files === undefined) {
     // No git here and no hook that answers for the system there is: nothing to say.
     const reason = diff.unknown
-    if (reason !== null) await update($, activity, a => ({ ...a, files: { ...a.files, unknown: reason } }))
+    if (reason !== null) await update($, activity, a => ({ ...a, files: { ...a.files, unknown: printable(reason) } }))
     return
   }
   const read = changedFilesOf(diff.files, status?.changes)

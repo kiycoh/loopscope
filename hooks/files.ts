@@ -7,8 +7,12 @@ export type { FileRow }
 /** One file git lists as changed, as one read found it. */
 export type ChangedFile = Pick<FileRow, 'path' | 'letter' | 'added' | 'removed'> & { renamedFrom?: string }
 
-// shortcut: past this many files the oldest rows fall out and the count stops; say "200+" if a session gets there.
-export const MAX_FILES = 200
+// Of the files git no longer lists (committed, or put back), the latest this many are kept.
+export const MAX_FILES_NO_LONGER_LISTED = 200
+
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/g
+/** Text safe to draw: the engine refuses a whole pane for one control character, and a file's name may hold any. */
+export const printable = (text: string) => text.replace(CONTROL_CHARACTERS, '?')
 
 const LETTER_OF = { modified: 'M', added: 'A', untracked: 'A', deleted: 'D', conflict: 'U' } as const
 
@@ -19,8 +23,8 @@ const LETTER_OF = { modified: 'M', added: 'A', untracked: 'A', deleted: 'D', con
 export function changedFilesOf(files: readonly VcsDiffFile[], changes: readonly VcsChange[] = []): ChangedFile[] {
   const stateOf = new Map(changes.map(change => [change.path, change.state]))
   return files.map(f => ({
-    path: f.path, added: f.added, removed: f.removed,
-    ...(f.renamedFrom === null ? {} : { renamedFrom: f.renamedFrom }),
+    path: printable(f.path), added: f.added, removed: f.removed,
+    ...(f.renamedFrom === null ? {} : { renamedFrom: printable(f.renamedFrom) }),
     letter: f.renamedFrom !== null ? 'R' : f.isUntracked ? 'A' : LETTER_OF[stateOf.get(f.path) ?? 'modified'],
   }))
 }
@@ -51,5 +55,9 @@ export function trackFiles(rows: readonly FileRow[], baseline: Readonly<Record<s
   const entered = read
     .filter(f => !listed.has(f.path) && baseline[f.path] !== signatureOf(f))
     .map((f): FileRow => ({ path: f.path, letter: f.letter, added: f.added, removed: f.removed, changedAt: now, isInDiff: true }))
-  return [...entered, ...kept].sort((x, y) => y.changedAt - x.changedAt).slice(0, MAX_FILES)
+  const sorted = [...entered, ...kept].sort((x, y) => y.changedAt - x.changedAt)
+  // A row git still lists is never cut (the engine gives no list past 500 files): cut, it would enter again at the
+  // next read as if it had just changed.
+  const dropped = new Set(sorted.filter(row => !row.isInDiff).slice(MAX_FILES_NO_LONGER_LISTED))
+  return dropped.size === 0 ? sorted : sorted.filter(row => !dropped.has(row))
 }

@@ -2266,16 +2266,19 @@ const diffFile = (path: string, added: number, removed: number, more: { renamedF
   ({ path, added, removed, renamedFrom: more.renamedFrom ?? null, isBinary: false, isUntracked: more.isUntracked ?? false })
 const GIT_COPY = { vcs: 'git', root: '/home/me/loopscope', mainRoot: '/home/me/loopscope', revision: 'r1', branch: 'main', defaultBranch: null, remote: null }
 // The engine's git, answered by the test: `listed()` is what the diff holds now, a list or git's refusal.
-const fakeGit = (on: GitOn, listed: () => unknown, copy: () => unknown = () => GIT_COPY, beforeDiff?: () => Promise<void>) => {
-  const asked = { diffs: 0 }
-  on('vcs.detect', () => copy())
+const fakeGit = (on: GitOn, listed: () => unknown, copy: () => unknown = () => GIT_COPY, beforeDiff?: () => Promise<void>, status: () => unknown = () => ({ changes: [], unpublished: 0 })) => {
+  const asked = { detects: 0, diffs: 0 }
+  on('vcs.detect', () => {
+    asked.detects += 1
+    return copy()
+  })
   on('vcs.diff', async () => {
     asked.diffs += 1
     const now = listed()
     await beforeDiff?.()
     return Array.isArray(now) ? { base: 'HEAD', files: now } : now
   })
-  on('vcs.status', () => ({ changes: [], unpublished: 0 }))
+  on('vcs.status', () => status())
   return asked
 }
 // A read of git is never awaited by the hook that asks for it.
@@ -2352,7 +2355,7 @@ test('a -p run asks git nothing', { timeoutMs: 20_000 }, async ($, on) => {
   const asked = fakeGit(on as never, () => [diffFile('new.ts', 3, 1)])
   await startSession($, on, () => 'sA', false)
   await endBatch($)
-  expect(asked.diffs).toBe(0)
+  expect(asked).toEqual({ detects: 0, diffs: 0 })
 })
 
 test('with no repository git is not asked what changed; a list git refuses or fails to give keeps the rows', { timeoutMs: 20_000 }, async ($, on) => {
@@ -2371,9 +2374,10 @@ test('with no repository git is not asked what changed; a list git refuses or fa
   files = () => [diffFile('new.ts', 3, 1)]
   await endBatch($)
   expect(stateOf().files.rows.map(row => row.path)).toEqual(['new.ts'])
-  files = () => ({ unknown: 'too many files' })
+  files = () => ({ unknown: 'too many \u001b[31mfiles' })
   await endBatch($)
-  expect(stateOf().files).toMatchObject({ rows: [{ path: 'new.ts' }], unknown: 'too many files' })
+  // a control character would have the engine refuse the whole pane
+  expect(stateOf().files).toMatchObject({ rows: [{ path: 'new.ts' }], unknown: 'too many ?[31mfiles' })
   files = () => { throw new Error('the files are on another machine') }
   expect(await endBatch($)).toEqual({})
   files = () => [diffFile('new.ts', 3, 1)]
@@ -2403,14 +2407,15 @@ test("Files lists what changed with its letter and git's figures, as the state o
   await ui.unmount()
 })
 
-test('Files shows six files in a roomy pane, then how many more, and why git gave no list', async ($, on) => {
+test('Files shows up to six files in a roomy pane, then how many more, and why git gave no list', async ($, on) => {
   mock.clock(on)
   seed(on as never, { ...storedActivity([]), files: { rows: Array.from({ length: 8 }, (_, i) => fileRow(`src/file-${i}.ts`, 'M', 1, 0, 100 - i)), unknown: 'too many files' } })
   const ui = await $.ui.mount(pane())
   const lines = await linesOf(ui)
   expect(lines.find(line => line.includes('Files'))).toMatch(/ 8 files · \+8 ──$/)
-  expect(lines.filter(line => /^ +M src\/file-\d\.ts +\+1 +$/.test(line)).length).toBe(6)
-  expect(lines.some(line => /^ +… 2 more +$/.test(line))).toBe(true)
+  // the reason takes one of the six rows: the box is no taller for it
+  expect(lines.filter(line => /^ +M src\/file-\d\.ts +\+1 +$/.test(line)).length).toBe(5)
+  expect(lines.some(line => /^ +… 3 more +$/.test(line))).toBe(true)
   expect(lines.some(line => /^ +not read: too many files +$/.test(line))).toBe(true)
   await ui.unmount()
 })
@@ -2435,6 +2440,56 @@ test('a long path is cut from its start, and Files stays inside a narrow pane', 
     // the name's end is what a narrow row keeps: `…-file-name.ts` at 30 columns in a frame
     expect(await lineWith(ui, /file-name\.ts/, columns)).toMatch(/^ +M …[^ ]*file-name\.ts \+1\.2k −56 +$/)
     expect(await lineWith(ui, /not read: the repo/, columns)).toBeDefined()
+    expect((await linesOf(ui, columns)).length).toBeLessThanOrEqual(rows)
     await ui.unmount()
   }
+})
+
+test('in a pane too short for frames Files has two rows, the reason one of them', async ($, on) => {
+  mock.clock(on)
+  seed(on as never, { ...storedActivity([]), files: { rows: Array.from({ length: 8 }, (_, i) => fileRow(`src/file-${i}.ts`, 'M', 1, 0, 100 - i)), unknown: 'too many files' } })
+  const ui = await $.ui.mount(pane(30, 12))
+  const lines = await linesOf(ui, 30)
+  expect(lines.filter(line => /^ M src\/file-\d\.ts/.test(line)).length).toBe(1)
+  expect(lines.some(line => /^ … 7 more +$/.test(line))).toBe(true)
+  expect(lines.some(line => /^ not read: too many files +$/.test(line))).toBe(true)
+  expect(lines.length).toBeLessThanOrEqual(12)
+  await ui.unmount()
+})
+
+test('a file git still lists never falls out of the list, however many there are, and a control character in a name is not drawn', () => {
+  const file = (i: number): ChangedFile => ({ path: `f${String(i).padStart(3, '0')}.ts`, letter: 'M', added: 1, removed: 0 })
+  const many = Array.from({ length: 250 }, (_, i) => file(i))
+  const first = trackFiles([], {}, many, 10)
+  expect(first.length).toBe(250)
+  // the same diff read again: every row where it was, with the time it had
+  expect(trackFiles(first, {}, many, 20)).toEqual(first)
+  // a commit takes them all out of the diff: of the files git no longer lists, the latest 200 are kept
+  const committed = trackFiles(first, {}, [], 30)
+  expect(committed.length).toBe(200)
+  expect(committed.every(row => !row.isInDiff)).toBe(true)
+  expect(changedFilesOf([diffFile('evil\u001b[31m\nname\u009b.ts', 1, 0, { renamedFrom: 'old\u0007.ts' })])[0]).toMatchObject({ path: 'evil?[31m?name?.ts', renamedFrom: 'old?.ts' })
+})
+
+test("a file's letter comes from git's status; with the status refused or failing the list is still read", { timeoutMs: 20_000 }, async ($, on) => {
+  mock.clock(on, { now: NOW_PEERS })
+  memoryStore(on as never, {})
+  const stateOf = watchState(on as never)
+  on('classic.PostToolBatch', () => ({}))
+  let files: unknown[] = []
+  let status: () => unknown = () => ({ changes: [{ path: 'gone.ts', state: 'deleted' }, { path: 'staged.ts', state: 'added' }], unpublished: 0 })
+  fakeGit(on as never, () => files, undefined, undefined, () => status())
+  await startSession($, on, () => 'sA')
+  await settle()
+  files = [diffFile('gone.ts', 0, 4), diffFile('staged.ts', 2, 0), diffFile('new.ts', 0, 0, { isUntracked: true })]
+  await endBatch($)
+  expect(stateOf().files.rows.map(row => `${row.letter} ${row.path}`)).toEqual(['D gone.ts', 'A staged.ts', 'A new.ts'])
+  status = () => ({ unknown: 'a managed rule keeps git status from running' })
+  files = [...files, diffFile('more.ts', 1, 0)]
+  await endBatch($)
+  expect(stateOf().files.rows.map(row => row.path)).toContain('more.ts')
+  status = () => { throw new Error('no status') }
+  files = [...files, diffFile('last.ts', 1, 0)]
+  await endBatch($)
+  expect(stateOf().files.rows.map(row => row.path)).toContain('last.ts')
 })
