@@ -132,3 +132,13 @@ In a scratch repository with seven files changed beforehand: no Files box at the
 file changed beforehand, a new file by redirection, an `rm`) → `3 files · +3 −3`: `D sub/inner.txt −1`, `M tracked.txt
 +3 −2`, `A shell-made.txt`; none of the other files changed beforehand. `.git/index` kept its time across the reads.
 After a commit of two of them, their rows stayed, dim. After `/clear` the box was gone.
+
+Second run, on the review fixes (same setup):
+
+- **The list moves inside a turn.** Two calls in separate steps, `touch mid-turn-3.txt` then a checksum that ran for
+  ten seconds: the file was listed 3 s into the turn, while the turn ended at 17 s. `classic.PostToolBatch` reaches
+  the mod in a real session.
+- **The snapshot is taken anew at a `/clear`.** After the clear, a line appended to a tracked file from another shell,
+  then one `echo hi` call: `1 file · +1`, `M tracked.txt +1`, and none of the three files made before the clear. The
+  read asked from `session.end` was not cut off; it also shows a change made outside Claude being listed.
+- Not drawn live: the `not read:` row, more files than the box's rows, a control character in a name.
