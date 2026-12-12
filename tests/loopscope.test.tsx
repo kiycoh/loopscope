@@ -598,14 +598,14 @@ test('a loop repeating one identical call is flagged, a command that sleeps to p
 })
 
 const storedActivity = (tools: unknown[], turns: unknown[] = []) => ({
-  turn: turns.length, billing: 'unknown', notified: [], reqCounts: {}, live: [], steps: [], agents: [], loops: [], rateLimits: [], compactions: [], hooks: [], turns,
+  turn: turns.length, billing: 'unknown', notified: [], reqCounts: {}, live: [], steps: [], agents: [], loops: [], rateLimits: [], compactions: [], hooks: [], files: { rows: [] }, turns,
   main: { requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, tools: 3, toolErrors: 0, lastPromptTokens: 0, lastOutputTokens: 0, thinkMs: 0, writeMs: 0, toolsMs: 0 },
   tools, stations: { shell: tools.length }, outcomes: { ok: 0, err: 0, deny: 0 },
   friction: { waitedOnPersonMs: 24_000, ranMs: 6000, approvals: { 'Bash(npm test:*)': 3, 'Bash(ls)': 1 } },
 })
 type SeedOn = (event: 'state.get', hook: (_: unknown, e: { key: string }, next: (e: unknown) => unknown) => unknown) => void
 const seed = (on: SeedOn, stored: unknown) =>
-  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-12', value: stored }, version: 1 } } : next(e)))
+  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-13', value: stored }, version: 1 } } : next(e)))
 
 test("permission counts are the session's, past the calls kept", async ($, on) => {
   mock.clock(on)
@@ -2259,4 +2259,125 @@ test('pure helpers: a read gives each file its letter, and a file enters the lis
   // a row whose figures move comes first; a file renamed after it was listed is listed once, under its new name
   const third = trackFiles(second, baseline, [file('new.ts', 0, 0, 'A'), { ...file('moved.ts', 2, 0, 'R'), renamedFrom: 'later.ts' }, file('again.ts', 4, 1)], 30)
   expect(third.map(r => `${r.letter} ${r.path} ${r.changedAt} ${r.isInDiff}`)).toEqual(['R moved.ts 30 true', 'M again.ts 30 true', 'A new.ts 10 true'])
+})
+
+type GitOn = (event: string, hook: (_: unknown, e: unknown) => unknown) => void
+const diffFile = (path: string, added: number, removed: number, more: { renamedFrom?: string; isUntracked?: boolean } = {}) =>
+  ({ path, added, removed, renamedFrom: more.renamedFrom ?? null, isBinary: false, isUntracked: more.isUntracked ?? false })
+const GIT_COPY = { vcs: 'git', root: '/home/me/loopscope', mainRoot: '/home/me/loopscope', revision: 'r1', branch: 'main', defaultBranch: null, remote: null }
+// The engine's git, answered by the test: `listed()` is what the diff holds now, a list or git's refusal.
+const fakeGit = (on: GitOn, listed: () => unknown, copy: () => unknown = () => GIT_COPY, beforeDiff?: () => Promise<void>) => {
+  const asked = { diffs: 0 }
+  on('vcs.detect', () => copy())
+  on('vcs.diff', async () => {
+    asked.diffs += 1
+    const now = listed()
+    await beforeDiff?.()
+    return Array.isArray(now) ? { base: 'HEAD', files: now } : now
+  })
+  on('vcs.status', () => ({ changes: [], unpublished: 0 }))
+  return asked
+}
+// A read of git is never awaited by the hook that asks for it.
+const settle = () => new Promise<void>(resolve => setTimeout(() => resolve(), 30))
+const endBatch = async ($: { classic: { PostToolBatch: (e: never) => Promise<unknown> } }) => {
+  const answered = await $.classic.PostToolBatch({ tool_calls: [] } as never)
+  await settle()
+  return answered
+}
+
+test('files changed since the session began are kept, what was changed before is not, and a commit keeps the row', { timeoutMs: 20_000 }, async ($, on) => {
+  mock.clock(on, { now: NOW_PEERS })
+  memoryStore(on as never, {})
+  const stateOf = watchState(on as never)
+  on('classic.PostToolBatch', () => ({}))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: 'ok' }))
+  let files = [diffFile('old.ts', 5, 2)]
+  fakeGit(on as never, () => files)
+  await startSession($, on, () => 'sA')
+  await settle()
+  expect(stateOf().files.rows).toEqual([])
+  files = [diffFile('old.ts', 5, 2), diffFile('new.ts', 3, 1)]
+  await endBatch($)
+  const listed = { path: 'new.ts', letter: 'M', added: 3, removed: 1, changedAt: NOW_PEERS, isInDiff: true }
+  expect(stateOf().files.rows).toEqual([listed])
+  // a commit: git lists nothing, the row stays with the figures it had
+  files = []
+  await endBatch($)
+  expect(stateOf().files.rows).toEqual([{ ...listed, isInDiff: false }])
+  // a turn's end reads too: what changed while the answer was written
+  files = [diffFile('late.ts', 1, 0)]
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await $.turn.complete({ turnId: 't1', answer: 'ok', durationMs: 1, reason: 'answer' } as never)
+  await settle()
+  expect(stateOf().files.rows.map(row => row.path)).toEqual(['late.ts', 'new.ts'])
+})
+
+test('a /clear takes the snapshot anew, even with a read of git under way', { timeoutMs: 20_000 }, async ($, on) => {
+  mock.clock(on, { now: NOW_PEERS })
+  memoryStore(on as never, {})
+  const stateOf = watchState(on as never)
+  on('classic.PostToolBatch', () => ({}))
+  on('session.end', () => ({ sessionId: 'sA' }))
+  let files = [diffFile('old.ts', 5, 2)]
+  let held: Promise<void> | undefined
+  fakeGit(on as never, () => files, undefined, async () => { await held })
+  await startSession($, on, () => 'sA')
+  await settle()
+  files = [diffFile('old.ts', 5, 2), diffFile('new.ts', 3, 1)]
+  await endBatch($)
+  expect(stateOf().files.rows.map(row => row.path)).toEqual(['new.ts'])
+  // a read that began before the clear answers after it: what it found changed before the clear too
+  let release = () => {}
+  held = new Promise<void>(resolve => { release = () => resolve() })
+  files = [diffFile('old.ts', 5, 2), diffFile('new.ts', 3, 1), diffFile('before-the-clear.ts', 1, 0)]
+  await $.classic.PostToolBatch({ tool_calls: [] } as never)
+  await $.session.end({ reason: 'clear', sessionId: 'sA', resume: { id: 'sA' } } as never)
+  release()
+  held = undefined
+  await settle()
+  expect(stateOf().files.rows).toEqual([])
+  await endBatch($)
+  expect(stateOf().files.rows).toEqual([])
+  files = [...files, diffFile('after-the-clear.ts', 2, 0)]
+  await endBatch($)
+  expect(stateOf().files.rows.map(row => row.path)).toEqual(['after-the-clear.ts'])
+})
+
+test('a -p run asks git nothing', { timeoutMs: 20_000 }, async ($, on) => {
+  mock.clock(on, { now: NOW_PEERS })
+  memoryStore(on as never, {})
+  on('classic.PostToolBatch', () => ({}))
+  const asked = fakeGit(on as never, () => [diffFile('new.ts', 3, 1)])
+  await startSession($, on, () => 'sA', false)
+  await endBatch($)
+  expect(asked.diffs).toBe(0)
+})
+
+test('with no repository git is not asked what changed; a list git refuses or fails to give keeps the rows', { timeoutMs: 20_000 }, async ($, on) => {
+  mock.clock(on, { now: NOW_PEERS })
+  memoryStore(on as never, {})
+  const stateOf = watchState(on as never)
+  on('classic.PostToolBatch', () => ({}))
+  let copy: unknown = null
+  let files: () => unknown = () => []
+  const asked = fakeGit(on as never, () => files(), () => copy)
+  await startSession($, on, () => 'sA')
+  await endBatch($)
+  expect(asked.diffs).toBe(0)
+  copy = GIT_COPY
+  await endBatch($)
+  files = () => [diffFile('new.ts', 3, 1)]
+  await endBatch($)
+  expect(stateOf().files.rows.map(row => row.path)).toEqual(['new.ts'])
+  files = () => ({ unknown: 'too many files' })
+  await endBatch($)
+  expect(stateOf().files).toMatchObject({ rows: [{ path: 'new.ts' }], unknown: 'too many files' })
+  files = () => { throw new Error('the files are on another machine') }
+  expect(await endBatch($)).toEqual({})
+  files = () => [diffFile('new.ts', 3, 1)]
+  await endBatch($)
+  expect(stateOf().files.unknown).toBeUndefined()
+  expect(stateOf().files.rows.map(row => row.path)).toEqual(['new.ts'])
 })

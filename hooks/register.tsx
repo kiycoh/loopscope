@@ -5,6 +5,7 @@ import type {
   Activity, AgentRow, Billing, CacheState, Compaction, ContextState, Friction, HookCost, LiveStep, LoopTotals, Permission, Phase,
   StepRow, ToolRow, Totals, TurnRow,
 } from '../types'
+import { changedFilesOf, signaturesOf, trackFiles } from './files'
 import { byUrgency, deleteKeys, isActive, keysToDelete, PEER_PREFIX, projectOf, readRows, stateKind, type PeerRow } from './sessions'
 
 const PANE = 'loopscope'
@@ -63,10 +64,10 @@ const NO_TOTALS: Totals = {
 const NO_FRICTION: Friction = { waitedOnPersonMs: 0, ranMs: 0, approvals: {} }
 const EMPTY: Activity = {
   turn: 0, billing: 'unknown', notified: [], reqCounts: {}, live: [], steps: [], tools: [], stations: {}, outcomes: { ok: 0, err: 0, deny: 0 }, agents: [], main: NO_TOTALS, loops: [], rateLimits: [], friction: NO_FRICTION,
-  compactions: [], hooks: [], turns: [],
+  compactions: [], hooks: [], files: { rows: [] }, turns: [],
 }
 // Change the tag when Activity's fields change: an old stored value is declined.
-const activity = atom({ plugin: 'loopscope', key: 'activity' } as const, EMPTY, { shape: 'activity-12' })
+const activity = atom({ plugin: 'loopscope', key: 'activity' } as const, EMPTY, { shape: 'activity-13' })
 const tick = atom({ plugin: 'loopscope', key: 'tick' } as const, 0)
 const peers = atom({ plugin: 'loopscope', key: 'peers' } as const, [] as PeerRow[])
 const expanded = atom({ plugin: 'loopscope', key: 'expanded' } as const, '')
@@ -597,6 +598,8 @@ async function watchHooks<R>($: EngineInterface, e: ClassicEvent, next: (e: neve
       await notifyNew($)
       startedAt = await $.clock.now()
     }
+    // A batch of calls is back: what they wrote is on disk. Not awaited: the loop's next request waits for this hook.
+    if (e.hook_event_name === 'PostToolBatch') void quiet(readFiles($))
     // An interrupt ends the main conversation's turn: who did it, and why, mark the turn.
     if (e.hook_event_name === 'Interrupt') {
       const stoppedBy = e.source as TurnRow['stoppedBy']
@@ -1786,22 +1789,27 @@ function sessionsSection(v: View): Section | undefined {
 // This session's part in the store, for an interactive session only: undefined for a -p run or an SDK script, and
 // once the session ends.
 let sharing: { project: string; lastKey?: string; label?: string; since: number } | undefined
-let beating: Promise<void> | undefined
-let isBeatAsked = false
 
-/** One beat at a time: one asked while another runs follows it, so the newest state is the last written. */
-function beat($: EngineInterface): Promise<void> {
-  if (beating !== undefined) {
-    isBeatAsked = true
-    return beating
+type Run = { running?: Promise<void>; isAsked: boolean }
+
+/** One run of `work` at a time: one asked while another runs follows it, so the newest state is the last written. */
+function oneAtATime(run: Run, work: () => Promise<void>): Promise<void> {
+  if (run.running !== undefined) {
+    run.isAsked = true
+    return run.running
   }
-  beating = (async () => {
+  run.running = (async () => {
     do {
-      isBeatAsked = false
-      await quiet(beatOnce($))
-    } while (isBeatAsked)
-  })().finally(() => { beating = undefined })
-  return beating
+      run.isAsked = false
+      await quiet(work())
+    } while (run.isAsked)
+  })().finally(() => { run.running = undefined })
+  return run.running
+}
+
+const beatRun: Run = { isAsked: false }
+function beat($: EngineInterface): Promise<void> {
+  return oneAtATime(beatRun, () => beatOnce($))
 }
 
 /** Write this session's row, and read the others' into `peers`. */
@@ -1827,6 +1835,45 @@ async function beatOnce($: EngineInterface): Promise<void> {
   const others = byUrgency(Object.entries(await readRows($)).filter(([k, r]) => k !== key && isActive(r, now)).map(([, r]) => r))
   // Written while any other runs, so its time on the pane moves with the beat.
   if (others.length > 0 || (await read($, peers)).length > 0) await update($, peers, () => others)
+}
+
+// The interactive session's folder while it runs: where git is asked what changed. Undefined for a -p run or an SDK
+// script, and once the session ends.
+let repoFolder: string | undefined
+// What git listed when the conversation began, by path: a file enters Files once it differs from it. Kept here, not
+// in the state: a reload or a new process takes it anew, and the rows already listed stay.
+let filesBaseline: Record<string, string> | undefined
+
+const filesRun: Run = { isAsked: false }
+function readFiles($: EngineInterface): Promise<void> {
+  return oneAtATime(filesRun, () => readFilesOnce($))
+}
+
+/** Ask git what changed in the session's folder, and keep the files that changed since the conversation began. */
+async function readFilesOnce($: EngineInterface): Promise<void> {
+  const folder = repoFolder
+  if (folder === undefined) return
+  const copy = await $.vcs.detect({ path: folder })
+  if (copy === null) return
+  const [diff, status, now] = await Promise.all([
+    $.vcs.diff({ path: folder, vcs: copy.vcs, base: 'head', isStatOnly: true }),
+    // The letters alone come from the status: without it the diff's own word stands (changedFilesOf).
+    $.vcs.status({ path: folder }).catch(() => undefined),
+    $.clock.now(),
+  ])
+  if (diff.files === undefined) {
+    // No git here and no hook that answers for the system there is: nothing to say.
+    const reason = diff.unknown
+    if (reason !== null) await update($, activity, a => ({ ...a, files: { ...a.files, unknown: reason } }))
+    return
+  }
+  const read = changedFilesOf(diff.files, status?.changes)
+  // The snapshot is read as the rows are written: a /clear drops it first, so a read that began before the clear
+  // and lands after it becomes the new snapshot and lists nothing.
+  await update($, activity, a => {
+    const baseline = (filesBaseline ??= signaturesOf(read))
+    return { ...a, files: { rows: trackFiles(a.files.rows, baseline, read, now) } }
+  })
 }
 
 /** The footer's instruments: model, ctx, the windows each with its reset, spend, cache, the main thread's time, then a stuck loop. */
@@ -1881,9 +1928,17 @@ export const register: Register = (on, options) => {
   on('session.end', async ($, e, next) => {
     const wasSharing = sharing !== undefined
     // No beat may write the row back once it is gone; a /clear or a resume goes on sharing under its new id.
-    if (e.reason !== 'clear' && e.reason !== 'resume') sharing = undefined
+    if (e.reason !== 'clear' && e.reason !== 'resume') {
+      sharing = undefined
+      repoFolder = undefined
+    }
     const answered = await next(e)
-    if (e.reason === 'clear' || e.reason === 'resume') await quiet(update($, activity, () => EMPTY))
+    if (e.reason === 'clear' || e.reason === 'resume') {
+      // Dropped before the pane starts over: what changed before the clear is not the new conversation's.
+      filesBaseline = undefined
+      await quiet(update($, activity, () => EMPTY))
+      void quiet(readFiles($))
+    }
     // The last session to end clears the store; with another active, only its own row goes.
     if (wasSharing) {
       await quiet((async () => {
@@ -1901,6 +1956,8 @@ export const register: Register = (on, options) => {
     await $.command.register({ name: 'loopscope', description: 'Open the loopscope pane: the agent loop, request by request' })
     void $.ui.open({ id: PANE, title: 'loopscope' })
     sharing = undefined
+    repoFolder = e.isInteractive ? e.cwd : undefined
+    void quiet(readFiles($))
     if (e.isInteractive) {
       const now = await $.clock.now()
       sharing = { project: projectOf(e.cwd), since: now }
@@ -1968,7 +2025,10 @@ export const register: Register = (on, options) => {
       if (e.agentId !== undefined) return closed
       return withTurn(closed, closed.turn, t => ({ ...t, durationMs: now - t.startedAt, end: e.reason }))
     }))
-    if (e.agentId === undefined) void quiet(refreshAgents($))
+    if (e.agentId === undefined) {
+      void quiet(refreshAgents($))
+      void quiet(readFiles($))
+    }
     return next(e)
   }).catch(($, e, next) => next(e))
 
