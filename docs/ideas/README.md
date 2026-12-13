@@ -14,6 +14,8 @@ leaves this list.
   animated; the one-row form was chosen in 0.5 and the station rows in 0.6.
 - **Sessions, more than state:** another session's spend, its context fill, or opening its transcript. 0.7 shows state
   only, as the owner asked.
+- **Sessions, the names Claude Code makes up:** they are in `~/.claude/sessions/<pid>.json`, an internal file with no
+  documented form; reading it would name every session and show a `/rename` at once.
 - **Files, more than the list:** who changed each file (the session's own Edit and Write calls as a second source,
   which would also cover files outside the repository), a press that opens the patch or the call that wrote it.
 
@@ -21,3 +23,4 @@ leaves this list.
 
 - Other sessions in the pane → [0.7](../superpowers/specs/2026-12-11-loopscope-0.7-design.md).
 - A Files box → [0.8](../superpowers/specs/2026-12-12-loopscope-files-design.md).
+- Sessions by folder → [0.8](../superpowers/specs/2026-12-13-loopscope-sessions-by-folder-design.md).

@@ -7,7 +7,8 @@ decision that replaces another says so and the old one is struck through.
 Specs: [0.2](loopscope-0.2-design.md) · [0.4](superpowers/specs/2026-12-09-loopscope-0.4-design.md) ·
 [0.5](superpowers/specs/2026-12-09-loopscope-think-write-time-design.md) ·
 [0.7](superpowers/specs/2026-12-11-loopscope-0.7-design.md) ·
-[0.8](superpowers/specs/2026-12-12-loopscope-files-design.md). 0.6 has no spec: its decisions come from the owner's
+[0.8](superpowers/specs/2026-12-12-loopscope-files-design.md) ·
+[0.8, Sessions by folder](superpowers/specs/2026-12-13-loopscope-sessions-by-folder-design.md). 0.6 has no spec: its decisions come from the owner's
 review of a mockup (2026-12-10) and are recorded here.
 
 ## Whole product
@@ -39,7 +40,12 @@ hooks), anomalies indented under their station.
 
 ## Sessions (0.7)
 
-The other interactive sessions on this machine, their state, the ones waiting on you first.
+The other interactive sessions on this machine by folder, their state, the ones waiting on you first.
+- One row per folder; a press lists its sessions by the name you gave them. (0.8)
+  ~~One row per session with its folder's name, not pressable (0.7).~~
+- The folder's row says what its most pressing session does; order: waiting on you, stuck, at work, idle; a session
+  with no name shows its last turn's title. (0.8, the builder's calls, for the owner to confirm)
+  ~~At work and idle alike (0.7).~~
 - In the pane, not in Claude Code's agent list; subagents stay on their own rows. (0.7)
 - Shared through `$.store`, one key per session, active = beat within 30 s. (0.7)
 - Store cleared before the last active session closes, or at a start with no other active. (0.7)
@@ -63,7 +69,8 @@ added and removed.
 
 ## Permissions
 
-- Grouped by outcome over every call: waiting, refused, failed, ok; each group opens. (0.7)
+- Grouped by outcome over every call, each group opens (0.7): ok, failed, refused, waiting. (0.8)
+  ~~Waiting, refused, failed, ok (0.7).~~
   ~~Only calls that were decided, the latest four (0.4).~~
 - Who decided each: `your rule`, `auto`, `hook`, `you`, `host`. Suggests an allow rule after 3 approvals; never writes
   settings. (0.4)

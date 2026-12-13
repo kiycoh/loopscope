@@ -495,15 +495,15 @@ test('permissions group every call by outcome, each group listing its calls with
   // an ask with nobody to answer it, as in a test, is refused: no event says so, the turn's end does
   await $.tool.call({ tool: 'Bash', command: 'rm -rf build', tool_use_id: 'tu-rm' } as never)
   const open = await $.ui.mount(pane())
-  // a call still waiting on its answer is in its own group, first
+  // a call still waiting on its answer is in its own group, last
   const groupsOf = async (ui: Mounted) => (await linesOf(ui)).filter(line => /^ [⟳⊘✗✓] [a-z]+ \(\d+\)/.test(line)).map(line => line.trimEnd())
-  expect(await groupsOf(open)).toEqual([' ⟳ waiting (1)', ' ⊘ refused (1)', ' ✓ ok (2)'])
+  expect(await groupsOf(open)).toEqual([' ✓ ok (2)', ' ⊘ refused (1)', ' ⟳ waiting (1)'])
   await open.unmount()
   await $.turn.complete({ turnId: 't6', answer: 'done', durationMs: 1, reason: 'answer' } as never)
 
   const ui = await $.ui.mount(pane())
   expect(await lineWith(ui, /^╭─ Permissions/)).toMatch(/ 1 asked · 2 refused ──$/)
-  expect(await groupsOf(ui)).toEqual([' ⊘ refused (2)', ' ✓ ok (2)'])
+  expect(await groupsOf(ui)).toEqual([' ✓ ok (2)', ' ⊘ refused (2)'])
   const items = async () => (await linesOf(ui)).filter(line => /^ {5}[⊘✓✗] |^ {7}└ /.test(line)).map(line => line.trimEnd())
   // a group opens to its calls, newest first, each naming who decided, the rule or the reason beneath
   await ui.press({ key: 'perm/deny' })
@@ -612,7 +612,7 @@ test("permission counts are the session's, past the calls kept", async ($, on) =
   seed(on as never, { ...storedActivity([0, 1, 2].map(i => ({ id: `t${i}`, tool: 'Bash', summary: 'npm test', callHash: `h${i}`, turn: 0, startedAt: 0, status: 'ok', durationMs: 10 }))), outcomes: { ok: 130, err: 4, deny: 2 } })
   const ui = await $.ui.mount(pane())
   const groups = (await linesOf(ui)).filter(line => /^ [⟳⊘✗✓] [a-z]+ \(\d+\)/.test(line)).map(line => line.trimEnd())
-  expect(groups).toEqual([' ⊘ refused (2)', ' ✗ failed (4)', ' ✓ ok (130)'])
+  expect(groups).toEqual([' ✓ ok (130)', ' ✗ failed (4)', ' ⊘ refused (2)'])
   // the header counts as the groups do, past the calls kept
   expect(await lineWith(ui, /^╭─ Permissions/)).toMatch(/ 2 refused ──$/)
   await ui.press({ key: 'perm/ok' })
@@ -2001,6 +2001,8 @@ test('session rows: stale after 30 s, cleared when no other is active, the waiti
   const alone = { 'session:me': row('me', NOW), 'session:old': row('old', NOW - 60_000) }
   expect(keysToDelete(alone, 'session:me', NOW, true).sort()).toEqual(['session:me', 'session:old'])
   expect(keysToDelete(alone, 'session:me', NOW, false).sort()).toEqual(['session:me', 'session:old'])
+  // a working session before an idle one, however long idle: a folder's row speaks for its first
+  expect(byUrgency([row('i', 0, 'IDLE', 1), row('c', 0, 'CALLING', 5)]).map(r => r.sessionId)).toEqual(['c', 'i'])
   expect(byUrgency([row('i', 0, 'IDLE', 1), row('s', 0, 'STUCK ×3', 5), row('w2', 0, 'WAITING ON YOU', 9), row('w1', 0, 'WAITING ON YOU', 2)]).map(r => r.sessionId))
     .toEqual(['w1', 'w2', 's', 'i'])
 })
@@ -2047,12 +2049,93 @@ test('another session waiting on you is listed first; a stale one is neither sho
   const ui = await $.ui.mount(pane())
   const lines = await linesOf(ui)
   expect(lines.find(line => line.includes('Sessions'))).toMatch(/^╭─ Sessions ─+ 2 active ──$/)
-  const nexus = lines.findIndex(line => /^ +nexus +WAITING ON YOU · permission prompt +2m5s/.test(line))
-  const docs = lines.findIndex(line => /^ +docs +AGENTS ×2 /.test(line))
+  const nexus = lines.findIndex(line => /^ +nexus \(1\) +WAITING ON YOU · permission prompt +2m5s/.test(line))
+  const docs = lines.findIndex(line => /^ +docs \(1\) +AGENTS ×2 /.test(line))
   expect(nexus).toBeGreaterThan(-1)
   expect(docs).toBeGreaterThan(nexus)
   expect(lines.some(line => /^ +api /.test(line))).toBe(false)
   await ui.unmount()
+})
+
+// Four sessions the person named, in one folder, as the owner runs them.
+const NAMED_AGENTS = {
+  'session:s1': peer('s1', 'orders-agent-public', 'IDLE', NOW_PEERS + 4000, { name: 'orders-research-agent', title: '[cross session message]', since: NOW_PEERS - 9_000_000 }),
+  'session:s2': peer('s2', 'orders-agent-public', 'CALLING ×2', NOW_PEERS + 4000, { name: 'orders-coordinator', title: '[cross session message]' }),
+  'session:s3': peer('s3', 'orders-agent-public', 'WAITING ON YOU', NOW_PEERS + 4000, { name: 'orders-knowledge-tester-agent', title: 'run the probe', waitingFor: 'permission prompt', since: NOW_PEERS - 600_000 }),
+  'session:s4': peer('s4', 'orders-agent-public', 'IDLE', NOW_PEERS + 4000, { title: 'a session nobody named' }),
+  'session:s5': peer('s5', 'docs', 'IDLE', NOW_PEERS + 4000, { name: 'docs-writer' }),
+}
+
+test('sessions are listed by folder, the folder speaking for its most pressing one; a press shows each by its name', { timeoutMs: 20_000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: NOW_PEERS })
+  memoryStore(on as never, NAMED_AGENTS)
+  await startSession($, on, () => 'sA')
+  await clock.advance(5000)
+  const ui = await $.ui.mount(pane())
+  const box = async () => {
+    const lines = await linesOf(ui)
+    const from = lines.findIndex(line => line.startsWith('╭─ Sessions'))
+    return lines.slice(from + 1, lines.findIndex((line, i) => i > from && line.startsWith('╰'))).map(line => line.trimEnd())
+  }
+  expect(await box()).toEqual([
+    /^ orders-agent-public \(4\) +WAITING ON YOU · .*… 10m5s$/,
+    /^ {5}orders-knowledge-tester-agent$/,
+    /^ docs \(1\) {17}IDLE +1\.0s$/,
+  ].map(pattern => expect.stringMatching(pattern)))
+
+  await ui.press({ key: 'peers/orders-agent-public' })
+  expect(await box()).toEqual([
+    /^ orders-agent-public \(4\) +WAITING ON YOU · .*… 10m5s$/,
+    // the whole name, at the 60 columns of a docked pane
+    /^ {6}orders-knowledge-tester-agent {2}WAITING ON YOU.* 10m5s$/,
+    /^ {8}└ run the probe$/,
+    /^ {6}orders-coordinator +CALLING ×2 +1\.0s$/,
+    /^ {6}orders-research-agent +IDLE +2h30m$/,
+    // with no name of its own, its last turn's title
+    /^ {6}a session nobody named +IDLE +1\.0s$/,
+    /^ docs \(1\) +IDLE +1\.0s$/,
+  ].map(pattern => expect.stringMatching(pattern)))
+
+  await ui.press({ key: 'peers/orders-agent-public' })
+  expect((await box()).length).toBe(3)
+  await ui.unmount()
+})
+
+test('opening a folder of sessions keeps the layout it was pressed in, inside the pane', { timeoutMs: 20_000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: NOW_PEERS })
+  memoryStore(on as never, Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`session:p${i}`, peer(`p${i}`, 'api', 'IDLE', NOW_PEERS + 4000, { name: `worker-${i}` })])))
+  await startSession($, on, () => 'sA')
+  await clock.advance(5000)
+  for (const [width, height, listed] of [[60, 40, 12], [60, 14, 6], [30, 14, 6], [60, 10, 4]] as const) {
+    const ui = await $.ui.mount(pane(width, height))
+    const isFramed = (await linesOf(ui, width)).some(line => line.startsWith('╭─ Sessions'))
+    await ui.press({ key: 'peers/api' })
+    const lines = await linesOf(ui, width)
+    expect(lines.some(line => line.startsWith('╭─ Sessions'))).toBe(isFramed)
+    // as many as fit, and how many do not
+    expect(lines.filter(line => line.includes('worker-')).length).toBe(listed)
+    expect(lines.some(line => line.includes(`… ${12 - listed} more`))).toBe(listed < 12)
+    expect(lines.length).toBeLessThanOrEqual(height)
+    await ui.press({ key: 'peers/api' })
+    await ui.unmount()
+  }
+})
+
+test("a session's row carries the name the person gave it, as the last start or prompt said it", { timeoutMs: 20_000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: NOW_PEERS })
+  const store = memoryStore(on as never, {})
+  on('classic.SessionStart', () => ({}))
+  on('classic.UserPromptSubmit', () => ({}))
+  await startSession($, on, () => 'sA')
+  const nameAfter = async (said: Promise<unknown>) => {
+    await said
+    await clock.advance(5000)
+    return (store.get('session:sA') as PeerRow).name
+  }
+  expect(await nameAfter($.classic.SessionStart({ source: 'resume', session_title: 'orders-coordinator' } as never))).toBe('orders-coordinator')
+  expect(await nameAfter($.classic.UserPromptSubmit({ prompt: 'go', session_title: 'renamed\u001b' } as never))).toBe('renamed?')
+  // resumed into a session with no name: the one before does not stay
+  expect(await nameAfter($.classic.SessionStart({ source: 'resume' } as never))).toBeUndefined()
 })
 
 test('the last session to start alone clears the store', { timeoutMs: 20_000 }, async ($, on) => {
@@ -2194,7 +2277,7 @@ test('a malformed row in the store does not hide the other sessions', { timeoutM
   await startSession($, on, () => 'sA')
   await clock.advance(5000)
   const ui = await $.ui.mount(pane())
-  expect(await lineWith(ui, /^ +nexus +IDLE/)).toBeDefined()
+  expect(await lineWith(ui, /^ +nexus \(1\) +IDLE/)).toBeDefined()
   await ui.unmount()
 })
 
@@ -2206,7 +2289,7 @@ test('while its own writes fail a session still reads the others, and drops them
   await clock.advance(5000)
   expect(kept.has('session:sA')).toBe(false)
   const ui = await $.ui.mount(pane())
-  expect(await lineWith(ui, /^ +nexus +IDLE/)).toBeDefined()
+  expect(await lineWith(ui, /^ +nexus \(1\) +IDLE/)).toBeDefined()
   await ui.unmount()
   // reads fail too, and sB stops beating: its row goes stale and leaves the pane
   canRead = false

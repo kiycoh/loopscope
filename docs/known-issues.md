@@ -29,7 +29,6 @@ From the owner's notes of 2026-12-09; the code has changed since (0.5, 0.6), so 
 - `rateLimits` with an API key (billing read as `api` from the types alone).
 - `classic.Interrupt` on a rewind or a denied permission (only Esc seen).
 - A desktop notification (tmux shows none).
-- A press on a pane row from tmux (no pane focus).
 - The footer's row count when its boxes wrap on a narrow terminal (`shortcut:` in `register.tsx`).
 
 - Files (0.8): a repository past 500 changed files (the `not read:` row was drawn in tests only); a folder with no
@@ -57,11 +56,13 @@ From the owner's notes of 2026-12-09; the code has changed since (0.5, 0.6), so 
 - A read writes the state even when nothing changed; what a settings hook on `PostToolBatch` writes is seen at the
   next read.
 - A control character in a file's name or in git's reason is drawn as `?`.
+- Sessions: a session Claude Code named itself shows its last turn's title, not that name; a `/rename` reaches the
+  others at that session's next prompt; after the mod is reloaded in place a name is unknown until the next prompt.
+- Sessions: two folders of one name at different paths are one row, and sessions in a worktree are under its folder.
 
 ## Accepted limits (0.7)
 
 - Without frames (a pane under ~20 rows, or one too full for them) Permissions leaves out the `ok` group, so an open call keeps its rows.
-- A Sessions row cuts or pads a folder name by characters: a name with wide characters shifts its row (`shortcut:` in `register.tsx`).
 - Another session's new STUCK reaches this pane at its next beat, up to 5 s late; a wait reaches it at once.
 - One session resumed in two terminals at once: both write one key and overwrite each other.
 - Sessions on another machine, in the cloud or under Remote Control are not seen: the store is local.

@@ -312,6 +312,8 @@ export type Activity = {
 /** One running session's row in the plugin's store, shared by every session on this machine. */
 export type PeerRow = {
   sessionId: string
+  /** The name the person gave it (`/rename`, `--name`); absent for one Claude Code named itself, or a row written before 0.8. */
+  name?: string
   /** The last part of the folder the session runs in. */
   project: string
   /** The running or last turn's title. */

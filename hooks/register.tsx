@@ -564,6 +564,7 @@ type ClassicEvent = {
   error?: unknown
   reason?: string
   source?: string
+  session_title?: string
 }
 
 const sizeOf = (value: unknown) => (typeof value === 'string' ? value : JSON.stringify(value) ?? '').length
@@ -586,6 +587,9 @@ async function watchHooks<R>($: EngineInterface, e: ClassicEvent, next: (e: neve
   try {
     const now = await $.clock.now()
     startedAt = now
+    if (BEFORE_TURN.has(e.hook_event_name) && e.agent_id === undefined) {
+      sessionName = e.session_title === undefined ? undefined : printable(e.session_title)
+    }
     const end = toolEndOf(e)
     const id = e.tool_use_id
     if (end !== undefined && id !== undefined) {
@@ -1510,10 +1514,10 @@ function permissionsSection(v: View, isStuckOrWaiting: boolean, itemRoom = Infin
   const waiting = openAsks(a)
   // The waiting are counted live; the rest by the session's counters, past the calls kept.
   const groups = [
-    { key: 'waiting', name: 'waiting', status: 'run', count: waiting.length, calls: waiting },
-    { key: 'deny', name: 'refused', status: 'deny', count: a.outcomes.deny, calls: kept('deny') },
-    { key: 'err', name: 'failed', status: 'err', count: a.outcomes.err, calls: kept('err') },
     { key: 'ok', name: 'ok', status: 'ok', count: a.outcomes.ok, calls: kept('ok') },
+    { key: 'err', name: 'failed', status: 'err', count: a.outcomes.err, calls: kept('err') },
+    { key: 'deny', name: 'refused', status: 'deny', count: a.outcomes.deny, calls: kept('deny') },
+    { key: 'waiting', name: 'waiting', status: 'run', count: waiting.length, calls: waiting },
   ] as const
   const rows: Row[] = []
   // Without frames the pane is too short for calls that went fine: their rows go to an open call's details.
@@ -1774,28 +1778,65 @@ function turnsSection(v: View, room: number): Section {
   return { title: 'Turns', topRight: head, ruleRight: head, rows: fitRows(rows, room, open, block) }
 }
 
-const PEER_NAME_CELLS = 10
-// Without frames, this many sessions, then how many more.
-const MAX_PEERS_UNFRAMED = 2
+// A name keeps at least this many cells, whatever stands beside it.
+const MIN_PEER_NAME_CELLS = 10
+// Without frames, this many folders, then how many more.
+const MAX_FOLDERS_UNFRAMED = 2
 
-/** The other sessions of this machine: what each is doing, the ones waiting on you first. */
-function sessionsSection(v: View): Section | undefined {
-  const { peers: others, now } = v
-  if (others.length === 0) return undefined
-  const shown = v.isFramed ? others : others.slice(0, MAX_PEERS_UNFRAMED)
-  const rows: Row[] = shown.map(p => ({
+/** What to call another session: the name the person gave it, else its last turn's title, else its id's first part. */
+const peerName = (p: PeerRow) => p.name ?? (p.title || p.sessionId.slice(0, 8))
+
+/**
+ * Rows of sessions: each its label and `count`, its state, how long it has been in it. The labels share a column, cut
+ * only where the widest state and time would not fit beside it; what a session waits on is cut before its state is.
+ */
+function peerRows(v: View, indent: string, entries: readonly { label: string; count: string; peer: PeerRow }[]): Row[] {
+  const widest = (texts: string[]) => Math.max(...texts.map(cells))
+  const time = (p: PeerRow) => secs(v.now - p.since)
+  const inner = v.width - (v.isFramed ? 4 : 2)
+  const beside = indent.length + 2 + widest(entries.map(e => (e.peer.waitingFor === undefined ? e.peer.state : `${e.peer.state}…`))) + 1 + widest(entries.map(e => time(e.peer)))
+  const room = Math.max(MIN_PEER_NAME_CELLS, inner - beside)
+  const labels = entries.map(({ label, count }) => (cells(label + count) <= room ? label : cutTo(label, room - cells(count))))
+  const column = widest(labels.map((label, i) => label + entries[i]!.count))
+  return entries.map(({ count, peer: p }, i) => ({
     line: [
-      // shortcut: pads by characters, so a wide-character folder name shifts its row; measure cells if one shows up.
-      seg(`${(cells(p.project) > PEER_NAME_CELLS ? cutTo(p.project, PEER_NAME_CELLS) : p.project).padEnd(PEER_NAME_CELLS)}  `),
+      seg(`${indent}${labels[i]!}`), dim(count), seg(' '.repeat(column - cells(labels[i]! + count) + 2)),
       seg(p.state, { color: p.color }),
       ...(p.waitingFor === undefined ? [] : [dim(` · ${p.waitingFor}`)]),
     ],
-    right: [dim(secs(now - p.since))],
-    notes: v.isRoomy && p.title !== '' && (p.state === 'WAITING ON YOU' || p.state.startsWith('STUCK'))
-      ? [[dim(`${' '.repeat(PEER_NAME_CELLS + 2)}${p.title}`)]]
-      : [],
+    right: [dim(time(p))],
   }))
-  if (shown.length < others.length) rows.push({ line: [dim(`… ${others.length - shown.length} more`)] })
+}
+
+/**
+ * The other sessions of this machine by folder, one row each, the ones waiting on you first: a folder's row says what
+ * its most pressing session does, and opens to every session in it by its name.
+ */
+function sessionsSection(v: View, itemRoom = Infinity): Section | undefined {
+  const { peers: others, open } = v
+  if (others.length === 0) return undefined
+  // The sessions come the most pressing first, so the folders do too, and so does each folder's own list.
+  const folders = [...new Set(others.map(p => p.project))].map(project => ({ project, sessions: others.filter(p => p.project === project) }))
+  const shown = v.isFramed ? folders : folders.slice(0, MAX_FOLDERS_UNFRAMED)
+  const needsYou = (p: PeerRow) => v.isRoomy && (p.state === 'WAITING ON YOU' || p.state.startsWith('STUCK'))
+  const folderRows = peerRows(v, '', shown.map(f => ({ label: f.project, count: ` (${f.sessions.length})`, peer: f.sessions[0]! })))
+  const rows: Row[] = shown.flatMap(({ project, sessions }, i) => {
+    const key = `peers/${project}`
+    const folder: Row = { ...folderRows[i]!, key, opens: true }
+    const first = sessions[0]!
+    // Closed, the folder still says which of its sessions needs you.
+    if (!isOnPath(key, open)) return [{ ...folder, notes: needsYou(first) ? [[dim(`${ITEM}${peerName(first)}`)]] : [] }]
+    const items = peerRows(v, ITEM, sessions.map(p => ({ label: peerName(p), count: '', peer: p }))).map((row, j) => {
+      const p = sessions[j]!
+      // A session with no name has its title for one already.
+      return { ...row, notes: needsYou(p) && p.name !== undefined && p.title !== '' ? [[dim(`${NOTE}└ ${p.title}`)]] : [] }
+    })
+    if (fitRows(items, itemRoom, open).length === items.length) return [folder, ...items]
+    // Every session that fits, then how many more: none is left out unsaid.
+    const kept = fitRows(items, itemRoom - 1, open)
+    return [folder, ...kept, { line: [dim(`${ITEM}… ${items.length - kept.length} more`)] }]
+  })
+  if (shown.length < folders.length) rows.push({ line: [dim(`… ${folders.length - shown.length} more`)] })
   const head = [seg(`${others.length} active`)]
   return { title: 'Sessions', topRight: head, ruleRight: head, rows }
 }
@@ -1837,6 +1878,8 @@ function filesSection(v: View): Section | undefined {
 // This session's part in the store, for an interactive session only: undefined for a -p run or an SDK script, and
 // once the session ends.
 let sharing: { project: string; lastKey?: string; label?: string; since: number } | undefined
+// The name the person gave this session, as its last start or prompt said it: no call of the engine answers it.
+let sessionName: string | undefined
 
 type Run = { running?: Promise<void>; isAsked: boolean }
 
@@ -1874,7 +1917,7 @@ async function beatOnce($: EngineInterface): Promise<void> {
   if (sharing.lastKey !== undefined && sharing.lastKey !== key) await $.store.delete(sharing.lastKey)
   sharing = { ...sharing, lastKey: key }
   const row: PeerRow = {
-    sessionId: id, project: sharing.project, title: a.turns[a.turns.length - 1]?.title ?? '',
+    sessionId: id, name: sessionName, project: sharing.project, title: a.turns[a.turns.length - 1]?.title ?? '',
     state: state.label, color: state.color, waitingFor: state.waitingFor, since: sharing.since, beatAt: now,
   }
   if (sharing === undefined) return
@@ -2443,16 +2486,18 @@ export const register: Register = (on, options) => {
       const isStuckOrWaiting = stalls.length > 0 || a.waiting !== undefined || a.personWait !== undefined
       const present = (list: (Section | undefined)[]) => list.filter((section): section is Section => section !== undefined)
       const rowsOf = (list: Section[], openKey: string) => list.reduce((n, section) => n + sectionRows(section, isFramed, openKey), 0)
-      const above = [nowSection(v), sessionsSection(v), contextSection(v), filesSection(v)]
-      // The layout is chosen with every row closed, a Permissions group too: a row opened must not change the layout
-      // under the press and take the row away with it.
-      const closed = present([...above, permissionsSection({ ...v, open: '' }, isStuckOrWaiting)])
+      const sectionsOf = (view: View, itemRoom?: number) => present([
+        nowSection(view), sessionsSection(view, itemRoom), contextSection(view), filesSection(view), permissionsSection(view, isStuckOrWaiting, itemRoom),
+      ])
+      // The layout is chosen with every row closed, a folder of Sessions and a Permissions group too: a row opened
+      // must not change the layout under the press and take the row away with it.
+      const closed = sectionsOf({ ...v, open: '' })
       // The state line is one line; frames stand one blank line apart.
       const room = height - 1 - (isFramed ? 2 + closed.length : 1)
       const spare = room - rowsOf(closed, '')
       const fits = spare >= 3
-      // An open group's calls take the room Turns can spare.
-      sections = present([...above, permissionsSection(v, isStuckOrWaiting, Math.max(1, spare - 3))])
+      // What an open group lists takes the room Turns can spare.
+      sections = sectionsOf(v, Math.max(1, spare - 3))
       sections.push(turnsSection(v, room - rowsOf(sections, open)))
       if (fits) break
     }

@@ -20,9 +20,9 @@ export function keysToDelete(rows: Record<string, PeerRow>, ownKey: string, now:
   return keys.filter(key => (key === ownKey ? isEnding : !isActive(rows[key]!, now)))
 }
 
-const URGENCY = (state: string) => (state === 'WAITING ON YOU' ? 0 : state.startsWith('STUCK') ? 1 : 2)
+const URGENCY = (state: string) => (state === 'WAITING ON YOU' ? 0 : state.startsWith('STUCK') ? 1 : state === 'IDLE' ? 3 : 2)
 
-/** Waiting on you first, then stuck, then the rest; within each, the longest in its state first. */
+/** Waiting on you first, then stuck, then at work, then idle; within each, the longest in its state first. */
 export const byUrgency = (rows: readonly PeerRow[]): PeerRow[] =>
   [...rows].sort((x, y) => URGENCY(x.state) - URGENCY(y.state) || x.since - y.since)
 
