@@ -6,7 +6,7 @@ import type {
   StepRow, ToolRow, Totals, TurnRow,
 } from '../types'
 import { changedFilesOf, printable, signaturesOf, trackFiles } from './files'
-import { byUrgency, deleteKeys, isActive, keysToDelete, PEER_PREFIX, projectOf, readRows, stateKind, type PeerRow } from './sessions'
+import { byUrgency, isActive, isRow, keysToDelete, PEER_PREFIX, projectOf, stateKind, type PeerRow } from './sessions'
 
 const PANE = 'loopscope'
 const MAX_LIVE = 6
@@ -253,7 +253,7 @@ export function findChurn(tools: readonly ToolRow[], since = 0): Churn[] {
       const key = `${loop}:${t.fileHash}`
       edits.set(key, { agentId: t.agentId, kind: 'edited', summary: t.summary, count: (edits.get(key)?.count ?? 0) + 1 })
       // The file changed: whoever reads it next reads something new.
-      for (const [readKey, read] of reads) if (read.fileHash === t.fileHash) reads.delete(readKey)
+      for (const [readKey, earlierRead] of reads) if (earlierRead.fileHash === t.fileHash) reads.delete(readKey)
     } else if (t.tool === 'Read') {
       const key = `${loop}:${t.callHash}`
       reads.set(key, { agentId: t.agentId, kind: 're-read', summary: t.summary, count: (reads.get(key)?.count ?? 0) + 1, fileHash: t.fileHash })
@@ -1898,6 +1898,19 @@ function oneAtATime(run: Run, work: () => Promise<void>): Promise<void> {
   return run.running
 }
 
+// These two stay in this file: Anthropic's directory follows `$` only into a function declared where the hooks are.
+/** Every session row in the store, by key. A plain read: a versioned one may write. */
+async function readRows($: EngineInterface): Promise<Record<string, PeerRow>> {
+  const keys = (await $.store.keys()).filter(key => key.startsWith(PEER_PREFIX))
+  const values = await Promise.all(keys.map(key => $.store.get(key)))
+  // A value this mod did not write is left out, not read.
+  return Object.fromEntries(keys.flatMap((key, i) => (isRow(values[i]) ? [[key, values[i] as PeerRow]] : [])))
+}
+
+async function deleteKeys($: EngineInterface, keys: readonly string[]): Promise<void> {
+  for (const key of keys) if (key.startsWith(PEER_PREFIX)) await $.store.delete(key)
+}
+
 const beatRun: Run = { isAsked: false }
 function beat($: EngineInterface): Promise<void> {
   return oneAtATime(beatRun, () => beatOnce($))
@@ -1961,12 +1974,12 @@ async function readFilesOnce($: EngineInterface): Promise<void> {
     if (reason !== null) await update($, activity, a => ({ ...a, files: { ...a.files, unknown: printable(reason) } }))
     return
   }
-  const read = changedFilesOf(diff.files, status?.changes)
+  const changedNow = changedFilesOf(diff.files, status?.changes)
   // The snapshot is read as the rows are written: a /clear drops it first, so a read that began before the clear
   // and lands after it becomes the new snapshot and lists nothing.
   await update($, activity, a => {
-    const baseline = (filesBaseline ??= signaturesOf(read))
-    return { ...a, files: { rows: trackFiles(a.files.rows, baseline, read, now) } }
+    const baseline = (filesBaseline ??= signaturesOf(changedNow))
+    return { ...a, files: { rows: trackFiles(a.files.rows, baseline, changedNow, now) } }
   })
 }
 
