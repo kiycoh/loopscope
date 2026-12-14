@@ -21,11 +21,13 @@ leaves this list.
   shell said as such rather than `IDLE`, and the title kept when the last prompt is another agent's message (today it
   reads `[agent message]`).
 - **Files, more than the list:** who changed each file (the session's own Edit and Write calls as a second source,
-  which would also cover files outside the repository), a press that opens the patch or the call that wrote it.
+  which would also cover files in no repository), a press that opens the call that wrote it.
 
 ## Moved to a spec
 
 - Other sessions in the pane → [0.7](../superpowers/specs/2026-12-11-loopscope-0.7-design.md).
 - A Files box → [0.8](../superpowers/specs/2026-12-12-loopscope-files-design.md).
+- Files in every repository → [Files by git](../superpowers/specs/2026-12-14-loopscope-files-by-git-design.md).
+- A press on a file that opens its patch → [boxes and curve](../superpowers/specs/2026-12-14-loopscope-boxes-and-curve-design.md).
 - Sessions by folder → [0.8](../superpowers/specs/2026-12-13-loopscope-sessions-by-folder-design.md).
 - Context fill and limit windows in the session row → [agent row](../superpowers/specs/2026-12-12-loopscope-agent-row-design.md).

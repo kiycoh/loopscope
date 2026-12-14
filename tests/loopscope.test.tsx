@@ -2,7 +2,7 @@ import type { AgentInfo, TurnUsage } from 'claude-code'
 import { expect, mock, test, type TestBody } from 'claude-code/testing'
 
 import { addFriction, agentRowLabel, billingOf, overLimit, cells, contextSources, findChurn, findStalls, hashCall, listPriceDetail, parentPath, requestsUntilCompaction, secs, sessionState, spendText, stationOf, suggestRule, turnTitle, wrap } from '../hooks/register'
-import { changedFilesOf, signaturesOf, trackFiles, type ChangedFile } from '../hooks/files'
+import { changedFilesOf, foldersWritten, hunksOf, signaturesOf, trackFiles, type ChangedFile } from '../hooks/files'
 import { byUrgency, isActive, keysToDelete, projectOf, stateKind, type PeerRow } from '../hooks/sessions'
 import type { Activity } from '../types'
 
@@ -497,13 +497,13 @@ test('permissions group every call by outcome, each group listing its calls with
   const open = await $.ui.mount(pane())
   // a call still waiting on its answer is in its own group, last
   const groupsOf = async (ui: Mounted) => (await linesOf(ui)).filter(line => /^ [⟳⊘✗✓] [a-z]+ \(\d+\)/.test(line)).map(line => line.trimEnd())
-  expect(await groupsOf(open)).toEqual([' ✓ ok (2)', ' ⊘ refused (1)', ' ⟳ waiting (1)'])
+  expect(await groupsOf(open)).toEqual([' ✓ success (2)', ' ⊘ refused (1)', ' ⟳ waiting (1)'])
   await open.unmount()
   await $.turn.complete({ turnId: 't6', answer: 'done', durationMs: 1, reason: 'answer' } as never)
 
   const ui = await $.ui.mount(pane())
   expect(await lineWith(ui, /^╭─ Permissions/)).toMatch(/ 1 asked · 2 refused ──$/)
-  expect(await groupsOf(ui)).toEqual([' ✓ ok (2)', ' ⊘ refused (2)'])
+  expect(await groupsOf(ui)).toEqual([' ✓ success (2)', ' ⊘ refused (2)'])
   const items = async () => (await linesOf(ui)).filter(line => /^ {5}[⊘✓✗] |^ {7}└ /.test(line)).map(line => line.trimEnd())
   // a group opens to its calls, newest first, each naming who decided, the rule or the reason beneath
   await ui.press({ key: 'perm/deny' })
@@ -598,21 +598,21 @@ test('a loop repeating one identical call is flagged, a command that sleeps to p
 })
 
 const storedActivity = (tools: unknown[], turns: unknown[] = []) => ({
-  turn: turns.length, billing: 'unknown', notified: [], reqCounts: {}, live: [], steps: [], agents: [], loops: [], rateLimits: [], compactions: [], hooks: [], files: { rows: [] }, turns,
+  turn: turns.length, billing: 'unknown', notified: [], reqCounts: {}, live: [], steps: [], agents: [], loops: [], rateLimits: [], compactions: [], contextFills: [], hooks: [], files: [], turns,
   main: { requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, tools: 3, toolErrors: 0, lastPromptTokens: 0, lastOutputTokens: 0, thinkMs: 0, writeMs: 0, toolsMs: 0 },
   tools, stations: { shell: tools.length }, outcomes: { ok: 0, err: 0, deny: 0 },
   friction: { waitedOnPersonMs: 24_000, ranMs: 6000, approvals: { 'Bash(npm test:*)': 3, 'Bash(ls)': 1 } },
 })
 type SeedOn = (event: 'state.get', hook: (_: unknown, e: { key: string }, next: (e: unknown) => unknown) => unknown) => void
 const seed = (on: SeedOn, stored: unknown) =>
-  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-13', value: stored }, version: 1 } } : next(e)))
+  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-14', value: stored }, version: 1 } } : next(e)))
 
 test("permission counts are the session's, past the calls kept", async ($, on) => {
   mock.clock(on)
   seed(on as never, { ...storedActivity([0, 1, 2].map(i => ({ id: `t${i}`, tool: 'Bash', summary: 'npm test', callHash: `h${i}`, turn: 0, startedAt: 0, status: 'ok', durationMs: 10 }))), outcomes: { ok: 130, err: 4, deny: 2 } })
   const ui = await $.ui.mount(pane())
   const groups = (await linesOf(ui)).filter(line => /^ [⟳⊘✗✓] [a-z]+ \(\d+\)/.test(line)).map(line => line.trimEnd())
-  expect(groups).toEqual([' ✓ ok (130)', ' ✗ failed (4)', ' ⊘ refused (2)'])
+  expect(groups).toEqual([' ✓ success (130)', ' ✗ failed (4)', ' ⊘ refused (2)'])
   // the header counts as the groups do, past the calls kept
   expect(await lineWith(ui, /^╭─ Permissions/)).toMatch(/ 2 refused ──$/)
   await ui.press({ key: 'perm/ok' })
@@ -625,7 +625,7 @@ test('approvals stored earlier draw the allow suggestion and the time you answer
   seed(on as never, storedActivity([0, 1, 2].map(i => ({ id: `t${i}`, tool: 'Bash', summary: 'npm test', callHash: `h${i}`, turn: 0, startedAt: 0, status: 'ok', durationMs: 10_000, ranAt: 8000 }))))
   const ui = await $.ui.mount(pane())
   expect(await lineWith(ui, /→ allow/)).toMatch(/^ {2}→ allow Bash\(npm test:\*\)\? approved 3× + $/)
-  expect(await lineWith(ui, /^╰─ you answered in/)).toMatch(/^╰─ you answered in 24s ─+$/)
+  expect(await lineWith(ui, /^╰─ you answered in/)).toMatch(/^╰─ you answered in 24s +$/)
   await ui.unmount()
 })
 
@@ -698,14 +698,22 @@ test('context shows the fixed part by source, merged results and each compaction
   expect(await lineWith(ui, /^╭─ Context/)).toMatch(/ 124k of 200k · 62% ──$/)
   // the per-category row is gone: what fills the context is the fixed part, the results and the compactions
   expect(await lineWith(ui, /messages \d+k/)).toBeUndefined()
-  // the fixed part is every used category but the messages, itemized by source; a tool not yet loaded costs nothing
-  expect(await lineWith(ui, /fixed/)).toMatch(/^ fixed 12k {2}skills ecc 4k · mcp chrome 3\.5k · .*▸ {2}$/)
+  // the fill so far, a column for each time it moved, on the window's own scale
+  const curve = (await linesOf(ui)).filter(line => /^ +\d+k ┤/.test(line)).map(line => line.trimEnd())
+  expect(curve).toEqual([' 200k ┤'.padEnd(56) + '▸', ' 150k ┤▄', ' 100k ┤█', '  50k ┤█'].map((line, i) => (i === 0 ? expect.stringMatching(/^ 200k ┤ +▸$/) : line)))
+  expect(await lineWith(ui, /fixed/)).toBeUndefined()
   expect(await lineWith(ui, /\+39k/)).toMatch(/^ ▲ \+39k {2}Read auth\/session\.ts +×3 {2}$/)
   expect((await linesOf(ui)).filter(line => /⇣ compacted \d\d:\d\d {2}168k → 41k/.test(line))).toHaveLength(2)
-  expect(await lineWith(ui, /^╰─ ━/)).toMatch(/^╰─ ━+╌+ ─+$/)
+  // the results and the compactions stay beneath it
+  const at = async (pattern: RegExp) => (await linesOf(ui)).findIndex(line => pattern.test(line))
+  expect(await at(/ 50k ┤/)).toBeLessThan(await at(/\+39k/))
+  expect(await at(/\+39k/)).toBeLessThan(await at(/⇣ compacted/))
 
+  // the fixed part is every used category but the messages, itemized by source; a tool not yet loaded costs nothing
   await ui.press({ key: 'sources' })
-  expect(await lineWith(ui, /├ +4k {2}skills ecc/)).toBeDefined()
+  expect(await lineWith(ui, /fixed/)).toMatch(/^ {3}├ fixed 12k {2}skills ecc 4k · mcp chrome 3\.5k +$/)
+  const detail = (await linesOf(ui)).filter(line => /^ {3}[├└] /.test(line)).join(' ')
+  expect(detail).toMatch(/900/)
   expect(await lineWith(ui, /docs/)).toBeUndefined()
   await ui.unmount()
 })
@@ -941,7 +949,7 @@ test('a narrow, short pane keeps every line inside its width, with every instrum
       // opening a row keeps the layout it was pressed in, and the pane inside its height
       await ui.press({ key: 'sources' })
       const opened = (await ui.findAll({ type: 'Text' })).map(found => found.text ?? '')
-      expect(opened.some(text => /└ +12k {2}skills a-plugin/.test(text))).toBe(true)
+      expect(opened.some(text => /└ fixed 12k {2}skills a-plugin-with… 12k +$/.test(text))).toBe(true)
       expect(opened.some(text => text.startsWith('╭'))).toBe(true)
       expect(opened.filter(text => cells(text) >= columns - 1).length).toBeLessThanOrEqual(rows)
       await ui.press({ key: 'sources' })
@@ -1643,37 +1651,48 @@ test('the README sample: one script whose figures add up', { timeoutMs: 20_000 }
   })
   on('classic.PostToolUse', () => ({}))
   on('classic.PostToolUseFailure', () => ({}))
-  const measure = () => $.session.measure({ changed: ['cost', 'context'], context: { window: 200_000, tokens: 124_000, percent: 62 }, rateLimits: [], cost: { usd: spent } } as never)
+  const messages = [{ role: 'user', text: 'hello', toolUses: [] }]
+  // the context grows to each figure given in sixteen steps, as it does over a turn's requests
+  let filled = 24_000
+  const measure = async (tokens = filled) => {
+    for (const from = filled; filled < tokens;) {
+      filled = Math.min(tokens, filled + (tokens - from) / 16)
+      await $.session.measure({ changed: ['cost', 'context'], context: { window: 200_000, tokens: filled, percent: filled / 2000 }, rateLimits: [], cost: { usd: spent } } as never)
+    }
+  }
+  const compact = async (trigger: 'auto' | 'manual') => {
+    await $.session.compact({ trigger, messages } as never)
+    filled = 41_000
+  }
   const step = async (turnId: string, index: number) => {
     const stream = $.turn.step({ turnId, index, model: 'claude-opus-5-5', messageCount: 1 })
     while (!(await stream.next()).done) {}
   }
-  const messages = [{ role: 'user', text: 'hello', toolUses: [] }]
 
-  await measure()
+  await measure(30_000)
   await $.turn.start({ text: 'map the auth flow', turnId: 't1' })
   await $.agent.spawn({ tool_use_id: 'tu-a', prompt: 'map it', description: 'map the auth flow', subagentType: 'Explore', parentModel: 'claude-opus-5-5', background: false, fork: false } as never)
   await step('t1', 0)
   await $.turn.complete({ turnId: 't1', answer: 'ok', durationMs: 1, reason: 'answer' } as never)
-  await measure()
+  await measure(168_000)
 
   await clock.advance(60_000)
   await $.turn.start({ text: 'review the session module', turnId: 't2' })
   await step('t2', 0)
   await callTool($, { tool: 'Read', file_path: '/repo/auth/session.ts' }, { response: 'x'.repeat(40_000) })
-  await $.session.compact({ trigger: 'auto', messages } as never)
+  await compact('auto')
   await $.tool.call({ tool: 'Bash', command: 'git push --force', tool_use_id: 'tu-push' } as never)
   await $.tool.call({ tool: 'Bash', command: 'rm -rf build', tool_use_id: 'tu-rm' } as never)
   await step('t2', 1)
   await $.turn.complete({ turnId: 't2', answer: 'ok', durationMs: 1, reason: 'answer' } as never)
-  await measure()
+  await measure(168_000)
 
   await clock.advance(120_000)
-  await $.session.compact({ trigger: 'manual', messages } as never)
+  await compact('manual')
   await $.turn.start({ text: 'fix the auth tests', turnId: 't3' })
   await step('t3', 0)
   for (let i = 0; i < 3; i += 1) await callTool($, { tool: 'Bash', command: 'npm test -- auth' }, { error: 'exit 1' })
-  await measure()
+  await measure(124_000)
 
   const ui = await $.ui.mount(pane())
   const lines = await linesOf(ui)
@@ -2048,12 +2067,14 @@ test('another session waiting on you is listed first; a stale one is neither sho
   expect(store.get('session:sA')).toEqual(expect.objectContaining({ sessionId: 'sA', project: 'loopscope', state: 'IDLE' }))
   const ui = await $.ui.mount(pane())
   const lines = await linesOf(ui)
-  expect(lines.find(line => line.includes('Sessions'))).toMatch(/^╭─ Sessions ─+ 2 active ──$/)
+  expect(lines.find(line => line.includes('Sessions'))).toMatch(/^╭─ Sessions ─+ 3 active ──$/)
   const nexus = lines.findIndex(line => /^ +nexus \(1\) +WAITING ON YOU · permission prompt +2m5s/.test(line))
   const docs = lines.findIndex(line => /^ +docs \(1\) +AGENTS ×2 /.test(line))
   expect(nexus).toBeGreaterThan(-1)
   expect(docs).toBeGreaterThan(nexus)
   expect(lines.some(line => /^ +api /.test(line))).toBe(false)
+  // this session is one of them
+  expect(lines.some(line => /^ +loopscope \(1\) +IDLE /.test(line))).toBe(true)
   await ui.unmount()
 })
 
@@ -2080,6 +2101,7 @@ test('sessions are listed by folder, the folder speaking for its most pressing o
   expect(await box()).toEqual([
     /^ orders-agent-public \(4\) +WAITING ON YOU · .*… 10m5s$/,
     /^ {5}orders-knowledge-tester-agent$/,
+    /^ loopscope \(1\) +IDLE +/,
     /^ docs \(1\) {17}IDLE +1\.0s$/,
   ].map(pattern => expect.stringMatching(pattern)))
 
@@ -2093,11 +2115,15 @@ test('sessions are listed by folder, the folder speaking for its most pressing o
     /^ {6}orders-research-agent +IDLE +2h30m$/,
     // with no name of its own, its last turn's title
     /^ {6}a session nobody named +IDLE +1\.0s$/,
+    /^ loopscope \(1\) +IDLE +/,
     /^ docs \(1\) +IDLE +1\.0s$/,
   ].map(pattern => expect.stringMatching(pattern)))
 
-  await ui.press({ key: 'peers/orders-agent-public' })
-  expect((await box()).length).toBe(3)
+  await ui.press({ key: 'peers/loopscope' })
+  // its own row says which it is
+  expect((await box()).find(line => line.includes('(this)'))).toMatch(/^ {6}sA \(this\) +IDLE /)
+  await ui.press({ key: 'peers/loopscope' })
+  expect((await box()).length).toBe(4)
   await ui.unmount()
 })
 
@@ -2106,7 +2132,8 @@ test('opening a folder of sessions keeps the layout it was pressed in, inside th
   memoryStore(on as never, Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`session:p${i}`, peer(`p${i}`, 'api', 'IDLE', NOW_PEERS + 4000, { name: `worker-${i}` })])))
   await startSession($, on, () => 'sA')
   await clock.advance(5000)
-  for (const [width, height, listed] of [[60, 40, 12], [60, 14, 6], [30, 14, 6], [60, 10, 4]] as const) {
+  // this session's own folder takes a row of them
+  for (const [width, height, listed] of [[60, 40, 12], [60, 14, 5], [30, 14, 5], [60, 10, 3]] as const) {
     const ui = await $.ui.mount(pane(width, height))
     const isFramed = (await linesOf(ui, width)).some(line => line.startsWith('╭─ Sessions'))
     await ui.press({ key: 'peers/api' })
@@ -2332,18 +2359,49 @@ test('an ending session deletes its own row first, even when the cleanup scan fa
   expect(kept.has('session:sA')).toBe(false)
 })
 
-test('pure helpers: a read gives each file its letter, and a file enters the list once it differs from the snapshot', () => {
-  const diffFile = (path: string, added: number, removed: number, more: { renamedFrom?: string; isUntracked?: boolean } = {}) =>
-    ({ path, added, removed, renamedFrom: more.renamedFrom ?? null, isBinary: false, isUntracked: more.isUntracked ?? false })
-  const read = changedFilesOf(
-    [diffFile('gone.ts', 0, 9), diffFile('staged.ts', 4, 0), diffFile('new.ts', 0, 0, { isUntracked: true }), diffFile('to.ts', 0, 0, { renamedFrom: 'from.ts' }), diffFile('both.ts', 2, 2), diffFile('plain.ts', 1, 1)],
-    [{ path: 'gone.ts', state: 'deleted' }, { path: 'staged.ts', state: 'added' }, { path: 'to.ts', state: 'added' }, { path: 'from.ts', state: 'deleted' }, { path: 'both.ts', state: 'conflict' }, { path: 'plain.ts', state: 'modified' }],
-  )
-  expect(read.map(f => `${f.letter} ${f.path}`)).toEqual(['D gone.ts', 'A staged.ts', 'A new.ts', 'R to.ts', 'U both.ts', 'M plain.ts'])
-  expect(read[3]).toMatchObject({ renamedFrom: 'from.ts' })
-  // with no status to read the letter from, an untracked file is new and the rest modified
-  expect(changedFilesOf([diffFile('gone.ts', 0, 9), diffFile('new.ts', 0, 0, { isUntracked: true })]).map(f => f.letter)).toEqual(['M', 'A'])
+test("pure helpers: git's own output gives each file its letter and its lines", () => {
+  // Printed by git 2.53 in a repository holding one of each; hashes shortened.
+  const status = [
+    '1 .M N... 100644 100644 100644 bdc955b bdc955b bin.dat', '1 .D N... 100644 100644 000000 abaddc0 abaddc0 gone.ts',
+    '1 .M N... 100644 100644 100644 de98044 de98044 plain.ts', '1 .M N... 100644 100644 100644 bca70f3 bca70f3 sp ace/perché.ts',
+    '1 A. N... 000000 100644 100644 0000000 b478595 staged.ts', '2 RM N... 100644 100644 100644 a470291 a470291 R100 to.ts', 'from.ts',
+    'u UU N... 100644 100644 100644 100644 d00491f ba2906d 2299c37 both.ts', '? new/tab\tname.ts', '? new/un tracked.ts', '',
+  ].join('\0')
+  const numstat = ['-\t-\tbin.dat', '4\t0\tboth.ts', '0\t1\tgone.ts', '2\t1\tplain.ts', '1\t0\tsp ace/perché.ts', '1\t0\tstaged.ts', '1\t0\t', 'from.ts', 'to.ts', ''].join('\0')
+  const changed = changedFilesOf(status, numstat)
+  expect(changed.map(f => `${f.letter} ${f.path} +${f.added} -${f.removed}`)).toEqual([
+    'M bin.dat +0 -0', 'D gone.ts +0 -1', 'M plain.ts +2 -1', 'M sp ace/perché.ts +1 -0', 'A staged.ts +1 -0', 'R to.ts +1 -0',
+    'U both.ts +4 -0', 'A new/tab?name.ts +0 -0', 'A new/un tracked.ts +0 -0',
+  ])
+  expect(changed[5]).toMatchObject({ renamedFrom: 'from.ts' })
+  // a repository with no commit: git has nothing to count against
+  expect(changedFilesOf('1 A. N... 000000 100644 100644 0000000 7898192 a\0? b\0', '').map(f => `${f.letter} ${f.path}`)).toEqual(['A a', 'A b'])
+  // `git rm --cached` leaves one file on two lines
+  expect(changedFilesOf('1 D. N... 100644 000000 000000 abaddc0 0000000 x\0? x\0', '0\t3\tx\0')).toEqual([{ path: 'x', letter: 'D', added: 0, removed: 3 }])
+  expect(changedFilesOf('', '')).toEqual([])
+})
 
+test('pure helpers: a call names the folders it may have written in', () => {
+  const written = (input: unknown, roots: string[] = []) => foldersWritten(input, '/home/me/app', '/home/me', roots)
+  const command = (text: string, roots?: string[]) => written({ command: text }, roots)
+  expect(command('sed -i s/a/b/ x.ts')).toEqual(['/home/me/app'])
+  expect(command('cd /work/core && python3 - <<EOF')).toEqual(['/work/core'])
+  expect(command('set -e\ncd ../other; (cd sub && make); git -C /work/core commit -qm x')).toEqual(['/home/me/app/../other', '/home/me/app/../other/sub', '/work/core'])
+  expect(command('cd "/work/my core" && cd \'a b\'')).toEqual(['/work/my core', '/work/my core/a b'])
+  expect(command('cd ~/wt/a && git -C $HOME/wt/b status; cd ${HOME}')).toEqual(['/home/me/wt/a', '/home/me/wt/b', '/home/me'])
+  expect(command('git -c user.name=t -C /work/core add .')).toEqual(['/work/core'])
+  // a word that only ends in cd, or a folder in a variable, names nothing
+  expect(command('abcd /work/core; cd "$TARGET"')).toEqual(['/home/me/app'])
+  // a repository already met is found by its path alone, a longer name that starts like it is not
+  expect(command('cat > /work/core/a.ts', ['/work/core', '/work/co'])).toEqual(['/home/me/app', '/work/core'])
+  expect(written({ file_path: '/work/core/src/a.ts', content: 'cd /elsewhere' })).toEqual(['/work/core/src'])
+  expect(written({ notebook_path: '/n.ipynb' })).toEqual(['/'])
+  expect(written({ file_path: 'C:\\work\\a.ts' })).toEqual(['C:\\work'])
+  expect(written({ to: 'main', message: 'done' })).toEqual([])
+  expect(written(undefined)).toEqual([])
+})
+
+test('pure helpers: a file enters the list once it differs from the snapshot', () => {
   const file = (path: string, added: number, removed: number, letter: ChangedFile['letter'] = 'M'): ChangedFile => ({ path, letter, added, removed })
   const baseline = signaturesOf([file('old.ts', 5, 2), file('again.ts', 1, 0)])
   // old.ts stands as the snapshot had it; again.ts was changed again; new.ts was not there
@@ -2364,137 +2422,257 @@ test('pure helpers: a read gives each file its letter, and a file enters the lis
   expect(third.map(r => `${r.letter} ${r.path} ${r.changedAt} ${r.isInDiff}`)).toEqual(['R moved.ts 30 true', 'M again.ts 30 true', 'A new.ts 10 true'])
 })
 
-type GitOn = (event: string, hook: (_: unknown, e: unknown) => unknown) => void
-const diffFile = (path: string, added: number, removed: number, more: { renamedFrom?: string; isUntracked?: boolean } = {}) =>
-  ({ path, added, removed, renamedFrom: more.renamedFrom ?? null, isBinary: false, isUntracked: more.isUntracked ?? false })
-const GIT_COPY = { vcs: 'git', root: '/home/me/loopscope', mainRoot: '/home/me/loopscope', revision: 'r1', branch: 'main', defaultBranch: null, remote: null }
-// The engine's git, answered by the test: `listed()` is what the diff holds now, a list or git's refusal.
-const fakeGit = (on: GitOn, listed: () => unknown, copy: () => unknown = () => GIT_COPY, beforeDiff?: () => Promise<void>, status: () => unknown = () => ({ changes: [], unpublished: 0 })) => {
-  const asked = { detects: 0, diffs: 0 }
-  on('vcs.detect', () => {
-    asked.detects += 1
-    return copy()
+type AnyOn = (event: string, hook: (_: unknown, e: never) => unknown) => void
+const START = '/home/me/loopscope'
+const modified = (path: string) => `1 .M N... 100644 100644 100644 aaaaaaa aaaaaaa ${path}\0`
+const deleted = (path: string) => `1 .D N... 100644 100644 000000 aaaaaaa aaaaaaa ${path}\0`
+const untracked = (path: string) => `? ${path}\0`
+type FakeRepository = { status: () => string | { exitCode: number; stderr: string }; numstat?: () => string; before?: () => Promise<void> }
+/**
+ * git and the disk, answered by the test: the repositories by root, and when a path was last touched (by default, long
+ * before the session). `asked` collects what git was run for, `status /root` and the like.
+ */
+const fakeGit = (on: AnyOn, repositories: Record<string, FakeRepository>, touchedAt: Record<string, number> = {}) => {
+  const asked: string[] = []
+  const answer = (stdout: string, exitCode = 0, stderr = '') => ({ value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false } })
+  on('env.get', () => ({ value: '/home/me' }))
+  on('fs.exists', (_, e: { path: string }) => ({ value: e.path in repositories }))
+  on('fs.stat', (_, e: { path: string }) => ({ value: { kind: 'file', size: 1, mtimeMs: touchedAt[e.path] ?? 1, isLink: false } }))
+  on('process.run', async (_, e: { argv: string[]; init: { cwd: string } }) => {
+    expect(e.argv[0]).toBe('git')
+    const { cwd } = e.init
+    const root = Object.keys(repositories).find(path => cwd === path || cwd.startsWith(`${path}/`))
+    const verb = e.argv.find(word => ['rev-parse', 'status', 'diff'].includes(word))!
+    asked.push(`${verb} ${cwd}`)
+    if (root === undefined) return answer('', 128, 'fatal: not a git repository')
+    if (verb === 'rev-parse') return answer(`${root}\n`)
+    // Its lock would make a commit under way fail.
+    expect(e.argv).toContain('--no-optional-locks')
+    const repository = repositories[root]!
+    if (verb === 'diff') return answer(repository.numstat?.() ?? '')
+    const status = repository.status()
+    await repository.before?.()
+    return typeof status === 'string' ? answer(status) : answer('', status.exitCode, status.stderr)
   })
-  on('vcs.diff', async () => {
-    asked.diffs += 1
-    const now = listed()
-    await beforeDiff?.()
-    return Array.isArray(now) ? { base: 'HEAD', files: now } : now
-  })
-  on('vcs.status', () => status())
   return asked
 }
 // A read of git is never awaited by the hook that asks for it.
-const settle = () => new Promise<void>(resolve => setTimeout(() => resolve(), 30))
-const endBatch = async ($: { classic: { PostToolBatch: (e: never) => Promise<unknown> } }) => {
-  const answered = await $.classic.PostToolBatch({ tool_calls: [] } as never)
+const settle = () => new Promise<void>(resolve => setTimeout(() => resolve(), 40))
+type Classic = { classic: { PostToolBatch: (e: never) => Promise<unknown> } }
+const endBatch = async ($: Classic, ...commands: string[]) => {
+  const answered = await $.classic.PostToolBatch({
+    cwd: START, tool_calls: commands.map((command, i) => ({ tool_name: 'Bash', tool_input: { command }, tool_use_id: `batch-${i}` })),
+  } as never)
   await settle()
   return answered
 }
-
-test('files changed since the session began are kept, what was changed before is not, and a commit keeps the row', { timeoutMs: 20_000 }, async ($, on) => {
-  mock.clock(on, { now: NOW_PEERS })
+const endTurn = async ($: Body[0], turnId: string) => {
+  await $.turn.start({ text: 'go', turnId })
+  await $.turn.complete({ turnId, answer: 'ok', durationMs: 1, reason: 'answer' } as never)
+  await settle()
+}
+// A session with Files' surroundings answered; `listed()` is each repository with its rows, `paths()` the start one's.
+const filesSession = ($: Body[0], on: Body[1], isInteractive = true) => {
   memoryStore(on as never, {})
   const stateOf = watchState(on as never)
   on('classic.PostToolBatch', () => ({}))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: 'ok' }))
-  let files = [diffFile('old.ts', 5, 2)]
-  fakeGit(on as never, () => files)
-  await startSession($, on, () => 'sA')
-  await settle()
-  expect(stateOf().files.rows).toEqual([])
-  files = [diffFile('old.ts', 5, 2), diffFile('new.ts', 3, 1)]
-  await endBatch($)
-  const listed = { path: 'new.ts', letter: 'M', added: 3, removed: 1, changedAt: NOW_PEERS, isInDiff: true }
-  expect(stateOf().files.rows).toEqual([listed])
-  // a commit: git lists nothing, the row stays with the figures it had
-  files = []
-  await endBatch($)
-  expect(stateOf().files.rows).toEqual([{ ...listed, isInDiff: false }])
-  // a turn's end reads too: what changed while the answer was written
-  files = [diffFile('late.ts', 1, 0)]
-  await $.turn.start({ text: 'go', turnId: 't1' })
-  await $.turn.complete({ turnId: 't1', answer: 'ok', durationMs: 1, reason: 'answer' } as never)
-  await settle()
-  expect(stateOf().files.rows.map(row => row.path)).toEqual(['late.ts', 'new.ts'])
+  on('session.end', () => ({ sessionId: 'sA' }))
+  const rowsOf = (root: string) => stateOf().files.find(repository => repository.root === root)?.rows ?? []
+  return {
+    stateOf, rowsOf,
+    paths: (root = START) => rowsOf(root).map(row => row.path),
+    start: async () => {
+      await startSession($, on, () => 'sA', isInteractive)
+      await settle()
+    },
+  }
+}
+
+test('a repository met through the command that wrote in it lists that change, and none from before the session', { timeoutMs: 20_000 }, async ($, on) => {
+  mock.clock(on, { now: NOW_PEERS })
+  const session = filesSession($, on)
+  const tree = '/work/wt/core'
+  let status = ''
+  fakeGit(on as never, { [START]: { status: () => '' }, [tree]: { status: () => status, numstat: () => '2\t1\tsrc/a.ts\0' } }, {
+    [`${tree}/src/a.ts`]: NOW_PEERS + 5, [`${tree}/src/new.ts`]: NOW_PEERS + 5, [`${tree}/lib`]: NOW_PEERS + 5,
+  })
+  await session.start()
+  expect(session.stateOf().files).toEqual([{ root: START, isStart: true, rows: [] }])
+  // The command has run when its repository is first heard of. old.ts was changed long before; gone.ts has no time of
+  // its own, and the folder that held it was touched since.
+  status = modified('src/a.ts') + untracked('src/new.ts') + modified('old.ts') + deleted('lib/gone.ts') + deleted('docs/gone-before.ts')
+  await endBatch($, `cd ${tree}/src && sed -i s/a/b/ a.ts`)
+  expect(session.rowsOf(tree).map(row => `${row.letter} ${row.path} +${row.added} -${row.removed}`)).toEqual(['M src/a.ts +2 -1', 'A src/new.ts +0 -0', 'D lib/gone.ts +0 -0'])
+  expect(session.stateOf().files.map(repository => [repository.root, repository.isStart])).toEqual([[START, true], [tree, false]])
+  expect(session.paths()).toEqual([])
 })
 
-test('a /clear takes the snapshot anew, even with a read of git under way', { timeoutMs: 20_000 }, async ($, on) => {
+test('files changed since the session began are kept, what was changed before is not, and a commit keeps the row', { timeoutMs: 20_000 }, async ($, on) => {
   mock.clock(on, { now: NOW_PEERS })
-  memoryStore(on as never, {})
-  const stateOf = watchState(on as never)
-  on('classic.PostToolBatch', () => ({}))
-  on('session.end', () => ({ sessionId: 'sA' }))
-  let files = [diffFile('old.ts', 5, 2)]
-  let held: Promise<void> | undefined
-  fakeGit(on as never, () => files, undefined, async () => { await held })
-  await startSession($, on, () => 'sA')
+  const session = filesSession($, on)
+  let status = modified('old.ts')
+  let numstat = '5\t2\told.ts\0'
+  fakeGit(on as never, { [START]: { status: () => status, numstat: () => numstat } })
+  await session.start()
+  expect(session.paths()).toEqual([])
+  status = modified('old.ts') + modified('new.ts')
+  numstat = '5\t2\told.ts\0' + '3\t1\tnew.ts\0'
+  await endBatch($, 'make')
+  const listed = { path: 'new.ts', letter: 'M', added: 3, removed: 1, changedAt: NOW_PEERS, isInDiff: true }
+  expect(session.rowsOf(START)).toEqual([listed])
+  // a commit: git lists nothing, the row stays with the figures it had
+  status = ''
+  await endBatch($, 'git commit -qam x')
+  expect(session.rowsOf(START)).toEqual([{ ...listed, isInDiff: false }])
+  // a turn's end reads too: what changed while the answer was written
+  status = modified('late.ts')
+  await endTurn($, 't1')
+  expect(session.paths()).toEqual(['late.ts', 'new.ts'])
+})
+
+test("git is asked only for the repository a batch may have written in, and for every one met at a turn's end", { timeoutMs: 20_000 }, async ($, on) => {
+  mock.clock(on, { now: NOW_PEERS })
+  const session = filesSession($, on)
+  on('tool.check', () => ({ decision: 'allow' }))
+  const asked = fakeGit(on as never, { [START]: { status: () => '' }, '/work/core': { status: () => '' } })
+  const askedNow = () => asked.splice(0)
+  await session.start()
+  expect(askedNow()).toEqual([`rev-parse ${START}`, `status ${START}`, `diff ${START}`])
+  // the engine vouches for the first call and not for the second
+  await $.tool.check({ tool: 'Bash', input: { command: 'cd /work/core && git log' }, tool_use_id: 'batch-0', isReadOnly: true } as never)
+  await endBatch($, 'cd /work/core && git log')
+  expect(askedNow()).toEqual([])
+  await endBatch($, 'cd /work/core && make')
+  expect(askedNow()).toEqual(['rev-parse /work/core', 'status /work/core', 'diff /work/core'])
+  // two calls side by side in one repository: one read, its root known
+  await endBatch($, 'cd /work/core && make a', 'cat > /work/core/b.ts')
+  expect(askedNow().filter(verb => verb.endsWith('/work/core'))).toEqual(['status /work/core', 'diff /work/core'])
+  await $.classic.PostToolBatch({ cwd: START, tool_calls: [{ tool_name: 'SendMessage', tool_input: { to: 'main', message: 'cd /work/core' }, tool_use_id: 'x' }] } as never)
   await settle()
-  files = [diffFile('old.ts', 5, 2), diffFile('new.ts', 3, 1)]
-  await endBatch($)
-  expect(stateOf().files.rows.map(row => row.path)).toEqual(['new.ts'])
+  expect(askedNow()).toEqual([])
+  await endTurn($, 't1')
+  expect(askedNow().filter(verb => verb.startsWith('status'))).toEqual([`status ${START}`, 'status /work/core'])
+})
+
+test('a /clear starts the list over, even with a read of git under way', { timeoutMs: 20_000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: NOW_PEERS })
+  const session = filesSession($, on)
+  let status = modified('old.ts')
+  let held: Promise<void> | undefined
+  const touchedAt: Record<string, number> = {}
+  fakeGit(on as never, { [START]: { status: () => status, before: async () => { await held } }, '/work/core': { status: () => modified('a.ts') + modified('b.ts') } }, touchedAt)
+  await session.start()
+  status = modified('old.ts') + modified('new.ts')
+  await endBatch($, 'make')
+  expect(session.paths()).toEqual(['new.ts'])
   // a read that began before the clear answers after it: what it found changed before the clear too
   let release = () => {}
   held = new Promise<void>(resolve => { release = () => resolve() })
-  files = [diffFile('old.ts', 5, 2), diffFile('new.ts', 3, 1), diffFile('before-the-clear.ts', 1, 0)]
-  await $.classic.PostToolBatch({ tool_calls: [] } as never)
+  status += modified('before-the-clear.ts')
+  await $.classic.PostToolBatch({ cwd: START, tool_calls: [{ tool_name: 'Bash', tool_input: { command: 'make' }, tool_use_id: 'x' }] } as never)
+  await clock.advance(1000)
   await $.session.end({ reason: 'clear', sessionId: 'sA', resume: { id: 'sA' } } as never)
   release()
   held = undefined
   await settle()
-  expect(stateOf().files.rows).toEqual([])
-  await endBatch($)
-  expect(stateOf().files.rows).toEqual([])
-  files = [...files, diffFile('after-the-clear.ts', 2, 0)]
-  await endBatch($)
-  expect(stateOf().files.rows.map(row => row.path)).toEqual(['after-the-clear.ts'])
+  expect(session.paths()).toEqual([])
+  await endBatch($, 'make')
+  expect(session.paths()).toEqual([])
+  status += modified('after-the-clear.ts')
+  await endBatch($, 'make')
+  expect(session.paths()).toEqual(['after-the-clear.ts'])
+  // a repository first met after the clear: the clear is where its list begins
+  touchedAt['/work/core/a.ts'] = NOW_PEERS + 500
+  touchedAt['/work/core/b.ts'] = NOW_PEERS + 1500
+  await endBatch($, 'cd /work/core && make')
+  expect(session.paths('/work/core')).toEqual(['b.ts'])
 })
 
 test('a -p run asks git nothing', { timeoutMs: 20_000 }, async ($, on) => {
   mock.clock(on, { now: NOW_PEERS })
-  memoryStore(on as never, {})
-  on('classic.PostToolBatch', () => ({}))
-  const asked = fakeGit(on as never, () => [diffFile('new.ts', 3, 1)])
-  await startSession($, on, () => 'sA', false)
-  await endBatch($)
-  expect(asked).toEqual({ detects: 0, diffs: 0 })
+  const session = filesSession($, on, false)
+  const asked = fakeGit(on as never, { [START]: { status: () => modified('new.ts') } })
+  await session.start()
+  await endBatch($, 'make')
+  await endTurn($, 't1')
+  expect(asked).toEqual([])
 })
 
-test('with no repository git is not asked what changed; a list git refuses or fails to give keeps the rows', { timeoutMs: 20_000 }, async ($, on) => {
+test('a folder in no repository is left alone; a list git refuses or fails to give keeps the rows; a worktree taken away dims them', { timeoutMs: 20_000 }, async ($, on) => {
   mock.clock(on, { now: NOW_PEERS })
-  memoryStore(on as never, {})
-  const stateOf = watchState(on as never)
-  on('classic.PostToolBatch', () => ({}))
-  let copy: unknown = null
-  let files: () => unknown = () => []
-  const asked = fakeGit(on as never, () => files(), () => copy)
-  await startSession($, on, () => 'sA')
-  await endBatch($)
-  expect(asked.diffs).toBe(0)
-  copy = GIT_COPY
-  await endBatch($)
-  files = () => [diffFile('new.ts', 3, 1)]
-  await endBatch($)
-  expect(stateOf().files.rows.map(row => row.path)).toEqual(['new.ts'])
-  files = () => ({ unknown: 'too many \u001b[31mfiles' })
-  await endBatch($)
+  const session = filesSession($, on)
+  const repositories: Record<string, FakeRepository> = {}
+  fakeGit(on as never, repositories)
+  await session.start()
+  await endBatch($, 'make')
+  expect(session.stateOf()?.files ?? []).toEqual([])
+  // `git init` since: found at the next batch
+  let status: ReturnType<FakeRepository['status']> = ''
+  repositories[START] = { status: () => status }
+  await endBatch($, 'git init')
+  status = modified('new.ts')
+  await endBatch($, 'make')
+  expect(session.paths()).toEqual(['new.ts'])
+  status = { exitCode: 128, stderr: 'fatal: \u001b[31mindex file corrupt\nand more' }
+  await endBatch($, 'make')
   // a control character would have the engine refuse the whole pane
-  expect(stateOf().files).toMatchObject({ rows: [{ path: 'new.ts' }], unknown: 'too many ?[31mfiles' })
-  files = () => { throw new Error('the files are on another machine') }
-  expect(await endBatch($)).toEqual({})
-  files = () => [diffFile('new.ts', 3, 1)]
-  await endBatch($)
-  expect(stateOf().files.unknown).toBeUndefined()
-  expect(stateOf().files.rows.map(row => row.path)).toEqual(['new.ts'])
+  expect(session.stateOf().files[0]).toMatchObject({ rows: [{ path: 'new.ts' }], unknown: 'fatal: ?[31mindex file corrupt' })
+  repositories[START] = { status: () => { throw new Error('still running after 5 s') } }
+  expect(await endBatch($, 'make')).toEqual({})
+  expect(session.stateOf().files[0]).toMatchObject({ rows: [{ path: 'new.ts', isInDiff: true }], unknown: 'git did not answer' })
+  repositories[START] = { status: () => Array.from({ length: 501 }, (_, i) => untracked(`build/${i}.o`)).join('') }
+  await endBatch($, 'make')
+  expect(session.stateOf().files[0]).toMatchObject({ rows: [{ path: 'new.ts' }], unknown: 'more than 500 changed files' })
+  delete repositories[START]
+  await endBatch($, 'git worktree remove .')
+  expect(session.stateOf().files[0]).toEqual({ root: START, isStart: true, rows: [expect.objectContaining({ path: 'new.ts', isInDiff: false })] })
 })
 
 const fileRow = (path: string, letter: string, added: number, removed: number, changedAt: number, isInDiff = true) =>
   ({ path, letter, added, removed, changedAt, isInDiff })
+const repository = (rows: unknown[], more: { root?: string; isStart?: boolean; unknown?: string } = {}) => ({ root: START, isStart: true, ...more, rows })
+
+test('with files changed in more than one repository each has its name above its files, the latest change first', async ($, on) => {
+  mock.clock(on)
+  const other = repository([fileRow('silica_core/ui/mcp.py', 'M', 12, 3, 50), fileRow('TOOLS.md', 'M', 1, 0, 40)], { root: '/work/silica-wt/core-index-image', isStart: false })
+  const start = repository([fileRow('README.md', 'M', 2, 2, 30)])
+  const untouched = repository([], { root: '/work/silica-core', isStart: false })
+  seed(on as never, { ...storedActivity([]), files: [start, untouched, other] })
+  const ui = await $.ui.mount(pane())
+  const lines = await linesOf(ui)
+  const head = lines.findIndex(line => /^╭─ Files ─+ 3 files · \+15 −5 ──$/.test(line))
+  expect(lines.slice(head + 1, head + 6).map(line => line.trim().replace(/ {2,}/, ' '))).toEqual([
+    'core-index-image', 'M silica_core/ui/mcp.py +12 −3', 'M TOOLS.md +1', 'loopscope', 'M README.md +2 −2',
+  ])
+  expect(lines.some(line => line.includes('silica-core'))).toBe(false)
+  await ui.unmount()
+})
+
+test('a repository that is not the start one is named even alone, and no name is drawn without a file beneath', async ($, on) => {
+  mock.clock(on)
+  const many = (root: string, count: number, at: number) => repository(Array.from({ length: count }, (_, i) => fileRow(`${root}-${i}.ts`, 'M', 1, 0, at - i)), { root: `/work/${root}`, isStart: false })
+  seed(on as never, { ...storedActivity([]), files: [many('one', 4, 100), many('two', 3, 50)] })
+  const ui = await $.ui.mount(pane())
+  const lines = await linesOf(ui)
+  // six rows: a name and four files leave one, too little for another name and a file
+  expect(lines.some(line => /^ +one +$/.test(line))).toBe(true)
+  expect(lines.filter(line => /^ +M one-\d\.ts/.test(line)).length).toBe(4)
+  expect(lines.some(line => /^ +two +$/.test(line))).toBe(false)
+  expect(lines.some(line => /^ +… 3 more +$/.test(line))).toBe(true)
+  await ui.unmount()
+  const short = await $.ui.mount(pane(30, 12))
+  const few = await linesOf(short, 30)
+  expect(few.some(line => /^ one +$/.test(line))).toBe(true)
+  expect(few.filter(line => /^M one-\d\.ts/.test(line)).length).toBe(1)
+  expect(few.length).toBeLessThanOrEqual(12)
+  await short.unmount()
+})
 
 test("Files lists what changed with its letter and git's figures, as the state orders them", async ($, on) => {
   mock.clock(on)
-  seed(on as never, { ...storedActivity([]), files: { rows: [fileRow('hooks/register.tsx', 'M', 96, 31, 30), fileRow('docs/new.md', 'A', 0, 0, 20), fileRow('hooks/old.ts', 'D', 0, 1, 10, false)] } })
+  seed(on as never, { ...storedActivity([]), files: [repository([fileRow('hooks/register.tsx', 'M', 96, 31, 30), fileRow('docs/new.md', 'A', 0, 0, 20), fileRow('hooks/old.ts', 'D', 0, 1, 10, false)])] })
   const ui = await $.ui.mount(pane())
   const lines = await linesOf(ui)
   expect(lines.find(line => line.includes('Files'))).toMatch(/^╭─ Files ─+ 3 files · \+96 −32 ──$/)
@@ -2503,16 +2681,16 @@ test("Files lists what changed with its letter and git's figures, as the state o
   // an untracked file has no figures: the engine counts no lines for it
   const added = at(/^ +A docs\/new\.md +$/)
   const deleted = at(/^ +D hooks\/old\.ts +−1 +$/)
-  expect(modified).toBeGreaterThan(at(/^╭─ Context/))
+  expect(modified).toBeGreaterThan(at(/^╭─ Turns/))
   expect(added).toBe(modified + 1)
   expect(deleted).toBe(added + 1)
-  expect(at(/^╭─ Permissions/)).toBeGreaterThan(deleted)
+  expect(lines[deleted + 1]).toMatch(/^╰─+$/)
   await ui.unmount()
 })
 
 test('Files shows up to six files in a roomy pane, then how many more, and why git gave no list', async ($, on) => {
   mock.clock(on)
-  seed(on as never, { ...storedActivity([]), files: { rows: Array.from({ length: 8 }, (_, i) => fileRow(`src/file-${i}.ts`, 'M', 1, 0, 100 - i)), unknown: 'too many files' } })
+  seed(on as never, { ...storedActivity([]), files: [repository(Array.from({ length: 8 }, (_, i) => fileRow(`src/file-${i}.ts`, 'M', 1, 0, 100 - i)), { unknown: 'too many files' })] })
   const ui = await $.ui.mount(pane())
   const lines = await linesOf(ui)
   expect(lines.find(line => line.includes('Files'))).toMatch(/ 8 files · \+8 ──$/)
@@ -2535,13 +2713,13 @@ test('a long path is cut from its start, and Files stays inside a narrow pane', 
   mock.clock(on)
   seed(on as never, {
     ...storedActivity([]),
-    files: { rows: [fileRow('a/very/long/path/that/goes/on/and/on/through/many/folders/世界/to/a-file-name.ts', 'M', 1234, 56, 10)], unknown: 'the repository holds more than 500 changed files' },
+    files: [repository([fileRow('a/very/long/path/that/goes/on/and/on/through/many/folders/世界/to/a-file-name.ts', 'M', 1234, 56, 10)], { unknown: 'the repository holds more than 500 changed files' })],
   })
   for (const [columns, rows] of [[30, 12], [30, 22], [44, 40]] as const) {
     const ui = await $.ui.mount(pane(columns, rows))
     for (const found of await ui.findAll({ type: 'Text' })) expect(cells(found.text ?? '')).toBeLessThanOrEqual(columns)
     // the name's end is what a narrow row keeps: `…-file-name.ts` at 30 columns in a frame
-    expect(await lineWith(ui, /file-name\.ts/, columns)).toMatch(/^ +M …[^ ]*file-name\.ts \+1\.2k −56 +$/)
+    expect(await lineWith(ui, /file-name\.ts/, columns)).toMatch(/^ *M …[^ ]*file-name\.ts \+1\.2k −56 +$/)
     expect(await lineWith(ui, /not read: the repo/, columns)).toBeDefined()
     expect((await linesOf(ui, columns)).length).toBeLessThanOrEqual(rows)
     await ui.unmount()
@@ -2550,10 +2728,10 @@ test('a long path is cut from its start, and Files stays inside a narrow pane', 
 
 test('in a pane too short for frames Files has two rows, the reason one of them', async ($, on) => {
   mock.clock(on)
-  seed(on as never, { ...storedActivity([]), files: { rows: Array.from({ length: 8 }, (_, i) => fileRow(`src/file-${i}.ts`, 'M', 1, 0, 100 - i)), unknown: 'too many files' } })
+  seed(on as never, { ...storedActivity([]), files: [repository(Array.from({ length: 8 }, (_, i) => fileRow(`src/file-${i}.ts`, 'M', 1, 0, 100 - i)), { unknown: 'too many files' })] })
   const ui = await $.ui.mount(pane(30, 12))
   const lines = await linesOf(ui, 30)
-  expect(lines.filter(line => /^ M src\/file-\d\.ts/.test(line)).length).toBe(1)
+  expect(lines.filter(line => /^M src\/file-\d\.ts/.test(line)).length).toBe(1)
   expect(lines.some(line => /^ … 7 more +$/.test(line))).toBe(true)
   expect(lines.some(line => /^ not read: too many files +$/.test(line))).toBe(true)
   expect(lines.length).toBeLessThanOrEqual(12)
@@ -2571,28 +2749,106 @@ test('a file git still lists never falls out of the list, however many there are
   const committed = trackFiles(first, {}, [], 30)
   expect(committed.length).toBe(200)
   expect(committed.every(row => !row.isInDiff)).toBe(true)
-  expect(changedFilesOf([diffFile('evil\u001b[31m\nname\u009b.ts', 1, 0, { renamedFrom: 'old\u0007.ts' })])[0]).toMatchObject({ path: 'evil?[31m?name?.ts', renamedFrom: 'old?.ts' })
+  expect(changedFilesOf('2 R. N... 100644 100644 100644 aaaaaaa aaaaaaa R100 evil\u001b[31m\nname\u009b.ts\0old\u0007.ts\0', '')[0]).toMatchObject({ path: 'evil?[31m?name?.ts', renamedFrom: 'old?.ts' })
 })
 
-test("a file's letter comes from git's status; with the status refused or failing the list is still read", { timeoutMs: 20_000 }, async ($, on) => {
-  mock.clock(on, { now: NOW_PEERS })
-  memoryStore(on as never, {})
-  const stateOf = watchState(on as never)
-  on('classic.PostToolBatch', () => ({}))
-  let files: unknown[] = []
-  let status: () => unknown = () => ({ changes: [{ path: 'gone.ts', state: 'deleted' }, { path: 'staged.ts', state: 'added' }], unpublished: 0 })
-  fakeGit(on as never, () => files, undefined, undefined, () => status())
-  await startSession($, on, () => 'sA')
-  await settle()
-  files = [diffFile('gone.ts', 0, 4), diffFile('staged.ts', 2, 0), diffFile('new.ts', 0, 0, { isUntracked: true })]
-  await endBatch($)
-  expect(stateOf().files.rows.map(row => `${row.letter} ${row.path}`)).toEqual(['D gone.ts', 'A staged.ts', 'A new.ts'])
-  status = () => ({ unknown: 'a managed rule keeps git status from running' })
-  files = [...files, diffFile('more.ts', 1, 0)]
-  await endBatch($)
-  expect(stateOf().files.rows.map(row => row.path)).toContain('more.ts')
-  status = () => { throw new Error('no status') }
-  files = [...files, diffFile('last.ts', 1, 0)]
-  await endBatch($)
-  expect(stateOf().files.rows.map(row => row.path)).toContain('last.ts')
+const contextOf = (fills: number[], more: Record<string, unknown> = {}) => ({
+  ...storedActivity([]), contextFills: fills,
+  context: { tokens: fills[fills.length - 1], window: 400_000, percent: 40, baselineTokens: 46_000, sources: [{ name: 'tools', tokens: 12_000 }, { name: 'skills ecc', tokens: 9_000 }], ...more },
+})
+
+test('the context curve keeps its highest point in each column when it has more fills than columns', async ($, on) => {
+  mock.clock(on)
+  // a hundred requests up to 360k, a compaction to 60k, twenty more
+  seed(on as never, contextOf([...Array.from({ length: 100 }, (_, i) => 60_000 + i * 3_000), ...Array.from({ length: 20 }, () => 60_000)]))
+  const ui = await $.ui.mount(pane())
+  const rows = (await linesOf(ui)).filter(line => /^ \d+k ┤/.test(line))
+  expect(rows.map(line => line.slice(1, 5))).toEqual(['400k', '300k', '200k', '100k'])
+  for (const line of rows) expect(cells(line)).toBe(WIDTH - 1)
+  expect(rows[0]).toMatch(/┤ +[▁▂▃▄▅]+ +▸ +$/)
+  expect(rows[3]).toMatch(/┤[▅▆▇█]+▅+ +$/)
+  await ui.unmount()
+})
+
+test('the context curve has two rows in a short framed pane; under title rules the fixed part is a row of text', async ($, on) => {
+  mock.clock(on)
+  seed(on as never, contextOf([60_000, 160_000]))
+  const short = await $.ui.mount(pane(WIDTH, 24))
+  expect((await linesOf(short)).filter(line => /^ \d+k ┤/.test(line)).map(line => line.slice(1, 5))).toEqual(['400k', '200k'])
+  await short.unmount()
+  const ruled = await $.ui.mount(pane(WIDTH, 14))
+  expect((await linesOf(ruled)).filter(line => line.includes('┤'))).toEqual([])
+  expect(await lineWith(ruled, /fixed 46k {2}tools 12k · skills ecc 9k/)).toBeDefined()
+  await ruled.unmount()
+})
+
+test('Files is the last box; each is closed by a line, or by what it has to say with no line after it', async ($, on) => {
+  mock.clock(on)
+  seed(on as never, { ...contextOf([60_000]), outcomes: { ok: 3, err: 0, deny: 0 }, files: [repository([fileRow('README.md', 'M', 2, 2, 30)])] })
+  const ui = await $.ui.mount(pane())
+  // a full line is found twice, its one run of text being as wide as the line
+  const borders = (await linesOf(ui)).filter((line, i, all) => /^[╭╰]/.test(line) && line !== all[i - 1]).map(line => line.trimEnd())
+  const line = `╰${'─'.repeat(WIDTH - 1)}`
+  expect(borders.map(border => (border.startsWith('╭') ? border.split(' ')[1] : border))).toEqual([
+    'Context', line, 'Permissions', '╰─ you answered in 24s', 'Turns', line, 'Files', line,
+  ])
+  await ui.unmount()
+})
+
+test("pure helpers: a file's hunks, without git's headers and with nothing the engine refuses to draw", () => {
+  const diff = 'diff --git a/a.ts b/a.ts\nindex 1..2 100644\n--- a/a.ts\n+++ b/a.ts\n@@ -1,3 +1,3 @@ f()\n one\r\n-two\u001b[31m\n+\ttwo\n\n\\ No newline at end of file\n'
+  // an empty line is a context line of a repository set to leave its space out
+  expect(hunksOf(diff)).toBe('@@ -1,3 +1,3 @@ f()\n one\n-two?[31m\n+\ttwo\n \n\\ No newline at end of file')
+  expect(hunksOf('diff --git a/x.png b/x.png\nBinary files a/x.png and b/x.png differ\n')).toBe('')
+  expect(hunksOf('')).toBe('')
+  // a file turned into a link comes as two: the second one's headers are no lines of the first
+  expect(hunksOf('--- a/l\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\ndiff --git a/l b/l\nnew file mode 120000\n--- /dev/null\n+++ b/l\n@@ -0,0 +1 @@\n+y\n')).toBe('@@ -1 +0,0 @@\n-x\n--- /dev/null\n+++ b/l\n@@ -0,0 +1 @@\n+y')
+})
+
+const diffPane = { ...pane(), requestId: 'loopscope-diff', props: { ...pane().props, title: 'diff' } } as const
+test("a press on a file opens its diff in a pane of its own, read from that file's repository", { timeoutMs: 20_000 }, async ($, on) => {
+  mock.clock(on)
+  const asked: string[] = []
+  const opened: string[] = []
+  const stored: string[] = []
+  on('state.set', (_, e, next) => (stored.push(JSON.stringify(e)), next(e)))
+  const answers: Record<string, string> = { 'src/a.ts': '--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-one\n+two\n' }
+  on('ui.open', (_, e: { id: string }) => (opened.push(e.id), { value: { isPlaced: true as const } }))
+  on('process.run', (_, e: { argv: readonly string[]; init?: { cwd?: string } }) => {
+    asked.push(`${e.init?.cwd} ${e.argv.filter(word => !word.startsWith('-')).slice(1).join(' ')}`)
+    const path = e.argv[e.argv.length - 1]!
+    const isUntracked = path === 'new.ts'
+    const isFound = e.argv.includes('--no-index')
+    const stdout = e.argv.includes('ls-files') ? (isUntracked ? 'new.ts\0' : '') : isFound ? '@@ -0,0 +1 @@\n+fresh\n' : answers[path] ?? ''
+    return { value: { exitCode: isFound ? 1 : 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  const root = '/work/silica-wt/core-index-image'
+  seed(on as never, { ...storedActivity([]), files: [repository([fileRow('src/a.ts', 'M', 1, 1, 50), fileRow('new.ts', 'A', 0, 0, 40), { ...fileRow('done.ts', 'M', 1, 0, 30), isInDiff: false }], { root, isStart: false })] })
+  const ui = await $.ui.mount(pane())
+  expect(asked).toEqual([])
+  const shown = async (path: string) => {
+    await ui.press({ key: `file/${root}/${path}` })
+    await settle()
+    const diff = await $.ui.mount(diffPane)
+    const code = await diff.findAll({ type: 'Code' })
+    const drawn = { source: (code[0] as { props?: { source?: string } } | undefined)?.props?.source, lines: (await diff.findAll({ type: 'Text' })).map(found => found.text ?? '') }
+    await diff.unmount()
+    return drawn
+  }
+  const tracked = await shown('src/a.ts')
+  expect(opened).toEqual(['loopscope-diff'])
+  expect(tracked.source).toBe('@@ -1 +1 @@\n-one\n+two')
+  // the state outlives the process: no file's text goes there
+  expect(stored.some(set => set.includes('src/a.ts'))).toBe(true)
+  expect(stored.some(set => set.includes('+two'))).toBe(false)
+  expect(tracked.lines.join('\n')).toMatch(/src\/a\.ts/)
+  expect(asked.every(line => line.startsWith(`${root} `))).toBe(true)
+  // git diffs nothing for a file it does not track: it is held against an empty one
+  expect((await shown('new.ts')).source).toBe('@@ -0,0 +1 @@\n+fresh')
+  const committed = await shown('done.ts')
+  expect(committed.source).toBeUndefined()
+  expect(committed.lines.join('\n')).toMatch(/no change against HEAD/)
+  // the press of a file opens no row of the pane
+  expect((await linesOf(ui)).filter(line => /[├└]/.test(line))).toEqual([])
+  await ui.unmount()
 })

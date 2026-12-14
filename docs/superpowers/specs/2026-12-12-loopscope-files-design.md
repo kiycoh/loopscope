@@ -1,5 +1,8 @@
 # loopscope 0.8 — a Files box: what changed in the repository since the session began
 
+Decisions 2 and 5 (git through `$.vcs`, the start folder's repository only) are replaced by
+[Files by git](2026-12-14-loopscope-files-by-git-design.md).
+
 Status: owner's decisions of 2026-12-12, approved in conversation. Engine facts read from Claude Code's declarations
 in `.claude-plugin/types/claude-code/index.d.ts` and from a live probe (Claude Code 2.1.346, a throwaway mod calling
 `$.vcs.*` in a scratch repository).

@@ -252,19 +252,33 @@ export type TurnRow = {
   error?: string
 }
 
-/** A file git lists as changed since the session began, as the last read found it. */
+/** A file git lists as changed since the conversation began, as the last read found it. */
 export type FileRow = {
   /** From the working copy's root, its parts joined by `/`. */
   path: string
+  /** Where a renamed file was; absent for any other. */
+  renamedFrom?: string
   /** Modified, added (untracked too), deleted, renamed, in conflict. */
   letter: 'M' | 'A' | 'D' | 'R' | 'U'
-  /** Lines against HEAD; both 0 for an untracked file, whose lines the engine does not count. */
+  /** Lines against HEAD; both 0 for an untracked or a binary file, whose lines git does not count. */
   added: number
   removed: number
   /** When a read last found its letter or figures moved. */
   changedAt: number
   /** False once git no longer lists it (committed, or put back): the figures are the last it had. */
   isInDiff: boolean
+}
+
+/** A repository the session worked in, and the files changed there since the conversation began. */
+export type RepositoryFiles = {
+  /** The working copy's own folder: a linked worktree is a repository of its own here. */
+  root: string
+  /** The one the session started in. */
+  isStart: boolean
+  /** The latest change first. */
+  rows: FileRow[]
+  /** Why git's list was not read last; absent when it was. */
+  unknown?: string
 }
 
 /** How the session is paid for, read from its limit windows: see `billingOf`. */
@@ -300,13 +314,25 @@ export type Activity = {
   rateLimits: RateLimitState[]
   friction: Friction
   compactions: Compaction[]
+  /** The main conversation's context in tokens each time it moved, oldest first. */
+  contextFills: number[]
   hooks: HookCost[]
-  /** The files changed in the session's repository since it began, the latest change first; `unknown` is why git's list was not read last. */
-  files: { rows: FileRow[]; unknown?: string }
+  /** Each repository the session worked in, in the order it was met, one with nothing changed included. */
+  files: RepositoryFiles[]
   /** The turns, oldest first, the live one last. */
   turns: TurnRow[]
   /** The session's estimated cost so far, in US dollars. */
   sessionCostUsd?: number
+}
+
+/** The file last pressed in Files, whose changes the diff pane shows; their text is never in the state. */
+export type OpenedDiff = {
+  root: string
+  path: string
+  /** When git was asked; absent while it has not answered. */
+  readAt?: number
+  /** Why there are no changes to draw. */
+  unknown?: string
 }
 
 /** One running session's row in the plugin's store, shared by every session on this machine. */
@@ -350,6 +376,8 @@ declare module 'claude-code' {
       chatRefusal: string
       /** The other interactive sessions of this machine that are active, the most pressing first. */
       peers: PeerRow[]
+      /** What the diff pane shows; null before the first press. */
+      openedDiff: OpenedDiff | null
     }
   }
 }

@@ -31,8 +31,10 @@ From the owner's notes of 2026-12-09; the code has changed since (0.5, 0.6), so 
 - A desktop notification (tmux shows none).
 - The footer's row count when its boxes wrap on a narrow terminal (`shortcut:` in `register.tsx`).
 
-- Files (0.8): a repository past 500 changed files (the `not read:` row was drawn in tests only); a folder with no
-  repository; a subagent's batch setting off a read; a resume; an engine older than 2.1.346.
+- Files: a repository past 500 changed files (the `not read:` row was drawn in tests only); a folder with no
+  repository; a subagent's batch setting off a read; a resume; an engine older than 2.1.346; Windows; a repository with
+  a clean filter.
+- The Context curve over a long session: live it was seen with a few requests only.
 
 - Agent row (0.8): `limits` with an API key; `compactAt` with auto-compaction off.
 
@@ -42,8 +44,8 @@ What the directory's validation refuses (2026-12-14), once what the code could c
 
 - It takes mods, `.ts` files and the `engines` field only from a Verified organization: a domain proven by DNS, then a
   person at Anthropic who checks the legal name against it.
-- `$.vcs.detect`, `$.vcs.diff` and `$.vcs.status` (Files) are not on its list of Claude Code's calls. Running git
-  ourselves would pass that check and break "starts no process of its own".
+- 0.8.1's `$.vcs` calls, which are not on its list. Files no longer makes them; the portal has not checked the code
+  since.
 - The `tool.check` hook reads the verdict before it returns it, unchanged; the check wants `return next(e)`, unread.
   Permissions says who decided each call from that verdict, and no other event carries the rule, hook or setting.
 
@@ -55,33 +57,37 @@ What the directory's validation refuses (2026-12-14), once what the code could c
 
 ## Accepted limits (0.8)
 
-- Files lists a file changed by the person or by another session in the same folder: git cannot say who wrote.
+- Files lists a file changed by the person or by another session in the same repository: git cannot say who wrote. Two
+  sessions at work in one repository each list the other's changes.
 - A file already changed before the session and changed again shows its whole figures against HEAD.
 - An untracked file has no line count, and one that was already there when the session began is not seen changing.
 - A change that leaves a file's letter and counts as they were at the start is not seen.
 - A file changed before the session and put back or committed during it is not listed.
 - A change made before the session whose figures move when HEAD moves (a partial commit, a branch switch) is listed.
-- A change made and committed inside one batch of calls is never seen.
-- A subagent's work in its own worktree, a file outside the repository and a file git ignores are not listed.
+- A change made and committed before the next read is never seen.
+- A file in no repository and a file git ignores are not listed.
 - Of the files git no longer lists (committed, or put back) the latest 200 stay; a file git still lists always does.
-- Files reads the folder the session started in: after a `/cd` or a move to a worktree it still lists the first
-  folder's changes. What should happen to the snapshot and the rows on a move is not decided.
+- A folder held in a variable (`cd "$TARGET"`), or built inside a script, is not followed: such a repository is met only
+  if another call names it.
+- A repository first read after the command that changed it is told apart by each file's time: one written with an old
+  time (`cp -p`, an unpacked archive) counts as changed before the session.
+- git may run a program a repository's settings name, a clean filter (Git LFS), when it compares a changed file.
+- The diff pane shows the file as it was at the press (the time is on it); a press again reads it anew. Past 95,000
+  characters it gives the number of lines instead.
 - A pane just tall enough for its frames loses them once a file is listed: Files takes rows like any section.
-- When the first read fails (or the one after a `/clear`), the snapshot is taken at the next one: what changed in
-  between is not listed.
 - A file renamed twice after it was listed (`a` → `b` → `c`) leaves a dim `R b` row beside `R c`.
-- When git's status answers at one read and not at another, a file's letter changes with nothing changed on disk,
-  and a file changed before the session can enter the list (the letter is part of what is compared).
 - A read writes the state even when nothing changed; what a settings hook on `PostToolBatch` writes is seen at the
   next read.
 - A control character in a file's name or in git's reason is drawn as `?`.
+- Sessions: while this is the only session there is no box, so this one is not listed either.
+- The Context curve is on the window's scale: in a window of 1M tokens it stays in the bottom row for long.
 - Sessions: a session Claude Code named itself shows its last turn's title, not that name; a `/rename` reaches the
   others at that session's next prompt; after the mod is reloaded in place a name is unknown until the next prompt.
 - Sessions: two folders of one name at different paths are one row, and sessions in a worktree are under its folder.
 
 ## Accepted limits (0.7)
 
-- Without frames (a pane under ~20 rows, or one too full for them) Permissions leaves out the `ok` group, so an open call keeps its rows.
+- Without frames (a pane under ~20 rows, or one too full for them) Permissions leaves out the `success` group, so an open call keeps its rows.
 - Another session's new STUCK reaches this pane at its next beat, up to 5 s late; a wait reaches it at once.
 - One session resumed in two terminals at once: both write one key and overwrite each other.
 - Sessions on another machine, in the cloud or under Remote Control are not seen: the store is local.

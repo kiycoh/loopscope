@@ -4,7 +4,7 @@ See what Claude Code is doing while it works, and get told when it is stuck in a
 
 loopscope adds a live pane beside the chat: which tool Claude is calling, what each turn costs, what fills the context, who decided each permission. When Claude makes the same call or hits the same error three times in a row, the pane says `STUCK ×3` and you get a desktop notification. Stopping it is up to you.
 
-It makes no network requests and changes nothing Claude does. It writes one small file under `~/.claude`, and it has Claude Code run `git diff` and `git status` to list the files that changed ([details](#privacy-and-side-effects)). It is a [mod](https://code.claude.com/docs/en/plugins/mods/overview), a plugin whose code runs inside Claude Code.
+It makes no network requests and changes nothing Claude does. It writes one small file under `~/.claude`, and it runs read-only `git` commands to list the files that changed ([details](#privacy-and-side-effects)). It is a [mod](https://code.claude.com/docs/en/plugins/mods/overview), a plugin whose code runs inside Claude Code.
 
 ![loopscope's pane through one Claude Code turn: thinking, a read, an Explore agent, then the same failing npm test three times, caught as STUCK ×3](.github/assets/demo.gif)
 
@@ -27,7 +27,7 @@ The pane opens by itself when a session starts, if the terminal is wide enough. 
 
 - **It sends nothing.** loopscope makes no network requests.
 - **It stores one small file.** Each running session keeps one row in a JSON file under `~/.claude`, so that your other sessions can list it: its id, name, folder, state, context fill, plan limits and last turn's title, which is the first line of your prompt. It does not read your transcript files. The row goes when the session ends, and the file is cleared when the last one does. The rest of what the pane shows lives in the session, and `/clear` starts it over.
-- **It runs no program of its own.** To list the files that changed it asks Claude Code, which runs its own read-only `git diff` and `git status` in the session's folder. Claude Code sends the desktop notifications too.
+- **It runs git, and only to read.** To list the files that changed it runs `git status` and `git diff` in the repositories your session works in. When you click a file it runs `git diff` on that file; the text is kept in memory only, never written down. git may run a filter that a repository's own settings name (Git LFS, for one), as it does when you type `git status` there. It runs no other program.
 - **It decides nothing.** It listens to permission checks, the model's output and tool results, and returns each as it came. It has no hook on `tool.call`, `tool.run` or `classic.PreToolUse`.
 
 ## What you see
@@ -36,11 +36,11 @@ The pane's sections, from top to bottom. A section with nothing to show is left 
 
 - **State line:** what the session is doing right now. `THINKING`, `WRITING` and `CALLING ×2` (two tool calls running) say what Claude is at. `WAITING ON YOU` means a permission, a question or a dialog needs your answer, and `STUCK ×3` that the same call or the same error came three times in a row. The rest are `WAITING` (for the model), `AGENTS ×2` (the turn is over, two subagents still work) and `IDLE`. On the right, the last turn and how long it took.
 - **Now:** one row for each kind of work (`model`, `files`, `shell`, `browser`, `web`, `mcp`, `agents`, `skills`, `other`, `hooks`) with the call running or the last one, and a `you` row while a permission waits on your answer. Problems appear under the row they belong to: a stuck loop, a subagent over the limit you set in [Options](#options), a slow or failed request, a slow hook, a file read again for nothing.
-- **Sessions:** your other Claude Code sessions on this machine, grouped by folder, the ones waiting on you first. Open a folder to see each session by the name you gave it.
-- **Context:** how full the context is and when it will compact next, what every request carries before the conversation itself, the tool results that added the most, and past compactions.
-- **Files:** the files changed in the repository since the session began, each with git's status letter and its lines added and removed. git cannot say who changed a file, so your own edits are listed too.
-- **Permissions:** every call, grouped by outcome (ok, failed, refused, waiting), with who decided it and why: `your rule`, `auto`, `hook`, `you` or `host` (the program Claude Code runs in). Once you have approved three calls that a single allow rule would cover, it shows you the rule; adding it is up to you.
+- **Sessions:** your Claude Code sessions on this machine, this one included, once there is more than one. They are grouped by folder, the ones waiting on you first. Open a folder to see each session by the name you gave it.
+- **Context:** a curve of how full the context has been since the session began, each drop a compaction, then the tool results that added the most and the past compactions. Click the curve to see what every request carries before the conversation itself.
+- **Permissions:** every call, grouped by outcome (success, failed, refused, waiting), with who decided it and why: `your rule`, `auto`, `hook`, `you` or `host` (the program Claude Code runs in). Once you have approved three calls that a single allow rule would cover, it shows you the rule; adding it is up to you.
 - **Turns:** how long each turn took and what it spent, in tokens on a subscription and in estimated dollars with an API key. Open a turn to see where its time went (model, tools, you, hooks) and every request, call, agent and hook in it.
+- **Files:** the files changed since the session began, in every repository or worktree the session worked in, each with git's status letter and its lines added and removed. Click a file to see its diff. git cannot say who changed a file, so your own edits are listed too.
 
 Outside the pane:
 
@@ -60,11 +60,15 @@ Outside the pane:
    ▲ stuck  main  Bash npm test -- auth          ×3  2.4s
 ╰───────────────────────────────────────────────────────────
 ╭─ Context ─────────────────────────── 124k of 200k · 62% ──
+  200k ┤                       ▃           ▃
+  150k ┤                  ▁▃▅▇██     ▁▂▃▆▇██        ▁▁▂▄
+  100k ┤              ▂▄▅███████ ▁▄▅▆███████  ▂▃▄▅▆▇████
+   50k ┤▄▄▄▄▄▄▄▄▅▅▅▅▆███████████████████████▇███████████
   ⇣ compacted 09:17  168k → 41k
   ⇣ compacted 09:15  168k → 41k
-╰─ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌ ────────
+╰───────────────────────────────────────────────────────────
 ╭─ Permissions ────────────────────── 1 asked · 2 refused ──
- ✓ ok (1)
+ ✓ success (1)
  ✗ failed (3)
  ⊘ refused (2)
 ╰───────────────────────────────────────────────────────────

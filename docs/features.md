@@ -9,22 +9,27 @@ Specs: [0.2](loopscope-0.2-design.md) · [0.4](superpowers/specs/2026-12-09-loop
 [0.7](superpowers/specs/2026-12-11-loopscope-0.7-design.md) ·
 [0.8](superpowers/specs/2026-12-12-loopscope-files-design.md) ·
 [0.8, Sessions by folder](superpowers/specs/2026-12-13-loopscope-sessions-by-folder-design.md) ·
-[0.8, agent row](superpowers/specs/2026-12-12-loopscope-agent-row-design.md). 0.6 has no spec: its decisions come from the owner's
+[0.8, agent row](superpowers/specs/2026-12-12-loopscope-agent-row-design.md) ·
+[next, Files by git](superpowers/specs/2026-12-14-loopscope-files-by-git-design.md) ·
+[next, boxes and curve](superpowers/specs/2026-12-14-loopscope-boxes-and-curve-design.md). 0.6 has no spec: its decisions come from the owner's
 review of a mockup (2026-12-10) and are recorded here.
 
 ## Whole product
 
 - Visibility only: no side effects on Claude Code. Never hook `tool.call`, `tool.run` (documented effects);
   `classic.PreToolUse` avoided as a precaution. Every hook returns what `next(e)` answered. (2026-12-09)
-  Yielded for Files: the mod has Claude Code run its own read-only `git diff` and `git status`. (0.8)
+  Yielded for Files: the mod runs git itself, only to read. (2026-12-14) ~~It has Claude Code run its own read-only
+  `git diff` and `git status` (0.8).~~
 - Introduced by what it shows (what Claude Code is doing, what it costs, when it is stuck), not as "an oscilloscope
   for the agent loop": the first line must explain itself. (2026-12-14)
 - Live only: no history; `/usage`, `session-report`, ccusage cover that. (0.4) Exception: the shared session store
   (0.7), which keeps nothing once the sessions are gone.
+- A box closes with a full line, or with what it has to say and no line after it (`╰─ you answered in 24s`).
+  (2026-12-15) ~~Only the last box has the full line (2026-12-14)~~: built, then put back.
 - Units follow billing: plan in tokens and windows, dollars only as `≈$ … not billed` in details; API key `~$`. (0.4)
 - One home per fact; other surfaces alert or point. (0.4) Yielded for Permissions listing every call. (0.7)
-- Engines `>=2.1.346`, the version Files' `$.vcs` calls were checked on. (0.8, the builder's call, for the owner to
-  confirm) ~~`>=2.1.335` (0.4).~~
+- Engines `>=2.1.346`, the version of 0.8's checks; Files by git was checked on 2.1.347. (0.8, the builder's call, for
+  the owner to confirm) ~~`>=2.1.335` (0.4).~~
 
 ## State line
 
@@ -43,7 +48,9 @@ hooks), anomalies indented under their station.
 
 ## Sessions (0.7)
 
-The other interactive sessions on this machine by folder, their state, the ones waiting on you first.
+The interactive sessions on this machine by folder, their state, the ones waiting on you first.
+- This session is one of them. (2026-12-14) ~~The others only (0.7).~~ The box still needs another one to show, and
+  this one's row has `(this)`. (the builder's calls, for the owner to confirm)
 - One row per folder; a press lists its sessions by the name you gave them. (0.8)
   ~~One row per session with its folder's name, not pressable (0.7).~~
 - The folder's row says what its most pressing session does; order: waiting on you, stuck, at work, idle; a session
@@ -57,24 +64,35 @@ The other interactive sessions on this machine by folder, their state, the ones 
 
 ## Context
 
-Fill, `fixed` sources, results that grew the prompt, compactions and the forecast.
+Fill over time, `fixed` sources, results that grew the prompt, compactions and the forecast.
+- A curve of the fill, request by request, chosen over a bar by source (as `/usage`) and a grid (as `/context`); the
+  compactions stay listed beneath, as they were; a press opens the sources, as a string. (2026-12-14)
+  ~~A bar on the box's bottom line (0.4), the sources in a row of their own.~~
 - Compaction forecast counted in requests, from 50 requests away. (0.3)
 
 ## Files (0.8)
 
-The files changed in the session's repository since it began, the latest change first: a letter, the path, the lines
-added and removed.
-- Source: git, through `$.vcs.diff`, not the session's Edit and Write calls: a shell command's changes count. (0.8)
+The files changed since the session began, in every repository it worked in, the latest change first: a letter, the
+path, the lines added and removed.
+- Every repository the session works in, linked worktrees included, found from its calls. (2026-12-14)
+  ~~The repository of the folder it started in (0.8).~~
+- git run by loopscope, read-only. (2026-12-14) ~~Through `$.vcs.diff` (0.8)~~, which refuses any other repository.
+- git asked only when needed: after a batch that may have written, in the repositories it names. (2026-12-14)
+- The pane's last box. (2026-12-14)
+- A press opens that file's diff, read by loopscope's git and drawn by Claude Code's diff component, in a pane of its
+  own; chosen over running `/diff`, which takes no file and reads only the start repository. (2026-12-14)
+- Source: git, not the session's Edit and Write calls: a shell command's changes count. (0.8)
   The calls as source were proposed first and dropped: blind to the shell, and their figures a sum of edits.
 - Session scope by a snapshot: what git lists at the start is the baseline; a file enters once it differs from it and
   stays, a commit included. (0.8)
 - Figures are git's net ones against HEAD. (0.8)
-- Interactive sessions only; read at the start, after each batch of calls and at a turn's end, never awaited. (0.8)
-- Not built: who changed a file, the patch, pressable rows, files outside the repository. (0.8)
+- Interactive sessions only; read at the start, after a batch of calls and at a turn's end, never awaited. (0.8)
+- Not built: who changed a file, files in no repository. (0.8)
 
 ## Permissions
 
-- Grouped by outcome over every call, each group opens (0.7): ok, failed, refused, waiting. (0.8)
+- Grouped by outcome over every call, each group opens (0.7): success, failed, refused, waiting. (0.8; `ok` renamed
+  `success`, 2026-12-14)
   ~~Waiting, refused, failed, ok (0.7).~~
   ~~Only calls that were decided, the latest four (0.4).~~
 - Who decided each: `your rule`, `auto`, `hook`, `you`, `host`. Suggests an allow rule after 3 approvals; never writes

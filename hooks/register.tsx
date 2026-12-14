@@ -2,13 +2,14 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionContextBreakdown, TurnStepChunk } from 'claude-code'
 
 import type {
-  Activity, AgentRow, Billing, CacheState, Compaction, ContextState, FileRow, Friction, HookCost, LiveStep, LoopTotals, Permission, Phase,
-  StepRow, ToolRow, Totals, TurnRow,
+  Activity, AgentRow, Billing, CacheState, Compaction, ContextState, FileRow, Friction, HookCost, LiveStep, LoopTotals, OpenedDiff, Permission,
+  Phase, RepositoryFiles, StepRow, ToolRow, Totals, TurnRow,
 } from '../types'
-import { changedFilesOf, printable, signaturesOf, trackFiles } from './files'
+import { changedFilesOf, foldersWritten, hunksOf, MAX_CHANGED_FILES, printable, signaturesOf, trackFiles, type ChangedFile } from './files'
 import { byUrgency, isActive, isRow, keysToDelete, PEER_PREFIX, projectOf, stateKind, type PeerRow } from './sessions'
 
 const PANE = 'loopscope'
+const DIFF_PANE = 'loopscope-diff'
 const MAX_LIVE = 6
 const MAX_STEPS = 40
 const MAX_TOOLS = 120
@@ -34,6 +35,8 @@ const ROOMY_ROWS = 30
 const FRAMED_ROWS = 20
 const NO_RESPONSE = 'no response'
 const MAX_COMPACTIONS = 5
+// The curve in Context is of the latest this many moves of the fill.
+const MAX_CONTEXT_FILLS = 400
 const MAX_TURNS = 30
 // A call's arguments in short are kept to this length: every write of the state carries every row.
 const MAX_SUMMARY_CHARS = 1000
@@ -64,12 +67,13 @@ const NO_TOTALS: Totals = {
 const NO_FRICTION: Friction = { waitedOnPersonMs: 0, ranMs: 0, approvals: {} }
 const EMPTY: Activity = {
   turn: 0, billing: 'unknown', notified: [], reqCounts: {}, live: [], steps: [], tools: [], stations: {}, outcomes: { ok: 0, err: 0, deny: 0 }, agents: [], main: NO_TOTALS, loops: [], rateLimits: [], friction: NO_FRICTION,
-  compactions: [], hooks: [], files: { rows: [] }, turns: [],
+  compactions: [], contextFills: [], hooks: [], files: [], turns: [],
 }
 // Change the tag when Activity's fields change: an old stored value is declined.
-const activity = atom({ plugin: 'loopscope', key: 'activity' } as const, EMPTY, { shape: 'activity-13' })
+const activity = atom({ plugin: 'loopscope', key: 'activity' } as const, EMPTY, { shape: 'activity-14' })
 const tick = atom({ plugin: 'loopscope', key: 'tick' } as const, 0)
 const peers = atom({ plugin: 'loopscope', key: 'peers' } as const, [] as PeerRow[])
+const openedDiff = atom({ plugin: 'loopscope', key: 'openedDiff' } as const, null as OpenedDiff | null)
 const expanded = atom({ plugin: 'loopscope', key: 'expanded' } as const, '')
 const chatRefusal = atom({ plugin: 'loopscope', key: 'chatRefusal' } as const, '')
 
@@ -565,6 +569,8 @@ type ClassicEvent = {
   reason?: string
   source?: string
   session_title?: string
+  cwd?: string
+  tool_calls?: readonly { tool_input: unknown; tool_use_id: string }[]
 }
 
 const sizeOf = (value: unknown) => (typeof value === 'string' ? value : JSON.stringify(value) ?? '').length
@@ -602,8 +608,13 @@ async function watchHooks<R>($: EngineInterface, e: ClassicEvent, next: (e: neve
       await notifyNew($)
       startedAt = await $.clock.now()
     }
-    // A batch of calls is back: what they wrote is on disk. Not awaited: the loop's next request waits for this hook.
-    if (e.hook_event_name === 'PostToolBatch') void quiet(readFiles($))
+    // A batch of calls is back: what they wrote is on disk. git is asked only where a call that may have written ran,
+    // and not awaited: the loop's next request waits for this hook.
+    if (e.hook_event_name === 'PostToolBatch') {
+      const mayHaveWritten = (e.tool_calls ?? []).filter(call => !readOnlyCalls.delete(call.tool_use_id))
+      const folders = mayHaveWritten.flatMap(call => foldersWritten(call.tool_input, e.cwd ?? startFolder, homeFolder, repositoryOf.values()))
+      if (folders.length > 0) void quiet(readFiles($, folders))
+    }
     // An interrupt ends the main conversation's turn: who did it, and why, mark the turn.
     if (e.hook_event_name === 'Interrupt') {
       const stoppedBy = e.source as TurnRow['stoppedBy']
@@ -836,8 +847,8 @@ export function wrap(text: string, max: number, limit: number): string[] {
 // ── lines of colored segments ───────────────────────────────────────────────
 
 type Style = { color?: string; dim?: boolean; bold?: boolean; inverse?: boolean }
-/** A run of text in one style; a `gauge` segment is a bar whose length the line decides. */
-type Seg = Style & { text: string; gauge?: number }
+/** A run of text in one style. */
+type Seg = Style & { text: string }
 type Line = Seg[]
 
 const seg = (text: string, style: Style = {}): Seg => ({ text, ...style })
@@ -866,36 +877,22 @@ function gaugeSegs(share: number, width: number, color?: string): Line {
   return [seg('━'.repeat(filled), { color }), dim('╌'.repeat(width - filled))]
 }
 
-// A frame's top or bottom line, or a title rule: corners, the left part, a fill of ─, the right part. A gauge
-// segment takes the room left, up to 48 cells; the right part goes first when the line is too narrow.
-function borderLine(cornerLeft: string, cornerRight: string, left: Line, right: Line, width: number): Line {
-  const start = `${cornerLeft}─`
-  const end = `─${cornerRight}`
-  const fixed = (line: Line) => line.reduce((n, s) => n + (s.gauge === undefined ? cells(s.text) : 0), 0) + (line.length > 0 ? 2 : 0)
-  let rightPart = right
-  let room = width - cells(start) - cells(end) - fixed(left) - fixed(right)
-  if (room < 0 && right.length > 0) {
-    room += fixed(right)
-    rightPart = []
-  }
-  const gaugeWidth = Math.min(Math.max(room, 0), 48)
-  const resolve = (line: Line) =>
-    line.flatMap(s => (s.gauge === undefined ? [s] : gaugeWidth >= 4 ? gaugeSegs(s.gauge, gaugeWidth, s.color) : []))
-  let leftPart = resolve(left)
-  const rightResolved = resolve(rightPart)
-  const padded = (line: Line) => (line.length > 0 ? lineCells(line) + 2 : 0)
-  let fill = width - cells(start) - cells(end) - padded(leftPart) - padded(rightResolved)
-  if (fill < 0) {
-    leftPart = fit(leftPart, lineCells(leftPart) + fill)
-    fill = 0
-  }
-  return [
-    dim(start),
-    ...(leftPart.length > 0 ? [dim(' '), ...leftPart, dim(' ')] : []),
-    dim('─'.repeat(fill)),
-    ...(rightResolved.length > 0 ? [dim(' '), ...rightResolved, dim(' ')] : []),
-    dim(end),
-  ]
+// A box's top line, or a title rule: the title, a fill of ─, the right part, which goes first when the line is too
+// narrow.
+function titleLine(title: string, right: Line, width: number, isFramed: boolean): Line {
+  const [start, end] = isFramed ? ['╭─ ', '──'] : ['─ ', '─']
+  const room = width - cells(start) - 1 - cells(end)
+  const name = fit([seg(title, { bold: true, color: 'claude' })], room)
+  const isRightShown = right.length > 0 && lineCells(name) + lineCells(right) + 2 <= room
+  const rightPart = isRightShown ? [dim(' '), ...right, dim(' ')] : []
+  return [dim(start), ...name, dim(` ${'─'.repeat(room - lineCells(name) - lineCells(rightPart))}`), ...rightPart, dim(end)]
+}
+
+// A box's bottom line; where the box has something to say under its rows, that alone, with no line after it.
+function closingLine(text: Line | undefined, width: number): Line {
+  if (text === undefined) return [dim(`╰${'─'.repeat(width - 1)}`)]
+  const line = fit([dim('╰─ '), ...text], width)
+  return [...line, seg(' '.repeat(width - lineCells(line)))]
 }
 
 // One row inside a frame (open at the sides) or under a title rule, exactly `width` cells, the right part flush right.
@@ -933,6 +930,8 @@ type Row = {
   details?: Line[]
   /** The tool call whose row in the transcript a press of this row brings into view. */
   transcriptId?: string
+  /** The file whose changes a press of this row shows in the diff pane. */
+  diffOf?: { root: string; file: FileRow }
   /** The agent whose transcript a press of this row shows in the main view. */
   viewAgentId?: string
 }
@@ -940,6 +939,7 @@ type Row = {
 type Section = {
   title: string
   topRight?: Line
+  /** What the box says on its bottom line. */
   bottomLeft?: Line
   /** What the title rule says when the pane is too short for frames. */
   ruleRight?: Line
@@ -1023,7 +1023,9 @@ type View = {
   /** The footer shows the session's glance values: the pane leaves them out. */
   isFooterOn: boolean
   limits: AgentLimits
-  peers: PeerRow[]
+  /** Every active session of this machine, the most pressing first; empty while this is the only one. */
+  sessions: PeerRow[]
+  ownSessionId?: string
 }
 
 // Stalls of loops still at work: the main thread while a turn runs, a subagent while it runs.
@@ -1383,6 +1385,37 @@ export function requestsUntilCompaction(a: Activity): number | undefined {
 
 const clockTime = (at: number) => new Date(at).toTimeString().slice(0, 5)
 
+const EIGHTHS = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█']
+
+/**
+ * The context's fill over time, top row first: a column for each time it moved, on the scale of the window. With more
+ * moves than columns each column keeps the highest of its own, so the peak before a compaction is never drawn lower
+ * than it was. A row has the color of the fill it stands for.
+ */
+function contextCurve(fills: readonly number[], window: number, width: number, height: number): Line[] {
+  const labels = Array.from({ length: height }, (_, row) => k((window * (height - row)) / height))
+  const labelCells = Math.max(...labels.map(cells))
+  const columns = Math.min(fills.length, width - labelCells - 2)
+  const highest = Array.from({ length: columns }, (_, i) =>
+    Math.max(...fills.slice(Math.floor((i * fills.length) / columns), Math.floor(((i + 1) * fills.length) / columns))))
+  return labels.map((label, i) => {
+    const row = height - 1 - i
+    const blocks = highest.map(tokens => EIGHTHS[Math.round(Math.min(1, Math.max(0, (tokens / window) * height - row)) * 8)]!)
+    return [dim(`${label.padStart(labelCells)} ┤`), seg(blocks.join(''), { color: heat(((row + 0.5) / height) * 100) })]
+  })
+}
+
+/** Parts joined by ` · ` in as many lines as they need, none broken. */
+function packed(parts: readonly string[], max: number): string[] {
+  const lines: string[] = []
+  for (const part of parts) {
+    const joined = lines.length === 0 ? part : `${lines[lines.length - 1]} · ${part}`
+    if (lines.length > 0 && cells(joined) <= max) lines[lines.length - 1] = joined
+    else lines.push(part)
+  }
+  return lines
+}
+
 /** What fills the main conversation's context: the fixed part by source, the results that grew it, compactions. */
 function contextSection(v: View): Section | undefined {
   const { a } = v
@@ -1403,14 +1436,20 @@ function contextSection(v: View): Section | undefined {
 
   const rows: Row[] = []
   const sources = context?.sources ?? []
-  if (sources.length > 0) {
-    rows.push({
-      key: 'sources',
-      line: [seg(`fixed ${k(context?.baselineTokens ?? 0)}`), dim(`  ${sources.map(x => `${x.name} ${k(x.tokens)}`).join(' · ')}`)],
-      right: [dim('▸')],
-      details: sources.map(x => [seg(k(x.tokens).padStart(5)), dim(`  ${x.name}`)]),
-    })
-  }
+  const fixed = `fixed ${k(context?.baselineTokens ?? 0)}  `
+  const inner = v.width - (v.isFramed ? 4 : 2)
+  // Less the mark at the right of the first row and its space; less a detail's branch.
+  const curve = v.isFramed && context !== undefined && a.contextFills.length > 0 ? contextCurve(a.contextFills, context.window, inner - 2, v.isRoomy ? 4 : 2) : []
+  // A name too long is cut, never its figure.
+  const named = sources.map((x, i) => {
+    const before = i === 0 ? fixed : ''
+    const room = inner - 5 - cells(before) - cells(k(x.tokens))
+    return `${before}${cells(x.name) <= room ? x.name : cutTo(x.name, room)} ${k(x.tokens)}`
+  })
+  const details = packed(named, inner - 4).map(line => [seg(line)])
+  const right = sources.length > 0 ? [dim('▸')] : []
+  if (curve.length > 0) rows.push({ key: 'sources', line: curve[0]!, right, notes: curve.slice(1), details })
+  else if (sources.length > 0) rows.push({ key: 'sources', line: [seg(fixed), dim(sources.map(x => `${x.name} ${k(x.tokens)}`).join(' · '))], right, details })
   for (const r of results) {
     const t = r.newest
     rows.push({
@@ -1450,11 +1489,10 @@ function contextSection(v: View): Section | undefined {
     const head = forecast === undefined ? [] : [dim(forecast)]
     return { title: 'Context', topRight: head, ruleRight: head, rows }
   }
-  const gauge: Line = percent === undefined ? [] : [{ text: '', gauge: percent / 100, color: heat(percent) }]
   return {
     title: 'Context',
     topRight: size,
-    bottomLeft: [...gauge, ...(forecast === undefined ? [] : [dim(gauge.length > 0 ? ` ${forecast}` : forecast)])],
+    bottomLeft: forecast === undefined ? undefined : [dim(forecast)],
     ruleRight: [...size, ...(forecast === undefined ? [] : [dim(` · ${forecast}`)])],
     rows,
   }
@@ -1512,7 +1550,7 @@ function permissionsSection(v: View, isStuckOrWaiting: boolean, itemRoom = Infin
   const waiting = openAsks(a)
   // The waiting are counted live; the rest by the session's counters, past the calls kept.
   const groups = [
-    { key: 'ok', name: 'ok', status: 'ok', count: a.outcomes.ok, calls: kept('ok') },
+    { key: 'ok', name: 'success', status: 'ok', count: a.outcomes.ok, calls: kept('ok') },
     { key: 'err', name: 'failed', status: 'err', count: a.outcomes.err, calls: kept('err') },
     { key: 'deny', name: 'refused', status: 'deny', count: a.outcomes.deny, calls: kept('deny') },
     { key: 'waiting', name: 'waiting', status: 'run', count: waiting.length, calls: waiting },
@@ -1807,14 +1845,14 @@ function peerRows(v: View, indent: string, entries: readonly { label: string; co
 }
 
 /**
- * The other sessions of this machine by folder, one row each, the ones waiting on you first: a folder's row says what
+ * The sessions of this machine by folder, one row each, the ones waiting on you first: a folder's row says what
  * its most pressing session does, and opens to every session in it by its name.
  */
 function sessionsSection(v: View, itemRoom = Infinity): Section | undefined {
-  const { peers: others, open } = v
-  if (others.length === 0) return undefined
+  const { sessions: running, open } = v
+  if (running.length === 0) return undefined
   // The sessions come the most pressing first, so the folders do too, and so does each folder's own list.
-  const folders = [...new Set(others.map(p => p.project))].map(project => ({ project, sessions: others.filter(p => p.project === project) }))
+  const folders = [...new Set(running.map(p => p.project))].map(project => ({ project, sessions: running.filter(p => p.project === project) }))
   const shown = v.isFramed ? folders : folders.slice(0, MAX_FOLDERS_UNFRAMED)
   const needsYou = (p: PeerRow) => v.isRoomy && (p.state === 'WAITING ON YOU' || p.state.startsWith('STUCK'))
   const folderRows = peerRows(v, '', shown.map(f => ({ label: f.project, count: ` (${f.sessions.length})`, peer: f.sessions[0]! })))
@@ -1824,7 +1862,7 @@ function sessionsSection(v: View, itemRoom = Infinity): Section | undefined {
     const first = sessions[0]!
     // Closed, the folder still says which of its sessions needs you.
     if (!isOnPath(key, open)) return [{ ...folder, notes: needsYou(first) ? [[dim(`${ITEM}${peerName(first)}`)]] : [] }]
-    const items = peerRows(v, ITEM, sessions.map(p => ({ label: peerName(p), count: '', peer: p }))).map((row, j) => {
+    const items = peerRows(v, ITEM, sessions.map(p => ({ label: peerName(p), count: p.sessionId === v.ownSessionId ? ' (this)' : '', peer: p }))).map((row, j) => {
       const p = sessions[j]!
       // A session with no name has its title for one already.
       return { ...row, notes: needsYou(p) && p.name !== undefined && p.title !== '' ? [[dim(`${NOTE}└ ${p.title}`)]] : [] }
@@ -1835,7 +1873,7 @@ function sessionsSection(v: View, itemRoom = Infinity): Section | undefined {
     return [folder, ...kept, { line: [dim(`${ITEM}… ${items.length - kept.length} more`)] }]
   })
   if (shown.length < folders.length) rows.push({ line: [dim(`… ${folders.length - shown.length} more`)] })
-  const head = [seg(`${others.length} active`)]
+  const head = [seg(`${running.length} active`)]
   return { title: 'Sessions', topRight: head, ruleRight: head, rows }
 }
 
@@ -1845,30 +1883,46 @@ const FILES_SHOWN_FRAMED = 4
 const FILES_SHOWN_UNFRAMED = 2
 const LETTER_COLOR: Record<FileRow['letter'], string> = { M: 'warning', A: 'success', D: 'error', R: 'warning', U: 'error' }
 
-/** The files git says changed since the conversation began, the latest change first, each with git's own figures. */
+/**
+ * The files git says changed since the conversation began, each with git's own figures: the repository changed last
+ * first, and in it the latest change. A repository is named once there is one to tell from the session's own.
+ */
 function filesSection(v: View): Section | undefined {
-  const { rows: files, unknown } = v.a.files
-  if (files.length === 0 && unknown === undefined) return undefined
-  // A zero is left out: an untracked file has no figures at all, the engine counting no lines for it.
+  const newest = (repository: RepositoryFiles) => repository.rows[0]?.changedAt ?? 0
+  const repositories = v.a.files.filter(r => r.rows.length > 0 || r.unknown !== undefined).sort((x, y) => newest(y) - newest(x))
+  if (repositories.length === 0) return undefined
+  // A zero is left out: an untracked file has no figures at all, git counting no lines for it.
   const figures = (added: number, removed: number, isDim = false): Line => [
     ...(added > 0 ? [seg(`+${k(added)}`, isDim ? { dim: true } : { color: 'success' })] : []),
     ...(removed > 0 ? [seg(`${added > 0 ? ' ' : ''}−${k(removed)}`, isDim ? { dim: true } : { color: 'error' })] : []),
   ]
-  // The reason takes one of the rows: the box is no taller for it.
-  const shown = files.slice(0, (v.isRoomy ? FILES_SHOWN_ROOMY : v.isFramed ? FILES_SHOWN_FRAMED : FILES_SHOWN_UNFRAMED) - (unknown === undefined ? 0 : 1))
   // A row's room, as bodyLine lays it out: the margins, the letter and its space, the figures and theirs.
   const inner = v.width - (v.isFramed ? 4 : 2)
-  const rows: Row[] = shown.map(f => {
-    // A file git no longer lists (committed, or put back) keeps the last figures it had, dim.
-    const right = figures(f.added, f.removed, !f.isInDiff)
-    const path = cutStart(f.path, inner - 2 - lineCells(right) - (right.length > 0 ? 1 : 0))
-    return { line: f.isInDiff ? [seg(f.letter, { color: LETTER_COLOR[f.letter] }), seg(` ${path}`)] : [dim(`${f.letter} ${path}`)], right }
-  })
-  if (shown.length < files.length) rows.push({ line: [dim(`… ${files.length - shown.length} more`)] })
-  if (unknown !== undefined) rows.push({ line: [dim(`not read: ${unknown}`)] })
-  const total = figures(files.reduce((n, f) => n + f.added, 0), files.reduce((n, f) => n + f.removed, 0))
-  const head: Line = files.length === 0 ? [] : [
-    seg(`${files.length} ${files.length === 1 ? 'file' : 'files'}`), ...(total.length > 0 ? [dim(' · '), ...total] : []),
+  const isNamed = repositories.length > 1 || !repositories[0]!.isStart
+  const rows: Row[] = []
+  let room = v.isRoomy ? FILES_SHOWN_ROOMY : v.isFramed ? FILES_SHOWN_FRAMED : FILES_SHOWN_UNFRAMED
+  let shownCount = 0
+  for (const { root, rows: files, unknown } of repositories) {
+    // A name with nothing beneath it would say less than one more in the count below.
+    if (room < (isNamed ? 2 : 1)) break
+    if (isNamed) rows.push({ line: [dim(cutStart(printable(projectOf(root)), inner))] })
+    // The name and the reason take their rows from the files: the box is no taller for them.
+    const shown = files.slice(0, room - (isNamed ? 1 : 0) - (unknown === undefined ? 0 : 1))
+    for (const f of shown) {
+      // A file git no longer lists (committed, or put back) keeps the last figures it had, dim.
+      const right = figures(f.added, f.removed, !f.isInDiff)
+      const path = cutStart(f.path, inner - 2 - lineCells(right) - (right.length > 0 ? 1 : 0))
+      rows.push({ key: `file/${root}/${f.path}`, diffOf: { root, file: f }, line: f.isInDiff ? [seg(f.letter, { color: LETTER_COLOR[f.letter] }), seg(` ${path}`)] : [dim(`${f.letter} ${path}`)], right })
+    }
+    if (unknown !== undefined) rows.push({ line: [dim(`not read: ${unknown}`)] })
+    room -= shown.length + (isNamed ? 1 : 0) + (unknown === undefined ? 0 : 1)
+    shownCount += shown.length
+  }
+  const all = repositories.flatMap(repository => repository.rows)
+  if (shownCount < all.length) rows.push({ line: [dim(`… ${all.length - shownCount} more`)] })
+  const total = figures(all.reduce((n, f) => n + f.added, 0), all.reduce((n, f) => n + f.removed, 0))
+  const head: Line = all.length === 0 ? [] : [
+    seg(`${all.length} ${all.length === 1 ? 'file' : 'files'}`), ...(total.length > 0 ? [dim(' · '), ...total] : []),
   ]
   return { title: 'Files', topRight: head, ruleRight: head, rows }
 }
@@ -1914,27 +1968,31 @@ function beat($: EngineInterface): Promise<void> {
   return oneAtATime(beatRun, () => beatOnce($))
 }
 
+/** This session's own row, as it is now. */
+function ownRow(a: Activity, now: number, sessionId: string, shared: NonNullable<typeof sharing>): PeerRow {
+  const state = sessionState(a, activeStalls(a))
+  const isSameState = shared.label !== undefined && stateKind(state.label) === stateKind(shared.label)
+  return {
+    sessionId, name: sessionName, project: shared.project, title: a.turns[a.turns.length - 1]?.title ?? '',
+    state: state.label, color: state.color, waitingFor: state.waitingFor, since: isSameState ? shared.since : now, beatAt: now,
+    // Absent rather than empty, so a reader tells "not heard yet" from "none".
+    ...(a.context?.tokens === undefined ? {} : { context: { tokens: a.context.tokens, window: a.context.window, ...(a.context.compactAt === undefined ? {} : { compactAt: a.context.compactAt }) } }),
+    ...(a.rateLimits.length === 0 ? {} : { limits: a.rateLimits }),
+  }
+}
+
 /** Write this session's row, and read the others' into `peers`. */
 async function beatOnce($: EngineInterface): Promise<void> {
   if (sharing === undefined) return
   const [a, now, id] = await Promise.all([read($, activity), $.clock.now(), $.session.id()])
   // The session may have ended while this read.
   if (sharing === undefined) return
-  const state = sessionState(a, activeStalls(a))
-  if (sharing.label === undefined || stateKind(state.label) !== stateKind(sharing.label)) sharing = { ...sharing, since: now }
-  sharing = { ...sharing, label: state.label }
+  const row = ownRow(a, now, id, sharing)
+  sharing = { ...sharing, since: row.since, label: row.state }
   const key = `${PEER_PREFIX}${id}`
   // A /clear or a resume goes on under another id, and no session.start says so.
   if (sharing.lastKey !== undefined && sharing.lastKey !== key) await $.store.delete(sharing.lastKey)
   sharing = { ...sharing, lastKey: key }
-  const row: PeerRow = {
-    sessionId: id, name: sessionName, project: sharing.project, title: a.turns[a.turns.length - 1]?.title ?? '',
-    state: state.label, color: state.color, waitingFor: state.waitingFor, since: sharing.since, beatAt: now,
-    // Absent rather than empty, so a reader tells "not heard yet" from "none".
-    ...(a.context?.tokens === undefined ? {} : { context: { tokens: a.context.tokens, window: a.context.window, ...(a.context.compactAt === undefined ? {} : { compactAt: a.context.compactAt }) } }),
-    ...(a.rateLimits.length === 0 ? {} : { limits: a.rateLimits }),
-  }
-  if (sharing === undefined) return
   // A write not made (the lock not had in time) does not keep this session from reading the others.
   await quiet($.store.set(key, row))
   const others = byUrgency(Object.entries(await readRows($)).filter(([k, r]) => k !== key && isActive(r, now)).map(([, r]) => r))
@@ -1942,42 +2000,147 @@ async function beatOnce($: EngineInterface): Promise<void> {
   if (others.length > 0 || (await read($, peers)).length > 0) await update($, peers, () => others)
 }
 
-// The interactive session's folder while it runs: where git is asked what changed. Undefined for a -p run or an SDK
-// script, and once the session ends.
-let repoFolder: string | undefined
-// What git listed when the conversation began, by path: a file enters Files once it differs from it. Kept here, not
-// in the state: a reload or a new process takes it anew, and the rows already listed stay.
-let filesBaseline: Record<string, string> | undefined
+// Files' own state, kept here and not in `$.state`: a reload or a new process starts it anew, and the rows already
+// listed stay.
+// When the conversation began, for an interactive session while it runs; undefined, git is asked nothing.
+let filesSince: number | undefined
+let startFolder = ''
+let homeFolder: string | undefined
+// The repository of each folder asked about, by the folder; a folder in none is asked about again.
+const repositoryOf = new Map<string, string>()
+// What was already changed in a repository when the conversation began, by path: a file is listed once it differs.
+const filesBaselines = new Map<string, Record<string, string>>()
+// The calls the engine marked read-only at their permission check, until their batch is back.
+const readOnlyCalls = new Set<string>()
+const GIT_TIMEOUT_MS = 5000
+// No lock taken, so that a session's own `git commit` never fails on ours; no file monitor started; a path is a path.
+const READING_GIT = ['git', '--no-optional-locks', '--literal-pathspecs', '-c', 'core.fsmonitor=false']
 
+const foldersToRead = new Set<string>()
+let isEveryRepositoryAsked = false
 const filesRun: Run = { isAsked: false }
-function readFiles($: EngineInterface): Promise<void> {
+/** Ask git what changed in the repositories of `folders`; without them, in the start folder's and every one met since. */
+function readFiles($: EngineInterface, folders?: readonly string[]): Promise<void> {
+  if (filesSince === undefined) return Promise.resolve()
+  if (folders === undefined) isEveryRepositoryAsked = true
+  for (const folder of folders ?? [startFolder]) foldersToRead.add(folder)
   return oneAtATime(filesRun, () => readFilesOnce($))
 }
 
-/** Ask git what changed in the session's folder, and keep the files that changed since the conversation began. */
 async function readFilesOnce($: EngineInterface): Promise<void> {
-  const folder = repoFolder
-  if (folder === undefined) return
-  const copy = await $.vcs.detect({ path: folder })
-  if (copy === null) return
-  const [diff, status, now] = await Promise.all([
-    $.vcs.diff({ path: folder, vcs: copy.vcs, base: 'head', isStatOnly: true }),
-    // The letters alone come from the status: without it the diff's own word stands (changedFilesOf).
-    $.vcs.status({ path: folder }).catch(() => undefined),
-    $.clock.now(),
-  ])
-  if (diff.files === undefined) {
-    // No git here and no hook that answers for the system there is: nothing to say.
-    const reason = diff.unknown
-    if (reason !== null) await update($, activity, a => ({ ...a, files: { ...a.files, unknown: printable(reason) } }))
-    return
+  const folders = [...foldersToRead]
+  const isEveryRepository = isEveryRepositoryAsked
+  foldersToRead.clear()
+  isEveryRepositoryAsked = false
+  const roots = new Set<string>()
+  for (const folder of folders) {
+    const root = await findRepository($, folder)
+    if (root !== undefined) roots.add(root)
   }
-  const changedNow = changedFilesOf(diff.files, status?.changes)
-  // The snapshot is read as the rows are written: a /clear drops it first, so a read that began before the clear
-  // and lands after it becomes the new snapshot and lists nothing.
+  if (isEveryRepository) for (const { root } of (await read($, activity)).files) roots.add(root)
+  for (const root of roots) await quiet(readRepository($, root))
+}
+
+/** The root of the working copy a folder is in; undefined for a folder in none, gone, or on a machine with no git. */
+async function findRepository($: EngineInterface, folder: string): Promise<string | undefined> {
+  const known = repositoryOf.get(folder)
+  if (known !== undefined) return known
+  const found = await $.process.run(['git', 'rev-parse', '--show-toplevel'], { cwd: folder, timeoutMs: GIT_TIMEOUT_MS }).catch(() => undefined)
+  const root = found?.exitCode === 0 ? found.stdout.replace(/\r?\n$/, '') : ''
+  if (root === '') return undefined
+  repositoryOf.set(folder, root)
+  return root
+}
+
+/**
+ * git's list for one repository, or why there is none. Programs a repository's settings name are left out (a file
+ * monitor, an external diff, a text conversion), but a clean filter runs as it does for any `git status`.
+ */
+async function listChanged($: EngineInterface, root: string): Promise<{ files: ChangedFile[] } | { unknown: string }> {
+  // A worktree taken away has nothing changed: its rows stay, dim.
+  if (!(await $.fs.exists(root))) return { files: [] }
+  const [status, numstat] = await Promise.all([
+    $.process.run([...READING_GIT, 'status', '--porcelain=v2', '-z', '--untracked-files=all', '--ignore-submodules=dirty'], { cwd: root, timeoutMs: GIT_TIMEOUT_MS }),
+    $.process.run([...READING_GIT, 'diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', '--numstat', '-z', '-M', 'HEAD'], { cwd: root, timeoutMs: GIT_TIMEOUT_MS }),
+  ])
+  if (status.exitCode !== 0) return { unknown: printable(status.stderr.split('\n')[0] || 'git gave no reason') }
+  // With no commit yet there is no HEAD to count lines against: the files are listed without.
+  const files = changedFilesOf(status.stdout, numstat.exitCode === 0 ? numstat.stdout : '')
+  return status.isStdoutTruncated || files.length > MAX_CHANGED_FILES ? { unknown: `more than ${MAX_CHANGED_FILES} changed files` } : { files }
+}
+
+// The engine draws no more than 100,000 characters in one drawing.
+const MAX_DIFF_CHARS = 95_000
+
+/** One file's hunks against HEAD, or why there are none to draw. Read-only, as `listChanged`. */
+async function diffOfFile($: EngineInterface, root: string, file: FileRow): Promise<{ hunks: string } | { unknown: string }> {
+  const at = { cwd: root, timeoutMs: GIT_TIMEOUT_MS }
+  const tracked = await $.process.run([...READING_GIT, 'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--ignore-submodules=dirty', '-M', 'HEAD', '--', ...(file.renamedFrom === undefined ? [] : [file.renamedFrom]), file.path], at)
+  let diff = tracked
+  if (tracked.stdout === '') {
+    // git compares nothing for a file it does not track: such a one is held against an empty file.
+    const untracked = await $.process.run([...READING_GIT, 'ls-files', '--others', '--exclude-standard', '-z', '--', file.path], at)
+    if (untracked.stdout === '') return { unknown: tracked.exitCode === 0 ? 'no change against HEAD now: committed, or put back' : printable(tracked.stderr.split('\n')[0] || 'git gave no reason') }
+    diff = await $.process.run([...READING_GIT, 'diff', '--no-index', '--no-ext-diff', '--no-textconv', '--no-color', '--', '/dev/null', file.path], at)
+  }
+  const hunks = hunksOf(diff.stdout)
+  if (hunks === '') return { unknown: 'no lines to show: empty, binary, or only its mode or name changed' }
+  return hunks.length > MAX_DIFF_CHARS ? { unknown: `too long to draw: ${k(hunks.split('\n').length)} lines` } : { hunks }
+}
+
+// The text of the diff pane. Not in `$.state`, which outlives the process: a file's content is kept nowhere.
+let openedHunks: string | undefined
+let diffsAsked = 0
+
+/** Put one file's changes in the diff pane, which the press has opened. */
+async function showDiff($: EngineInterface, root: string, file: FileRow): Promise<void> {
+  const asked = (diffsAsked += 1)
+  openedHunks = undefined
+  await update($, openedDiff, () => ({ root, path: file.path }))
+  const answer = await diffOfFile($, root, file).catch(() => ({ unknown: 'git did not answer' }))
+  const readAt = await $.clock.now()
+  // Another file pressed meanwhile is the one to show.
+  if (asked !== diffsAsked) return
+  openedHunks = 'hunks' in answer ? answer.hunks : undefined
+  await update($, openedDiff, () => ({ root, path: file.path, readAt, ...('unknown' in answer ? { unknown: answer.unknown } : {}) }))
+}
+
+/** When a changed file was last touched. A deletion or a rename leaves no time on the file: the folder that held it has it. */
+async function touchedAt($: EngineInterface, root: string, file: ChangedFile): Promise<number> {
+  const own = await $.fs.stat(`${root}/${file.path}`).catch(() => undefined)
+  if (own !== undefined && file.letter !== 'D' && file.letter !== 'R') return own.mtimeMs
+  for (let path = file.path; path !== '';) {
+    path = path.slice(0, Math.max(0, path.lastIndexOf('/')))
+    const folder = await $.fs.stat(`${root}/${path}`).catch(() => undefined)
+    if (folder !== undefined) return Math.max(folder.mtimeMs, file.letter === 'R' ? own?.mtimeMs ?? 0 : 0)
+  }
+  return 0
+}
+
+async function readRepository($: EngineInterface, root: string): Promise<void> {
+  const since = filesSince
+  const listed = await listChanged($, root).catch(() => ({ unknown: 'git did not answer' }))
+  const changedNow = 'files' in listed ? listed.files : []
+  // A repository is often met through the command that has just written in it: at its first read, what was there
+  // before the conversation is told by its time.
+  const isFirstRead = 'files' in listed && !filesBaselines.has(root)
+  const times = isFirstRead ? await Promise.all(changedNow.map(file => touchedAt($, root, file))) : []
+  const now = await $.clock.now()
   await update($, activity, a => {
-    const baseline = (filesBaseline ??= signaturesOf(changedNow))
-    return { ...a, files: { rows: trackFiles(a.files.rows, baseline, changedNow, now) } }
+    const found = a.files.find(repository => repository.root === root) ?? { root, isStart: root === repositoryOf.get(startFolder), rows: [] }
+    let changed: RepositoryFiles
+    if ('unknown' in listed) changed = { ...found, unknown: listed.unknown }
+    else {
+      let baseline = filesBaselines.get(root)
+      if (baseline === undefined) {
+        // A read that began before a /clear and lands after it lists nothing: all it found is from before.
+        const isSameConversation = isFirstRead && since !== undefined && since === filesSince
+        baseline = signaturesOf(isSameConversation ? changedNow.filter((_, i) => times[i]! < since) : changedNow)
+        filesBaselines.set(root, baseline)
+      }
+      changed = { root, isStart: found.isStart, rows: trackFiles(found.rows, baseline, changedNow, now) }
+    }
+    return { ...a, files: a.files.includes(found) ? a.files.map(repository => (repository === found ? changed : repository)) : [...a.files, changed] }
   })
 }
 
@@ -2035,12 +2198,13 @@ export const register: Register = (on, options) => {
     // No beat may write the row back once it is gone; a /clear or a resume goes on sharing under its new id.
     if (e.reason !== 'clear' && e.reason !== 'resume') {
       sharing = undefined
-      repoFolder = undefined
+      filesSince = undefined
     }
     const answered = await next(e)
     if (e.reason === 'clear' || e.reason === 'resume') {
       // Dropped before the pane starts over: what changed before the clear is not the new conversation's.
-      filesBaseline = undefined
+      if (filesSince !== undefined) filesSince = await $.clock.now()
+      filesBaselines.clear()
       await quiet(update($, activity, () => EMPTY))
       void quiet(readFiles($))
     }
@@ -2061,10 +2225,12 @@ export const register: Register = (on, options) => {
     await $.command.register({ name: 'loopscope', description: 'Open the loopscope pane: the agent loop, request by request' })
     void $.ui.open({ id: PANE, title: 'loopscope' })
     sharing = undefined
-    repoFolder = e.isInteractive ? e.cwd : undefined
-    void quiet(readFiles($))
     if (e.isInteractive) {
       const now = await $.clock.now()
+      filesSince = now
+      startFolder = e.cwd
+      homeFolder = await $.env.get('HOME').catch(() => undefined)
+      void quiet(readFiles($))
       sharing = { project: projectOf(e.cwd), since: now }
       // The first session to start with none other active clears the store; otherwise only the stale rows go.
       void quiet((async () => {
@@ -2131,6 +2297,7 @@ export const register: Register = (on, options) => {
       return withTurn(closed, closed.turn, t => ({ ...t, durationMs: now - t.startedAt, end: e.reason }))
     }))
     if (e.agentId === undefined) {
+      readOnlyCalls.clear()
       void quiet(refreshAgents($))
       void quiet(readFiles($))
     }
@@ -2174,6 +2341,7 @@ export const register: Register = (on, options) => {
         cache: cache ?? a.cache,
         // What fills it is kept until the next breakdown.
         context: { ...a.context, ...context },
+        contextFills: e.changed.includes('context') && context.tokens !== undefined ? [...a.contextFills, context.tokens].slice(-MAX_CONTEXT_FILLS) : a.contextFills,
         rateLimits,
         // A positive estimate is a response billed already: a resumed session with a key is known at once.
         billing: billingOf(a.billing, rateLimits, a.steps.length > 0 || (e.cost?.usd ?? 0) > 0),
@@ -2288,6 +2456,7 @@ export const register: Register = (on, options) => {
       try {
         const startedAt = await $.clock.now()
         runningTools.add(id)
+        if (e.isReadOnly) readOnlyCalls.add(id)
         await update($, activity, a =>
           (a.tools.some(t => t.id === id) ? a : addCall(a, toolRow(String(e.tool), e.input, id, e.agentId, startedAt, a.turn))))
       } catch {}
@@ -2476,6 +2645,9 @@ export const register: Register = (on, options) => {
     const now = await $.clock.now()
     // Rows gone stale since the last read: a session whose reads fail would keep them otherwise.
     const others = shownPeers.filter(row => isActive(row, now))
+    // This session is one of them, as it is now and not as its last beat said: the state line above is as live.
+    const own = others.length === 0 || sharing?.lastKey === undefined ? undefined : ownRow(a, now, sharing.lastKey.slice(PEER_PREFIX.length), sharing)
+    const sessions = own === undefined ? others : byUrgency([own, ...others])
     const width = Math.max(30, e.props.bodyColumns)
     const height = Math.max(12, e.props.scroll.bodyRows)
     const canFrame = height >= FRAMED_ROWS && e.props.placement !== 'inline'
@@ -2495,32 +2667,38 @@ export const register: Register = (on, options) => {
     let isFramed = false
     let sections: Section[] = []
     for (const layout of layouts) {
-      const v: View = { a, now, width, ...layout, who, agentById, stalls, churn, open, chatRefusal: refusal, isFooterOn: options.footer === true, limits: notifySettings.limits, peers: others }
+      const v: View = { a, now, width, ...layout, who, agentById, stalls, churn, open, chatRefusal: refusal, isFooterOn: options.footer === true, limits: notifySettings.limits, sessions, ownSessionId: own?.sessionId }
       isFramed = layout.isFramed
       const isStuckOrWaiting = stalls.length > 0 || a.waiting !== undefined || a.personWait !== undefined
       const present = (list: (Section | undefined)[]) => list.filter((section): section is Section => section !== undefined)
       const rowsOf = (list: Section[], openKey: string) => list.reduce((n, section) => n + sectionRows(section, isFramed, openKey), 0)
       const sectionsOf = (view: View, itemRoom?: number) => present([
-        nowSection(view), sessionsSection(view, itemRoom), contextSection(view), filesSection(view), permissionsSection(view, isStuckOrWaiting, itemRoom),
+        nowSection(view), sessionsSection(view, itemRoom), contextSection(view), permissionsSection(view, isStuckOrWaiting, itemRoom),
       ])
       // The layout is chosen with every row closed, a folder of Sessions and a Permissions group too: a row opened
       // must not change the layout under the press and take the row away with it.
-      const closed = sectionsOf({ ...v, open: '' })
+      const files = present([filesSection(v)])
+      const closed = [...sectionsOf({ ...v, open: '' }), ...files]
       // The state line is one line; frames stand one blank line apart.
       const room = height - 1 - (isFramed ? 2 + closed.length : 1)
       const spare = room - rowsOf(closed, '')
       const fits = spare >= 3
       // What an open group lists takes the room Turns can spare.
-      sections = sectionsOf(v, Math.max(1, spare - 3))
-      sections.push(turnsSection(v, room - rowsOf(sections, open)))
+      const above = sectionsOf(v, Math.max(1, spare - 3))
+      sections = [...above, turnsSection(v, room - rowsOf([...above, ...files], open)), ...files]
       if (fits) break
     }
 
     const lineElement = (line: Line, key: number) => (
       <Text key={`line${key}`}>{line.map((s, i) => <Text key={`seg${i}`} color={s.color} dimColor={s.dim} bold={s.bold} inverse={s.inverse}>{s.text}</Text>)}</Text>
     )
-    const title = (text: string): Line => [seg(text, { bold: true, color: 'claude' })]
     const press = (row: Row, isOpen: boolean) => () => {
+      if (row.diffOf !== undefined) {
+        // Opened in the press itself, as the person's own, and filled once git has answered.
+        void $.ui.open({ id: DIFF_PANE, title: 'diff', focus: true, closeOnEscape: true })
+        void quiet(showDiff($, row.diffOf.root, row.diffOf.file))
+        return
+      }
       const path = row.target ?? row.key!
       void update($, expanded, current => (current === path ? parentPath(path) : path))
       // The person's own press may move the transcript to the call's row. Where none scrolls, or the row is in
@@ -2537,12 +2715,10 @@ export const register: Register = (on, options) => {
     }
 
     const drawSection = (section: Section, index: number) => {
-      const top = isFramed
-        ? borderLine('╭', '─', title(section.title), section.topRight ?? [], width)
-        : borderLine('', '', title(section.title), section.ruleRight ?? section.topRight ?? [], width)
+      const top = titleLine(section.title, (isFramed ? section.topRight : section.ruleRight ?? section.topRight) ?? [], width, isFramed)
       const rows = section.rows.flatMap((row, i) => {
         const isButton = row.key !== undefined
-          && ((row.details?.length ?? 0) > 0 || row.target !== undefined || row.opens === true || row.viewAgentId !== undefined)
+          && ((row.details?.length ?? 0) > 0 || row.target !== undefined || row.opens === true || row.viewAgentId !== undefined || row.diffOf !== undefined)
         const isOpen = isButton && row.key === open
         const details = isOpen ? row.details ?? [] : []
         const lines = [
@@ -2558,7 +2734,7 @@ export const register: Register = (on, options) => {
         <Box key={`section${index}`} flexDirection="column" marginTop={isFramed && index > 0 ? 1 : 0}>
           {lineElement(top, 0)}
           {rows}
-          {isFramed && lineElement(borderLine('╰', '─', section.bottomLeft ?? [], [], width), 1)}
+          {isFramed && lineElement(closingLine(section.bottomLeft, width), 1)}
         </Box>
       )
     }
@@ -2567,6 +2743,21 @@ export const register: Register = (on, options) => {
       <Box flexDirection="column">
         {lineElement(bodyLine(state.left, state.right, width, false, false), -1)}
         {sections.map(drawSection)}
+      </Box>
+    )
+  })
+
+  on('ui.render', { component: 'Pane', requestId: DIFF_PANE }, async ($, e) => {
+    const { Box, Code, Text } = $.ui.resolve(e)
+    const shown = await read($, openedDiff)
+    const width = Math.max(30, e.props.bodyColumns)
+    const isRead = shown?.readAt !== undefined
+    return (
+      <Box flexDirection="column">
+        <Text bold>{shown === null ? 'No file pressed yet.' : cutStart(printable(`${projectOf(shown.root)}/${shown.path}`), width)}</Text>
+        <Text dimColor wrap="truncate-end">{isRead ? `against HEAD at ${clockTime(shown.readAt!)} · esc closes` : shown === null ? ' ' : 'reading…'}</Text>
+        {isRead && openedHunks === undefined && <Text>{shown.unknown ?? 'press the file again to read it'}</Text>}
+        {isRead && openedHunks !== undefined && <Box flexDirection="column" overflowY="scroll"><Code format="diff" path={shown.path} source={openedHunks} /></Box>}
       </Box>
     )
   })
