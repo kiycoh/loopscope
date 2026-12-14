@@ -10,8 +10,8 @@ Specs: [0.2](loopscope-0.2-design.md) · [0.4](superpowers/specs/2026-12-09-loop
 [0.8](superpowers/specs/2026-12-12-loopscope-files-design.md) ·
 [0.8, Sessions by folder](superpowers/specs/2026-12-13-loopscope-sessions-by-folder-design.md) ·
 [0.8, agent row](superpowers/specs/2026-12-12-loopscope-agent-row-design.md) ·
-[next, Files by git](superpowers/specs/2026-12-14-loopscope-files-by-git-design.md) ·
-[next, boxes and curve](superpowers/specs/2026-12-14-loopscope-boxes-and-curve-design.md). 0.6 has no spec: its decisions come from the owner's
+[0.9, Files by git](superpowers/specs/2026-12-14-loopscope-files-by-git-design.md) ·
+[0.9, boxes and curve](superpowers/specs/2026-12-14-loopscope-boxes-and-curve-design.md). 0.6 has no spec: its decisions come from the owner's
 review of a mockup (2026-12-10) and are recorded here.
 
 ## Whole product

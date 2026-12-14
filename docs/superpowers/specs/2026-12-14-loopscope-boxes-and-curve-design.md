@@ -1,6 +1,6 @@
 # loopscope: lighter boxes, a context curve, a file's diff, this session in Sessions
 
-Status: owner's decisions of 2026-12-14, taken in conversation. Not released.
+Status: owner's decisions of 2026-12-14, taken in conversation. Released in 0.9.0.
 
 ## Decisions (owner, 2026-12-14)
 
