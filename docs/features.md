@@ -17,6 +17,8 @@ review of a mockup (2026-12-10) and are recorded here.
 - Visibility only: no side effects on Claude Code. Never hook `tool.call`, `tool.run` (documented effects);
   `classic.PreToolUse` avoided as a precaution. Every hook returns what `next(e)` answered. (2026-12-09)
   Yielded for Files: the mod has Claude Code run its own read-only `git diff` and `git status`. (0.8)
+- Introduced by what it shows (what Claude Code is doing, what it costs, when it is stuck), not as "an oscilloscope
+  for the agent loop": the first line must explain itself. (2026-12-14)
 - Live only: no history; `/usage`, `session-report`, ccusage cover that. (0.4) Exception: the shared session store
   (0.7), which keeps nothing once the sessions are gone.
 - Units follow billing: plan in tokens and windows, dollars only as `≈$ … not billed` in details; API key `~$`. (0.4)

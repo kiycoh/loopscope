@@ -1,8 +1,10 @@
 # loopscope
 
-An oscilloscope for Claude Code's agent loop: what it's doing, where its calls go, when it's stuck.
+See what Claude Code is doing while it works, and get told when it is stuck in a loop.
 
-Install this [mod](https://code.claude.com/docs/en/plugins/mods/overview) and a pane beside the chat shows, live, what each turn does and costs and when a loop goes in circles; it reads Claude Code's own events and only watches.
+loopscope adds a live pane beside the chat: which tool Claude is calling, what each turn costs, what fills the context, who decided each permission. When Claude makes the same call or hits the same error three times in a row, the pane says `STUCK ×3` and you get a desktop notification. Stopping it is up to you.
+
+It makes no network requests and changes nothing Claude does. It writes one small file under `~/.claude`, and it has Claude Code run `git diff` and `git status` to list the files that changed ([details](#privacy-and-side-effects)). It is a [mod](https://code.claude.com/docs/en/plugins/mods/overview), a plugin whose code runs inside Claude Code.
 
 ![loopscope's pane through one Claude Code turn: thinking, a read, an Explore agent, then the same failing npm test three times, caught as STUCK ×3](.github/assets/demo.gif)
 
@@ -10,34 +12,41 @@ Install this [mod](https://code.claude.com/docs/en/plugins/mods/overview) and a 
 
 Requires Claude Code v2.1.346 or later.
 
-From your shell:
-
 ```bash
 claude plugin marketplace add kiycoh/loopscope
 claude plugin install loopscope@kiycoh
 ```
 
-Or from inside a session:
+Inside a session, use the same commands with `/plugin` in place of `claude plugin`.
 
-```text
-/plugin marketplace add kiycoh/loopscope
-/plugin install loopscope@kiycoh
-```
+The install says that four options are not set yet. Each has a default, so you can leave them (see [Options](#options)).
 
-No configuration is needed: the install says four options are not set yet, and each has a default (see [Options](#options)). The pane opens by itself when a session starts and the terminal is wide enough. Run `/loopscope` to open it later. It was drawn for 60 columns; in a narrower pane rows are cut to fit.
+The pane opens by itself when a session starts, if the terminal is wide enough. Otherwise run `/loopscope` to open it. It is designed for 60 columns, and a narrower pane cuts its rows to fit.
+
+## Privacy and side effects
+
+- **It sends nothing.** loopscope makes no network requests.
+- **It stores one small file.** Each running session keeps one row in a JSON file under `~/.claude`, so that your other sessions can list it: its id, name, folder, state, context fill, plan limits and last turn's title, which is the first line of your prompt. It does not read your transcript files. The row goes when the session ends, and the file is cleared when the last one does. The rest of what the pane shows lives in the session, and `/clear` starts it over.
+- **It runs no program of its own.** To list the files that changed it asks Claude Code, which runs its own read-only `git diff` and `git status` in the session's folder. Claude Code sends the desktop notifications too.
+- **It decides nothing.** It listens to permission checks, the model's output and tool results, and returns each as it came. It has no hook on `tool.call`, `tool.run` or `classic.PreToolUse`.
 
 ## What you see
 
-- **State line:** the pane's first line, always there: `IDLE`, `AGENTS ×N` (subagents still at work after the turn), `WAITING`, `THINKING`, `WRITING`, `CALLING ×N`, `STUCK ×N` or `WAITING ON YOU` (a permission, a question or a dialog), and the last turn with its time.
-- **Now:** what runs now and what needs you, station by station (`you`, `model`, `files`, `shell`, `browser`, `web`, `mcp`, `agents`, `skills`, `other`, `hooks`), each anomaly under its station: a stuck loop, an agent over its limit, a failed, fallen-back or slow request, a slow hook, work done over.
-- **Sessions:** your other Claude Code sessions on this machine by folder, the ones waiting on you first; a folder opens to each of its sessions by the name you gave it and what it is doing.
-- **Context:** how full it is and when it compacts next, what every request carries before the conversation, the tool results that grew the prompt, and each compaction.
-- **Files:** the files changed in the repository since the session began, whoever changed them (an edit, a shell command, your editor), each with git's letter and its lines added and removed.
-- **Permissions:** every call by outcome (ok, failed, refused, waiting), each group opening to its calls with who decided each (`your rule`, `auto`, `hook`, `you`, `host`) and the reason; after three approvals one allow rule would cover, it suggests the rule.
-- **Turns:** each turn of the main thread with its duration and spend (tokens on a subscription); opened, where its time went (model, tools, you, hooks) and its requests, calls, agents and hooks.
-- **Agent rows:** Claude Code's own row for each subagent, with the call it is running, `▲ stuck ×N`, `▲ over limit`, and its spend with an API key.
-- **Band and notifications:** a row above the prompt while a loop is stuck, and a desktop notification when a loop gets stuck or an agent passes its limit.
-- **Footer:** off by default; the model, context, limit windows, spend with an API key, cache, and think, tool and write time, under the prompt.
+The pane's sections, from top to bottom. A section with nothing to show is left out. Where a row has details, click it or press Enter on it to open them.
+
+- **State line:** what the session is doing right now. `THINKING`, `WRITING` and `CALLING ×2` (two tool calls running) say what Claude is at. `WAITING ON YOU` means a permission, a question or a dialog needs your answer, and `STUCK ×3` that the same call or the same error came three times in a row. The rest are `WAITING` (for the model), `AGENTS ×2` (the turn is over, two subagents still work) and `IDLE`. On the right, the last turn and how long it took.
+- **Now:** one row for each kind of work (`model`, `files`, `shell`, `browser`, `web`, `mcp`, `agents`, `skills`, `other`, `hooks`) with the call running or the last one, and a `you` row while a permission waits on your answer. Problems appear under the row they belong to: a stuck loop, a subagent over the limit you set in [Options](#options), a slow or failed request, a slow hook, a file read again for nothing.
+- **Sessions:** your other Claude Code sessions on this machine, grouped by folder, the ones waiting on you first. Open a folder to see each session by the name you gave it.
+- **Context:** how full the context is and when it will compact next, what every request carries before the conversation itself, the tool results that added the most, and past compactions.
+- **Files:** the files changed in the repository since the session began, each with git's status letter and its lines added and removed. git cannot say who changed a file, so your own edits are listed too.
+- **Permissions:** every call, grouped by outcome (ok, failed, refused, waiting), with who decided it and why: `your rule`, `auto`, `hook`, `you` or `host` (the program Claude Code runs in). Once you have approved three calls that a single allow rule would cover, it shows you the rule; adding it is up to you.
+- **Turns:** how long each turn took and what it spent, in tokens on a subscription and in estimated dollars with an API key. Open a turn to see where its time went (model, tools, you, hooks) and every request, call, agent and hook in it.
+
+Outside the pane:
+
+- **Subagent rows:** Claude Code's own row for each subagent also shows the call it is running, whether it is stuck or over its limit and, with an API key, what it has spent.
+- **Alerts:** a row above the prompt while a loop is stuck, and a desktop notification when a loop gets stuck or a subagent passes its limit.
+- **Footer:** the model, context, plan limits (or spend, with an API key), cache, and think, tool and write time, under the prompt. It is off by default.
 
 <details>
 <summary>The pane as text</summary>
@@ -66,30 +75,26 @@ No configuration is needed: the install says four options are not set yet, and e
 ╰───────────────────────────────────────────────────────────
 ```
 
+In Now, the number on a row counts that kind of work over the session: five shell commands here, the last three the same failing test.
+
 </details>
-
-## It only watches
-
-- **Live only:** it shows the session in front of you and keeps nothing after it; `/clear` starts the pane over.
-- **Local only:** the mod makes no network requests. Its only file is its own store under `~/.claude`, where each running session keeps one row for the others to read, cleared when the last one ends. For Files it asks Claude Code what changed, and Claude Code runs its own read-only `git diff` and `git status` in the session's folder; nothing else is run.
-- **It watches; it does not decide:** every hook returns exactly what the chain beneath it answered, and none is on `tool.call`, `tool.run` or `classic.PreToolUse`.
 
 ## Options
 
-Options, in `/config` or in your settings:
+Set these in `/config` or in your settings file:
 
 | Option | Default | What it does |
 | --- | --- | --- |
-| `footer` | `false` | Draw the instruments under the prompt. |
-| `notify` | `true` | A desktop notification when a loop gets stuck or an agent passes its limit. |
-| `agentLimitUsd` | `0` (off) | With an API key: mark an agent whose estimate passes this many dollars. |
-| `agentLimitTokens` | `0` (off) | On a subscription: mark an agent whose row passes this many tokens (its latest request's input and all its output, as Claude Code's agent row counts them). |
+| `footer` | `false` | Show the model, context, plan limits, cache and times under the prompt. |
+| `notify` | `true` | Send a desktop notification when a loop gets stuck or a subagent passes its limit. |
+| `agentLimitUsd` | `0` (off) | With an API key: mark a subagent whose estimated cost passes this many dollars. |
+| `agentLimitTokens` | `0` (off) | On a subscription: mark a subagent that passes this many tokens, as Claude Code's own row counts them (its latest request's input and all its output). |
 
 ```json
 { "pluginConfigs": { "loopscope@kiycoh": { "options": { "footer": true, "agentLimitTokens": 200000 } } } }
 ```
 
-Every section in full, the glossary and the limits: [docs/reference.md](docs/reference.md). To work on the mod: [CONTRIBUTING.md](CONTRIBUTING.md).
+[docs/reference.md](docs/reference.md) describes every section in full, with a glossary and the known limits. To work on the mod, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
