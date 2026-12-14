@@ -630,13 +630,13 @@ async function watchHooks<R>($: EngineInterface, e: ClassicEvent, next: (e: neve
           const errored = turnError === undefined ? a : withTurn(a, a.turn, t => ({ ...t, error: turnError }))
           if (!hasRun) return errored
           const turn = runningTurn(a) !== undefined || !BEFORE_TURN.has(e.hook_event_name) ? a.turn : a.turn + 1
-          const found = a.hooks.find(h => h.turn === turn && h.event === e.hook_event_name)
+          const found = a.hooks.find(hook => hook.turn === turn && hook.event === e.hook_event_name)
             ?? { turn, event: e.hook_event_name, runs: 0, ms: 0, maxMs: 0, injectedChars: 0, blocks: 0 }
           const counted = {
             ...found, runs: found.runs + 1, ms: found.ms + ms, maxMs: Math.max(found.maxMs, ms),
             injectedChars: found.injectedChars + injectedChars, blocks: found.blocks + blocks,
           }
-          const hooks = [...a.hooks.filter(h => h !== found && h.turn > a.turn - MAX_TURNS), counted]
+          const hooks = [...a.hooks.filter(hook => hook !== found && hook.turn > a.turn - MAX_TURNS), counted]
           return e.agent_id === undefined
             ? withTurn({ ...errored, hooks }, turn, t => ({ ...t, hooksMs: t.hooksMs + ms }))
             : { ...errored, hooks }
@@ -780,7 +780,7 @@ const heat = (percent: number) => (percent >= 80 ? 'error' : percent >= 60 ? 'wa
 
 // Terminal cells: wide East Asian characters and emoji take two, combining marks none.
 const WIDE = /[ᄀ-ᅟ⺀-〾ぁ-㏿㐀-䶿一-鿿ꀀ-꓏가-힣豈-﫿︰-﹏＀-｠￠-￦\u{1f300}-\u{1faff}\u{20000}-\u{3fffd}]/u
-const ZERO_WIDTH = /[̀-ͯ​-‏︀-️]/u
+const ZERO_WIDTH = /[\u0300-\u036f\u200b-\u200f\ufe00-\ufe0f]/u
 const charCells = (ch: string) => (ZERO_WIDTH.test(ch) ? 0 : WIDE.test(ch) ? 2 : 1)
 export function cells(text: string): number {
   let count = 0
@@ -1294,8 +1294,8 @@ function nowSection(v: View): Section | undefined {
         events.push({ station, row: { ...pointer('rewrote'), line: [seg(`▲ rewrote ${k(s.cacheMissTokens)}`, warning), where] } })
       }
     }
-    for (const h of a.hooks.filter(h => h.turn === turn.turn && h.maxMs >= SLOW_HOOK_MS)) {
-      events.push({ station: 'hooks', row: { key: `now:hook:${h.event}`, target: `turn:${turn.turn}/hooks`, line: [seg('▲ slow hook', warning), dim(`  ${h.event}`)], right: [seg(secs(h.maxMs))] } })
+    for (const hook of a.hooks.filter(hook => hook.turn === turn.turn && hook.maxMs >= SLOW_HOOK_MS)) {
+      events.push({ station: 'hooks', row: { key: `now:hook:${hook.event}`, target: `turn:${turn.turn}/hooks`, line: [seg('▲ slow hook', warning), dim(`  ${hook.event}`)], right: [seg(secs(hook.maxMs))] } })
     }
     for (const c of v.churn) {
       events.push({
@@ -1362,7 +1362,7 @@ function nowSection(v: View): Section | undefined {
   // shortcut: a.hooks keeps each event's totals per turn for the last turns, not single runs: no run in progress, no last
   // run's time, and the count covers the turns kept; keep runs with their times if this row should say more.
   const lastHook = a.hooks[a.hooks.length - 1]
-  const hookRuns = a.hooks.reduce((n, h) => n + h.runs, 0)
+  const hookRuns = a.hooks.reduce((n, hook) => n + hook.runs, 0)
   add('hooks', stationRow(dim('·'), 'hooks', lastHook === undefined ? [] : [dim(lastHook.event)], hookRuns > 0 ? hookRuns : undefined, '', false), false, hookRuns > 0)
 
   if (rows.length === 0) return undefined
@@ -1631,14 +1631,14 @@ function agentItem(v: View, ag: AgentRow, key: string): Row {
   }
 }
 
-const hookItem = (h: HookCost): Row => ({
+const hookItem = (hook: HookCost): Row => ({
   line: [
-    seg(`${ITEM}${h.event}  `),
-    dim(`${h.runs}×`),
-    ...(h.injectedChars > 0 ? [dim(`  +${k(h.injectedChars)} chars`)] : []),
-    ...(h.blocks > 0 ? [seg(`  blocked ${h.blocks}×`, { color: 'warning' })] : []),
+    seg(`${ITEM}${hook.event}  `),
+    dim(`${hook.runs}×`),
+    ...(hook.injectedChars > 0 ? [dim(`  +${k(hook.injectedChars)} chars`)] : []),
+    ...(hook.blocks > 0 ? [seg(`  blocked ${hook.blocks}×`, { color: 'warning' })] : []),
   ],
-  right: [seg(secs(h.ms))],
+  right: [seg(secs(hook.ms))],
 })
 
 const withGap = (text: string) => (text === '' ? [] : [seg(`  ${text}`)])
@@ -1663,8 +1663,8 @@ function groupItems(items: Row[], open: string, total: number): Row[] {
 function turnChildren(v: View, t: TurnRow): Row[] {
   const { a, open } = v
   const base = `turn:${t.turn}`
-  const hooks = a.hooks.filter(h => h.turn === t.turn).sort((x, y) => y.ms - x.ms)
-  const runs = hooks.reduce((n, h) => n + h.runs, 0)
+  const hooks = a.hooks.filter(hook => hook.turn === t.turn).sort((x, y) => y.ms - x.ms)
+  const runs = hooks.reduce((n, hook) => n + hook.runs, 0)
   const failedFirst = (x: ToolRow, y: ToolRow) => Number(y.status === 'err' || y.status === 'deny') - Number(x.status === 'err' || x.status === 'deny')
   const groups = [
     { name: 'requests', count: t.requests, label: `${t.requests}`,
@@ -1673,7 +1673,7 @@ function turnChildren(v: View, t: TurnRow): Row[] {
       items: () => a.tools.filter(c => c.turn === t.turn).reverse().sort(failedFirst).map(c => callItem(v, c, `${base}/calls/${c.id}`)) },
     { name: 'agents', count: t.agents, label: `${t.agents}`,
       items: () => a.agents.filter(ag => ag.turn === t.turn).map(ag => agentItem(v, ag, `${base}/agents/${ag.toolUseId}`)) },
-    { name: 'hooks', count: hooks.length, label: `${runs} runs · ${secs(hooks.reduce((n, h) => n + h.ms, 0))}`, items: () => hooks.map(hookItem) },
+    { name: 'hooks', count: hooks.length, label: `${runs} runs · ${secs(hooks.reduce((n, hook) => n + hook.ms, 0))}`, items: () => hooks.map(hookItem) },
   ]
   const rows: Row[] = [{
     line: [dim(`${GROUP}model ${secs(t.modelMs)} · tools ${secs(t.toolsMs)} · you ${secs(t.youMs)} · hooks ${secs(t.hooksMs)}`)],
@@ -2098,7 +2098,7 @@ export const register: Register = (on, options) => {
           turn, title: turnTitle(e.text), startedAt: now, startCostUsd: a.sessionCostUsd,
           tokensIn: 0, tokensOut: 0, modelMs: 0, thinkMs: 0, writeMs: 0, toolsMs: 0, youMs: 0, requests: 0, calls: 0, agents: 0,
           // Hooks heard before the turn began (UserPromptSubmit) are its own.
-          hooksMs: a.hooks.filter(h => h.turn === turn).reduce((ms, h) => ms + h.ms, 0),
+          hooksMs: a.hooks.filter(hook => hook.turn === turn).reduce((ms, hook) => ms + hook.ms, 0),
         }
         return { ...a, turn, turns: [...a.turns, started].slice(-MAX_TURNS) }
       }))

@@ -15,7 +15,6 @@
   "documentationUrl": "https://github.com/kiycoh/loopscope/blob/main/docs/reference.md",
   "supportUrl": "https://github.com/kiycoh/loopscope/issues",
   "privacyPolicyUrl": "https://github.com/kiycoh/loopscope#privacy-and-side-effects",
-  "icon": "./.claude-plugin/icon.png",
   "license": "MIT",
   "keywords": [
     "observability",

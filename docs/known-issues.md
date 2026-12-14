@@ -36,6 +36,17 @@ From the owner's notes of 2026-12-09; the code has changed since (0.5, 0.6), so 
 
 - Agent row (0.8): `limits` with an API key; `compactAt` with auto-compaction off.
 
+## Not in Anthropic's plugin directory
+
+What the directory's validation refuses (2026-12-14), once what the code could change was changed:
+
+- It takes mods, `.ts` files and the `engines` field only from a Verified organization: a domain proven by DNS, then a
+  person at Anthropic who checks the legal name against it.
+- `$.vcs.detect`, `$.vcs.diff` and `$.vcs.status` (Files) are not on its list of Claude Code's calls. Running git
+  ourselves would pass that check and break "starts no process of its own".
+- The `tool.check` hook reads the verdict before it returns it, unchanged; the check wants `return next(e)`, unread.
+  Permissions says who decided each call from that verdict, and no other event carries the rule, hook or setting.
+
 ## Accepted limits (0.8, agent row)
 
 - An idle session's `limits` are as old as its last response; nothing in the row says when they were heard.
