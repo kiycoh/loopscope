@@ -647,7 +647,7 @@ async function watchHooks<R>($: EngineInterface, e: ClassicEvent, next: (e: neve
   return answered
 }
 
-const FINISHED_TASK = { completed: 'completed', failed: 'failed', killed: 'stopped' } as const
+const FINISHED_TASK: { [taskStatus: string]: AgentRow['status'] | undefined } = { completed: 'completed', failed: 'failed', killed: 'stopped' }
 
 // Cost per agent comes from the engine's own estimate; agents that never report (workflow agents,
 // teammates) are marked done when the engine says their task ended.
@@ -659,9 +659,7 @@ async function refreshAgents($: EngineInterface) {
     agents: a.agents.map(ag => {
       const info = ag.agentId === undefined ? undefined : byId.get(ag.agentId)
       if (info === undefined) return ag
-      const finished = info.taskStatus in FINISHED_TASK
-        ? FINISHED_TASK[info.taskStatus as keyof typeof FINISHED_TASK]
-        : undefined
+      const finished = FINISHED_TASK[info.taskStatus]
       const isEnding = ag.status === 'run' && finished !== undefined
       return {
         ...ag,
