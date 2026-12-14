@@ -34,6 +34,14 @@ From the owner's notes of 2026-12-09; the code has changed since (0.5, 0.6), so 
 - Files (0.8): a repository past 500 changed files (the `not read:` row was drawn in tests only); a folder with no
   repository; a subagent's batch setting off a read; a resume; an engine older than 2.1.346.
 
+- Agent row (0.8): `limits` with an API key; `compactAt` with auto-compaction off.
+
+## Accepted limits (0.8, agent row)
+
+- An idle session's `limits` are as old as its last response; nothing in the row says when they were heard.
+- A session whose last prompt came from another agent has the title `[agent message]`.
+- A session waiting on a background shell is `IDLE` in its row.
+
 ## Accepted limits (0.8)
 
 - Files lists a file changed by the person or by another session in the same folder: git cannot say who wrote.

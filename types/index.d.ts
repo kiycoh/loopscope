@@ -323,6 +323,16 @@ export type PeerRow = {
   color: string
   /** What it waits on, in the engine's words, while it waits on the person. */
   waitingFor?: string
+  /**
+   * The context's fill and where it compacts. Not drawn in the pane (0.7 shows state only): it is here for a reader
+   * with no pane, an agent that coordinates sessions and reads the store's file. Absent before the first response.
+   */
+  context?: { tokens: number; window: number; compactAt?: number }
+  /**
+   * The account's limit windows as this session last heard them, which is at its last response: an idle session's
+   * figures date from `since`, so the freshest are those of the row that is not idle. Absent while none is known.
+   */
+  limits?: RateLimitState[]
   /** When its state last changed. */
   since: number
   /** Its last write: a row not written for PEER_STALE_MS belongs to a session that is gone. */

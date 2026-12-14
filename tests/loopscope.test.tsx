@@ -2138,6 +2138,26 @@ test("a session's row carries the name the person gave it, as the last start or 
   expect(await nameAfter($.classic.SessionStart({ source: 'resume' } as never))).toBeUndefined()
 })
 
+test('a session row carries the context fill and the limit windows, for a reader with no pane', { timeoutMs: 20_000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: NOW_PEERS })
+  const store = memoryStore(on as never, {})
+  on('session.measure', () => ({ changed: ['promptCache'] }))
+  await startSession($, on, () => 'sA')
+  await clock.advance(5000)
+  // Before any response there is nothing to say: the fields are absent, not zero.
+  expect(store.get('session:sA')).not.toHaveProperty('context')
+  expect(store.get('session:sA')).not.toHaveProperty('limits')
+  await $.session.measure({
+    changed: ['promptCache'], context: { window: 200_000, tokens: 124_000, percent: 62 },
+    rateLimits: [{ kind: 'five_hour', percentUsed: 85, resetsAt: '2026-12-11T12:00:00Z' }, { kind: 'seven_day', percentUsed: 40 }],
+  } as never)
+  await clock.advance(5000)
+  expect(store.get('session:sA')).toEqual(expect.objectContaining({
+    context: { tokens: 124_000, window: 200_000 },
+    limits: [{ kind: 'five_hour', percentUsed: 85, resetsAt: Date.parse('2026-12-11T12:00:00Z') }, { kind: 'seven_day', percentUsed: 40 }],
+  }))
+})
+
 test('the last session to start alone clears the store', { timeoutMs: 20_000 }, async ($, on) => {
   const clock = mock.clock(on, { now: NOW_PEERS })
   const store = memoryStore(on as never, { 'session:sX': peer('sX', 'gone', 'IDLE', NOW_PEERS - 60_000), 'session:sY': peer('sY', 'gone', 'IDLE', NOW_PEERS - 31_000) })

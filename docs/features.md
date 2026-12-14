@@ -8,7 +8,8 @@ Specs: [0.2](loopscope-0.2-design.md) · [0.4](superpowers/specs/2026-12-09-loop
 [0.5](superpowers/specs/2026-12-09-loopscope-think-write-time-design.md) ·
 [0.7](superpowers/specs/2026-12-11-loopscope-0.7-design.md) ·
 [0.8](superpowers/specs/2026-12-12-loopscope-files-design.md) ·
-[0.8, Sessions by folder](superpowers/specs/2026-12-13-loopscope-sessions-by-folder-design.md). 0.6 has no spec: its decisions come from the owner's
+[0.8, Sessions by folder](superpowers/specs/2026-12-13-loopscope-sessions-by-folder-design.md) ·
+[0.8, agent row](superpowers/specs/2026-12-12-loopscope-agent-row-design.md). 0.6 has no spec: its decisions come from the owner's
 review of a mockup (2026-12-10) and are recorded here.
 
 ## Whole product
@@ -49,6 +50,8 @@ The other interactive sessions on this machine by folder, their state, the ones 
 - In the pane, not in Claude Code's agent list; subagents stay on their own rows. (0.7)
 - Shared through `$.store`, one key per session, active = beat within 30 s. (0.7)
 - Store cleared before the last active session closes, or at a start with no other active. (0.7)
+- The row also carries the context's fill and the limit windows, for a reader with no pane (an agent coordinating
+  sessions reads the store's file); not drawn. ([agent row](superpowers/specs/2026-12-12-loopscope-agent-row-design.md), 0.8)
 
 ## Context
 
