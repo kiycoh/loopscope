@@ -15,7 +15,9 @@ Status: owner's decisions of 2026-12-14, taken in conversation. Released in 0.9.
 4. **`ok` reads `success`** in Permissions.
 5. **Context draws a curve** of the fill, request by request. Offered beside it: a bar by source, as `/usage` draws its
    windows, and a grid, as `/context` does. The compactions stay listed beneath as they were; a press on the curve opens
-   the sources, as the string the row had.
+   the sources, as the string the row had. One blank line stands between the curve and those rows (2026-12-15), in
+   a roomy pane only: at 22 rows the line would push the pane down to title rules. The owner first asked for the rows
+   to show only once the curve is pressed, then for this instead.
 6. **A box that says something on its bottom line has no line after it** (`╰─ you answered in 15m26s`). The owner first
    asked for every other bottom line but the last box's to go too, then had them put back (2026-12-15).
 

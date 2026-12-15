@@ -67,6 +67,9 @@ The interactive sessions on this machine by folder, their state, the ones waitin
 Fill over time, `fixed` sources, results that grew the prompt, compactions and the forecast.
 - A curve of the fill, request by request, chosen over a bar by source (as `/usage`) and a grid (as `/context`); the
   compactions stay listed beneath, as they were; a press opens the sources, as a string. (2026-12-14)
+- The results and the compactions stand one blank line apart from the curve, in a roomy pane only: in a shorter one
+  the line would cost the frames. Offered and dropped the same day: listing them only once the curve is pressed.
+  (2026-12-15)
   ~~A bar on the box's bottom line (0.4), the sources in a row of their own.~~
 - Compaction forecast counted in requests, from 50 requests away. (0.3)
 

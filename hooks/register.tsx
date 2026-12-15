@@ -1450,6 +1450,10 @@ function contextSection(v: View): Section | undefined {
   const right = sources.length > 0 ? [dim('▸')] : []
   if (curve.length > 0) rows.push({ key: 'sources', line: curve[0]!, right, notes: curve.slice(1), details })
   else if (sources.length > 0) rows.push({ key: 'sources', line: [seg(fixed), dim(sources.map(x => `${x.name} ${k(x.tokens)}`).join(' · '))], right, details })
+  const compactions = [...a.compactions].reverse().slice(0, v.isRoomy ? MAX_COMPACTIONS : v.isFramed ? 1 : 0)
+  // One blank line between the curve and what is listed beneath it, so the rows do not read as its last line.
+  // Only where there is room: in a shorter pane the line would cost the frames.
+  if (v.isRoomy && curve.length > 0 && results.length + compactions.length > 0) rows.push({ line: [] })
   for (const r of results) {
     const t = r.newest
     rows.push({
@@ -1466,7 +1470,7 @@ function contextSection(v: View): Section | undefined {
   }
   const sizes = (c: Compaction) =>
     c.tokensBefore === undefined || c.tokensAfter === undefined ? '' : `  ${k(c.tokensBefore)} → ${k(c.tokensAfter)}`
-  for (const c of [...a.compactions].reverse().slice(0, v.isRoomy ? MAX_COMPACTIONS : v.isFramed ? 1 : 0)) {
+  for (const c of compactions) {
     rows.push({
       line: [
         seg('⇣ ', { color: 'suggestion' }),

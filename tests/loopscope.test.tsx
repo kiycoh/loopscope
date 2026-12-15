@@ -704,9 +704,10 @@ test('context shows the fixed part by source, merged results and each compaction
   expect(await lineWith(ui, /fixed/)).toBeUndefined()
   expect(await lineWith(ui, /\+39k/)).toMatch(/^ ▲ \+39k {2}Read auth\/session\.ts +×3 {2}$/)
   expect((await linesOf(ui)).filter(line => /⇣ compacted \d\d:\d\d {2}168k → 41k/.test(line))).toHaveLength(2)
-  // the results and the compactions stay beneath it
+  // the results and the compactions stay beneath it, one blank line apart
   const at = async (pattern: RegExp) => (await linesOf(ui)).findIndex(line => pattern.test(line))
-  expect(await at(/ 50k ┤/)).toBeLessThan(await at(/\+39k/))
+  expect((await linesOf(ui))[(await at(/ 50k ┤/)) + 1]!.trim()).toBe('')
+  expect(await at(/\+39k/)).toBe((await at(/ 50k ┤/)) + 2)
   expect(await at(/\+39k/)).toBeLessThan(await at(/⇣ compacted/))
 
   // the fixed part is every used category but the messages, itemized by source; a tool not yet loaded costs nothing
@@ -715,6 +716,11 @@ test('context shows the fixed part by source, merged results and each compaction
   const detail = (await linesOf(ui)).filter(line => /^ {3}[├└] /.test(line)).join(' ')
   expect(detail).toMatch(/900/)
   expect(await lineWith(ui, /docs/)).toBeUndefined()
+  // open, the blank line comes after the curve's details
+  const opened = await linesOf(ui)
+  const lastDetail = opened.findIndex(line => /^ {3}└ /.test(line))
+  expect(opened[lastDetail + 1]!.trim()).toBe('')
+  expect(opened[lastDetail + 2]).toMatch(/\+39k/)
   await ui.unmount()
 })
 
