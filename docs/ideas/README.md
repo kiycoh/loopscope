@@ -22,6 +22,9 @@ leaves this list.
   reads `[agent message]`).
 - **Files, more than the list:** who changed each file (the session's own Edit and Write calls as a second source,
   which would also cover files in no repository), a press that opens the call that wrote it.
+- **From KOZMOS and the Kilimcinin plugins**, not decided
+  ([research, 2026-12-16](../research/2026-12-16-kozmos-and-kilimcinin.md)): test results, a receipt on the turn's
+  closing line, a desktop drawing. The rest has its specs.
 
 ## Moved to a spec
 
@@ -31,3 +34,7 @@ leaves this list.
 - A press on a file that opens its patch → [boxes and curve](../superpowers/specs/2026-12-14-loopscope-boxes-and-curve-design.md).
 - Sessions by folder → [0.8](../superpowers/specs/2026-12-13-loopscope-sessions-by-folder-design.md).
 - Context fill and limit windows in the session row → [agent row](../superpowers/specs/2026-12-12-loopscope-agent-row-design.md).
+- The pace of the limit windows, a turn's time, the files and the last calls as bars, the branch, the compaction mark →
+  [limits and bars](../superpowers/specs/2026-12-16-loopscope-limits-and-bars-design.md).
+- Failures by kind, pressable stations → [failures and stations](../superpowers/specs/2026-12-16-loopscope-failures-and-stations-design.md).
+- Lanes per agent over a turn, subagents by spend → [lanes](../superpowers/specs/2026-12-16-loopscope-turn-lanes-design.md).

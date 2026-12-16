@@ -1,8 +1,9 @@
 import type { AgentInfo, TurnUsage } from 'claude-code'
 import { expect, mock, test, type TestBody } from 'claude-code/testing'
 
-import { addFriction, agentRowLabel, billingOf, overLimit, cells, contextSources, findChurn, findStalls, hashCall, listPriceDetail, parentPath, requestsUntilCompaction, secs, sessionState, spendText, stationOf, suggestRule, turnTitle, wrap } from '../hooks/register'
-import { changedFilesOf, foldersWritten, hunksOf, signaturesOf, trackFiles, type ChangedFile } from '../hooks/files'
+import { addFriction, agentRowLabel, billingOf, overLimit, cells, contextSources, findChurn, findStalls, hashCall, listPriceDetail, parentPath, requestsUntilCompaction, secs, sessionState, spendText, splitCells, stationOf, suggestRule, turnTitle, wrap } from '../hooks/register'
+import { branchOf, changedFilesOf, foldersWritten, hunksOf, signaturesOf, trackFiles, type ChangedFile } from '../hooks/files'
+import { limitBarCells, limitWindow } from '../hooks/limits'
 import { byUrgency, isActive, keysToDelete, projectOf, stateKind, type PeerRow } from '../hooks/sessions'
 import type { Activity } from '../types'
 
@@ -212,8 +213,9 @@ test('a turn splits its model time into think and write', { timeoutMs: 20_000 },
   }
   const ui = await $.ui.mount(pane())
   await ui.press({ key: 'turn:1' })
-  expect(await lineWith(ui, /model .* · tools/)).toMatch(/model 8\.0s · tools /)
-  expect(await lineWith(ui, /model: think/)).toMatch(/model: think 2\.0s · write 4\.5s/)
+  // the time as a bar filling the row, its parts named beneath
+  expect(await lineWith(ui, /^ {4}━/)).toMatch(/^ {4}━{54} {2}$/)
+  expect(await lineWith(ui, /wait /)).toMatch(/^ {4}wait 1\.5s {2}think 2\.0s {2}write 4\.5s +$/)
   await ui.unmount()
 })
 
@@ -559,7 +561,7 @@ test('a loop repeating one failing call is stuck in Now and in the band, until t
   const ui = await $.ui.mount(pane())
   expect(await lineWith(ui, /STUCK/)).toMatch(/^ {2}STUCK ×3 +turn 1 · 0\.0s $/)
   // under the station the call went to
-  expect(await lineWith(ui, /shell/)).toMatch(/^ {2}✗ shell {3}Bash npm test +3 {3}0\.0s {2}$/)
+  expect(await lineWith(ui, /shell/)).toMatch(/^ {2}✗ shell {3}Bash npm test +✗✗✗ {3}3 {3}0\.0s {2}$/)
   expect(await lineWith(ui, /▲ stuck/)).toMatch(/^ {3}▲ stuck {2}main {2}Bash npm test +×3 {2}0\.0s {2}$/)
   await ui.press({ key: 'stall:0' })
   expect(await lineWith(ui, /└ error/)).toMatch(/└ error {4}Error: Cannot find module vitest\./)
@@ -605,7 +607,7 @@ const storedActivity = (tools: unknown[], turns: unknown[] = []) => ({
 })
 type SeedOn = (event: 'state.get', hook: (_: unknown, e: { key: string }, next: (e: unknown) => unknown) => unknown) => void
 const seed = (on: SeedOn, stored: unknown) =>
-  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-14', value: stored }, version: 1 } } : next(e)))
+  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-15', value: stored }, version: 1 } } : next(e)))
 
 test("permission counts are the session's, past the calls kept", async ($, on) => {
   mock.clock(on)
@@ -744,12 +746,13 @@ test("Now lists the main thread's calls by station, marks a running one, and lea
   const ui = await $.ui.mount(pane())
   expect(await lineWith(ui, /^╭─ Now/)).toMatch(/ 7 calls ──$/)
   expect((await linesOf(ui)).filter(line => /^ {2}[·●✗⊘] /.test(line))).toEqual([
-    expect.stringMatching(/^ {2}· files {3}Grep x +2 {3}0\.0s {2}$/),
-    expect.stringMatching(/^ {2}✗ shell {3}Bash curl https:\/\/example\.com +1 {3}0\.0s {2}$/),
-    expect.stringMatching(/^ {2}· browser navigate http:\/\/x\.dev +1 {3}0\.0s {2}$/),
-    expect.stringMatching(/^ {2}● web {5}WebFetch https:\/\/example\.com +1 {3}0\.0s {2}$/),
-    expect.stringMatching(/^ {2}· mcp {5}docs query +1 {3}0\.0s {2}$/),
-    expect.stringMatching(/^ {2}· other {3}TodoWrite +1 {3}0\.0s {2}$/),
+    // each station's last calls before its count; a call still running has no mark yet
+    expect.stringMatching(/^ {2}· files {3}Grep x +▪▪ {3}2 {3}0\.0s {2}$/),
+    expect.stringMatching(/^ {2}✗ shell {3}Bash curl https:\/\/example\.com +✗ {3}1 {3}0\.0s {2}$/),
+    expect.stringMatching(/^ {2}· browser navigate http:\/\/x\.dev +▪ {3}1 {3}0\.0s {2}$/),
+    expect.stringMatching(/^ {2}● web {5}WebFetch https:\/\/example\.com {9,}1 {3}0\.0s {2}$/),
+    expect.stringMatching(/^ {2}· mcp {5}docs query +▪ {3}1 {3}0\.0s {2}$/),
+    expect.stringMatching(/^ {2}· other {3}TodoWrite +▪ {3}1 {3}0\.0s {2}$/),
   ])
   // one home: the calls by station are Now's, no longer Context's
   expect(await lineWith(ui, /stations/)).toBeUndefined()
@@ -762,7 +765,7 @@ test("Now lists the main thread's calls by station, marks a running one, and lea
 
 test('the state line names one state, the most pressing first, and idle only with nothing of the main thread live', () => {
   const base = storedActivity([]) as unknown as Activity
-  const turnRow = { turn: 1, title: 'go', startedAt: 0, tokensIn: 0, tokensOut: 0, modelMs: 0, thinkMs: 0, writeMs: 0, toolsMs: 0, youMs: 0, hooksMs: 0, requests: 0, calls: 0, agents: 0 }
+  const turnRow = { turn: 1, title: 'go', startedAt: 0, tokensIn: 0, tokensOut: 0, cacheReadTokens: 0, modelMs: 0, thinkMs: 0, writeMs: 0, toolsMs: 0, youMs: 0, hooksMs: 0, requests: 0, calls: 0, agents: 0 }
   const live = (phase: 'waiting' | 'thinking' | 'writing' | 'calling', agentId?: string) => ({
     key: `k-${phase}`, index: 0, agentId, model: 'claude-opus-5-5', startedAt: 0, turn: 1, reqNo: 1, phase,
     thinkingChars: 0, textChars: 0, inputChars: 0, phaseSince: 5, thinkMs: 0, writeMs: 0,
@@ -1156,20 +1159,20 @@ const PLAN_WINDOWS = [
 ]
 
 // Two turns of one request each on a plan, priced by the engine at list price: 0.31 a request.
-async function planSession($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], beforeFirstTurn = false) {
+async function planSession($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], beforeFirstTurn = false, windows: readonly unknown[] = PLAN_WINDOWS) {
   mock.clock(on, { now: Date.parse('2026-12-08T10:00:00Z') })
   let spent = 0
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: 'ok' }))
   on('session.measure', () => ({ changed: ['cost', 'rateLimits'] }))
   on('agent.list', () => ({ value: [] }))
-  on('session.usage', () => ({ value: { startedAt: 0, rateLimits: PLAN_WINDOWS, context: { window: 200_000 }, cost: { usd: spent } } as never }))
+  on('session.usage', () => ({ value: { startedAt: 0, rateLimits: windows, context: { window: 200_000 }, cost: { usd: spent } } as never }))
   on('turn.step', async function* (_, e) {
     yield { kind: 'text', index: 0, text: 'ok' }
     spent += 0.31
     return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: usage(1_000, 3_100, 400_000, 11_000) }
   })
-  const measure = () => $.session.measure({ changed: ['cost', 'rateLimits'], context: { window: 200_000 }, rateLimits: PLAN_WINDOWS, cost: { usd: spent } } as never)
+  const measure = () => $.session.measure({ changed: ['cost', 'rateLimits'], context: { window: 200_000 }, rateLimits: windows, cost: { usd: spent } } as never)
   const step = async (turnId: string) => {
     const stream = $.turn.step({ turnId, index: 0, model: 'claude-opus-5-5', messageCount: 1 })
     while (!(await stream.next()).done) {}
@@ -1293,9 +1296,10 @@ test("the footer totals the main thread's think, tool and write time, without it
   await footer.unmount()
 })
 
-test('on a plan with the footer off, the Turns header shows the windows and earlier is in tokens', async ($, on) => {
+test('on a plan with the footer off, a tighter pane has the windows in Turns\' header, and earlier is in tokens', async ($, on) => {
   await planSession($, on, true)
-  const ui = await $.ui.mount(pane())
+  // a roomy pane has them in Limits
+  const ui = await $.ui.mount(pane(WIDTH, 24))
   expect(await lineWith(ui, /^╭─ Turns/)).toMatch(/ 5h 34% · 7d 61% ──$/)
   expect(await lineWith(ui, /earlier/)).toMatch(/earlier +412k in · 3\.1k out {2}$/)
   for (const line of await linesOf(ui)) expect(line).not.toMatch(/~\$/)
@@ -1424,7 +1428,7 @@ test('a permission prompt shows as waiting on you in Now, and its exact wait cou
   expect(await lineWith(answered, /◷/)).toBeUndefined()
   expect(await lineWith(answered, /you answered in/)).toMatch(/you answered in 47s/)
   await answered.press({ key: 'turn:1' })
-  expect(await lineWith(answered, /model .* · you /)).toMatch(/ · you 47s · /)
+  expect(await lineWith(answered, / you 47s/)).toMatch(/^ {4}(.* {2})?you 47s( {2}.*)? +$/)
   await answered.unmount()
 })
 
@@ -1831,13 +1835,14 @@ test('pressing a tool row shows its whole command, and says why the conversation
   for (const rows of [12, 24, 40]) {
     const ui = await $.ui.mount(pane(WIDTH, rows))
     await ui.press({ key: 'turn:1' })
-    expect(await lineWith(ui, /model .* · tools .* · you .* · hooks/)).toBeDefined()
+    expect(await lineWith(ui, /calls \(7\)/)).toBeDefined()
     await ui.press({ key: 'turn:1/calls' })
     // the classifier's stock phrase is no reason: ok says as much
     if (rows === 40) expect(await lineWith(ui, /auto: /)).toMatch(/└ auto: ok · waited 0\.3s +$/)
     await ui.press({ key: 'turn:1/calls/tu-long' })
     const texts = (await ui.findAll({ type: 'Text' })).map(found => found.text ?? '')
-    const drawn = texts.filter(text => cells(text) >= WIDTH - 1)
+    // a line of one run (a closing line) is found twice, its run being as wide as the line
+    const drawn = texts.filter((text, i) => cells(text) >= WIDTH - 1 && text !== texts[i - 1])
     const input = drawn.filter(text => /^ {3}[├└] /.test(text)).map(text => text.replace(/^ {3}[├└] (input)? +/, '').trimEnd()).join('')
     // 12 rows cannot hold the command and its verdicts: what is left out is marked, never dropped in silence
     if (rows === 12) expect(drawn.some(text => /^ {2,3}└ …/.test(text))).toBe(true)
@@ -1907,7 +1912,7 @@ test('two prompts in a row count the time the session waited on them, once', asy
   const ui = await $.ui.mount(pane())
   expect(await lineWith(ui, /you answered in/)).toMatch(/you answered in 14s/)
   await ui.press({ key: 'turn:1' })
-  expect(await lineWith(ui, /model .* · you /)).toMatch(/ · you 14s · /)
+  expect(await lineWith(ui, / you 14s/)).toMatch(/^ {4}(.* {2})?you 14s( {2}.*)? +$/)
   await ui.unmount()
 })
 
@@ -1933,7 +1938,7 @@ test("a subagent's prompt while an approved main call runs is not the turn's wai
   const ui = await $.ui.mount(pane())
   expect(await lineWith(ui, /you answered in/)).toMatch(/you answered in 8\.0s/)
   await ui.press({ key: 'turn:1' })
-  expect(await lineWith(ui, /model .* · you /)).toMatch(/ · you 3\.0s · /)
+  expect(await lineWith(ui, / you 3\.0s/)).toMatch(/^ {4}(.* {2})?you 3\.0s( {2}.*)? +$/)
   await ui.unmount()
 })
 
@@ -2449,6 +2454,9 @@ const fakeGit = (on: AnyOn, repositories: Record<string, FakeRepository>, touche
     const { cwd } = e.init
     const root = Object.keys(repositories).find(path => cwd === path || cwd.startsWith(`${path}/`))
     const verb = e.argv.find(word => ['rev-parse', 'status', 'diff'].includes(word))!
+    // the branch comes with the status already asked for: git runs for nothing more
+    expect(verb).toBeDefined()
+    if (verb === 'status') expect(e.argv).toContain('--branch')
     asked.push(`${verb} ${cwd}`)
     if (root === undefined) return answer('', 128, 'fatal: not a git repository')
     if (verb === 'rev-parse') return answer(`${root}\n`)
@@ -2649,8 +2657,8 @@ test('with files changed in more than one repository each has its name above its
   const ui = await $.ui.mount(pane())
   const lines = await linesOf(ui)
   const head = lines.findIndex(line => /^╭─ Files ─+ 3 files · \+15 −5 ──$/.test(line))
-  expect(lines.slice(head + 1, head + 6).map(line => line.trim().replace(/ {2,}/, ' '))).toEqual([
-    'core-index-image', 'M silica_core/ui/mcp.py +12 −3', 'M TOOLS.md +1', 'loopscope', 'M README.md +2 −2',
+  expect(lines.slice(head + 1, head + 6).map(line => line.trim().replace(/ {2,}/g, ' '))).toEqual([
+    'core-index-image', 'M silica_core/ui/mcp.py +12 −3 ━━━━━━━━━━━━', 'M TOOLS.md +1 ━', 'loopscope', 'M README.md +2 −2 ━━━━',
   ])
   expect(lines.some(line => line.includes('silica-core'))).toBe(false)
   await ui.unmount()
@@ -2683,10 +2691,10 @@ test("Files lists what changed with its letter and git's figures, as the state o
   const lines = await linesOf(ui)
   expect(lines.find(line => line.includes('Files'))).toMatch(/^╭─ Files ─+ 3 files · \+96 −32 ──$/)
   const at = (pattern: RegExp) => lines.findIndex(line => pattern.test(line))
-  const modified = at(/^ +M hooks\/register\.tsx +\+96 −31 +$/)
+  const modified = at(/^ +M hooks\/register\.tsx +\+96 −31 {2}━{12} {2}$/)
   // an untracked file has no figures: the engine counts no lines for it
   const added = at(/^ +A docs\/new\.md +$/)
-  const deleted = at(/^ +D hooks\/old\.ts +−1 +$/)
+  const deleted = at(/^ +D hooks\/old\.ts +−1 {2}━ {13}$/)
   expect(modified).toBeGreaterThan(at(/^╭─ Turns/))
   expect(added).toBe(modified + 1)
   expect(deleted).toBe(added + 1)
@@ -2701,7 +2709,7 @@ test('Files shows up to six files in a roomy pane, then how many more, and why g
   const lines = await linesOf(ui)
   expect(lines.find(line => line.includes('Files'))).toMatch(/ 8 files · \+8 ──$/)
   // the reason takes one of the six rows: the box is no taller for it
-  expect(lines.filter(line => /^ +M src\/file-\d\.ts +\+1 +$/.test(line)).length).toBe(5)
+  expect(lines.filter(line => /^ +M src\/file-\d\.ts +\+1 {2}━{12} {2}$/.test(line)).length).toBe(5)
   expect(lines.some(line => /^ +… 3 more +$/.test(line))).toBe(true)
   expect(lines.some(line => /^ +not read: too many files +$/.test(line))).toBe(true)
   await ui.unmount()
@@ -2857,4 +2865,610 @@ test("a press on a file opens its diff in a pane of its own, read from that file
   // the press of a file opens no row of the pane
   expect((await linesOf(ui)).filter(line => /[├└]/.test(line))).toEqual([])
   await ui.unmount()
+})
+
+// ── Limits ──────────────────────────────────────────────────────────────────
+
+const HOUR = 3_600_000
+const MINUTE = 60_000
+
+test("pure helpers: a limit window's state, on both sides of each border", () => {
+  const now = Date.parse('2026-12-16T10:00:00Z')
+  const fiveHour = (percentUsed: number, resetsInMs?: number) =>
+    limitWindow({ kind: 'five_hour', percentUsed, resetsAt: resetsInMs === undefined ? undefined : now + resetsInMs }, now)
+  const sevenDay = (percentUsed: number, resetsInMs: number) => limitWindow({ kind: 'seven_day', percentUsed, resetsAt: now + resetsInMs }, now)
+  // the time left to its reset once this much of the window is gone
+  const gone5h = (ms: number) => 5 * HOUR - ms
+  const gone7d = (ms: number) => 7 * 24 * HOUR - ms
+  expect(fiveHour(40, 0)?.state).toBe('past')
+  expect(fiveHour(40, 1)?.state).not.toBe('past')
+  expect(fiveHour(100, HOUR)?.state).toBe('reached')
+  expect(fiveHour(99.9, gone5h(4 * HOUR))?.state).toBe('fills')
+  expect(fiveHour(50)?.state).toBe('unknown')
+  expect(fiveHour(50, gone5h(15 * MINUTE - 1))?.state).toBe('measuring')
+  expect(fiveHour(50, gone5h(15 * MINUTE))?.state).toBe('fills')
+  expect(sevenDay(1, gone7d(24 * HOUR - 1))?.state).toBe('measuring')
+  expect(sevenDay(1, gone7d(24 * HOUR))?.state).toBe('resets first')
+  expect(fiveHour(40, gone5h(2 * HOUR))?.state).toBe('resets first')
+  expect(fiveHour(40.1, gone5h(2 * HOUR))?.state).toBe('fills')
+  const empty = fiveHour(0, gone5h(2 * HOUR))!
+  expect(empty.state).toBe('resets first')
+  expect(limitBarCells(empty, 20)).toEqual({ filled: 0, mark: 8 })
+  expect(limitWindow({ kind: 'spend_limit', percentUsed: 10 }, now)).toBeUndefined()
+  // the spec's sample: full in 48 minutes, 1h18m before the reset in 2h7m
+  const sample = fiveHour(78, 2 * HOUR + 7 * MINUTE)!
+  expect(sample.state).toBe('fills')
+  expect(Math.floor(sample.fullInMs! / MINUTE)).toBe(48)
+  expect(Math.floor((sample.resetsInMs! - sample.fullInMs!) / MINUTE)).toBe(78)
+})
+
+test('pure helpers: the limit bar is coloured past its mark only when the window fills', () => {
+  const wrong: string[] = []
+  for (const width of [20, 10]) {
+    for (let used = 0; used <= 99; used += 1) {
+      for (let gone = 1; gone <= 99; gone += 1) {
+        const state = used > gone ? 'fills' : 'resets first'
+        const { filled, mark } = limitBarCells({ state, usedShare: used / 100, goneShare: gone / 100 }, width)
+        const isColouredPast = mark !== undefined && filled > mark + 1
+        if (mark === undefined || mark < 0 || mark > width - 2 || filled > width || isColouredPast !== (state === 'fills')) {
+          wrong.push(`${width} ${used}% used ${gone}% gone: ${filled} filled, mark ${mark}`)
+        }
+      }
+    }
+  }
+  expect(wrong).toEqual([])
+  for (const state of ['past', 'reached', 'unknown', 'measuring'] as const) {
+    expect(limitBarCells({ state, usedShare: 0.5, goneShare: 0.3 }, 20).mark).toBeUndefined()
+  }
+})
+
+const SAMPLE_WINDOWS = [
+  { kind: 'five_hour', percentUsed: 78, resetsAt: '2026-12-08T12:07:00Z' },
+  { kind: 'seven_day', percentUsed: 34, resetsAt: '2026-12-12T10:00:00Z' },
+]
+
+test('Limits: each window with its pace, as the spec draws it', async ($, on) => {
+  await planSession($, on, false, SAMPLE_WINDOWS)
+  const wide = await $.ui.mount(pane())
+  const lines = await linesOf(wide)
+  expect(lines.find(line => line.startsWith('╭─ Limits'))).toBe('╭─ Limits ─────────────── 5h fills 1h18m before its reset ──')
+  expect(lines).toContain('  5h ━━━━━━━━━━━┃━━━━╌╌╌╌  78%  full in ~48m   resets 2h7m  ')
+  expect(lines).toContain('  7d ━━━━━━━╌┃╌╌╌╌╌╌╌╌╌╌╌  34%  resets first     resets 4d  ')
+  const at = (start: string) => lines.findIndex(line => line.startsWith(start))
+  expect(at('╭─ Limits')).toBeGreaterThan(at('╭─ Now'))
+  expect(at('╭─ Limits')).toBeLessThan(at('╭─ Context'))
+  await wide.unmount()
+  const narrow = await $.ui.mount(pane(36))
+  const short = await linesOf(narrow, 36)
+  expect(short).toContain('  5h ━━━━━┃━━╌╌  78%  ~48m    2h7m  ')
+  expect(short).toContain('  7d ━━━╌┃╌╌╌╌╌  34%  ok        4d  ')
+  await narrow.unmount()
+})
+
+const turnsHead = async (ui: Mounted) => (await lineWith(ui, /^╭─ Turns/)) ?? (await lineWith(ui, /^─ Turns/))
+const hasLimits = async (ui: Mounted) => (await linesOf(ui)).some(line => /^(╭─|─) Limits/.test(line))
+
+test("Limits: the windows are in Limits or in Turns' header, never both, never neither", async ($, on) => {
+  await planSession($, on)
+  const roomy = await $.ui.mount(pane(WIDTH, 40))
+  expect(await hasLimits(roomy)).toBe(true)
+  expect(await turnsHead(roomy)).toMatch(/ 2 turns ──$/)
+  await roomy.unmount()
+  // both windows reset before they fill: a tighter pane leaves them to Turns' header
+  const tight = await $.ui.mount(pane(WIDTH, 24))
+  expect(await hasLimits(tight)).toBe(false)
+  expect(await turnsHead(tight)).toMatch(/ 5h 34% · 7d 61% ──$/)
+  await tight.unmount()
+})
+
+test('Limits: a window that fills early is drawn in a tighter pane too, and the header counts turns', async ($, on) => {
+  await planSession($, on, false, SAMPLE_WINDOWS)
+  const tight = await $.ui.mount(pane(WIDTH, 24))
+  expect(await hasLimits(tight)).toBe(true)
+  expect(await turnsHead(tight)).toMatch(/ 2 turns ──$/)
+  await tight.unmount()
+})
+
+test('Limits: with the footer on, the windows are only in Limits while one fills, never in Turns\' header', { options: { footer: true } }, async ($, on) => {
+  await planSession($, on)
+  const ui = await $.ui.mount(pane(WIDTH, 40))
+  expect(await hasLimits(ui)).toBe(false)
+  expect(await turnsHead(ui)).toMatch(/ 2 turns ──$/)
+  await ui.unmount()
+})
+
+test('Limits: with the footer on, a window that fills early is drawn', { options: { footer: true } }, async ($, on) => {
+  await planSession($, on, false, SAMPLE_WINDOWS)
+  const ui = await $.ui.mount(pane(WIDTH, 40))
+  expect(await hasLimits(ui)).toBe(true)
+  expect(await turnsHead(ui)).toMatch(/ 2 turns ──$/)
+  await ui.unmount()
+})
+
+const NOW_LIMITS = Date.parse('2026-12-08T10:00:00Z')
+const turnSeed = (turn: number) => ({
+  turn, title: `turn ${turn}`, startedAt: NOW_LIMITS - HOUR, durationMs: 1000, tokensIn: 0, tokensOut: 0, cacheReadTokens: 0, modelMs: 0, thinkMs: 0,
+  writeMs: 0, toolsMs: 0, youMs: 0, hooksMs: 0, requests: 0, calls: 0, agents: 0,
+})
+
+test('Limits: with a key there is no box and no window in Turns\' header; one turn is a turn', async ($, on) => {
+  mock.clock(on, { now: NOW_LIMITS })
+  seed(on as never, { ...storedActivity([], [turnSeed(1)]), billing: 'api', sessionCostUsd: 1 })
+  const key = await $.ui.mount(pane(WIDTH, 40))
+  expect(await hasLimits(key)).toBe(false)
+  expect(await turnsHead(key)).toMatch(/ session ~\$1\.00 ──$/)
+  await key.unmount()
+})
+
+test('Limits: one turn on a plan is said in the singular', async ($, on) => {
+  mock.clock(on, { now: NOW_LIMITS })
+  seed(on as never, { ...storedActivity([], [turnSeed(1)]), billing: 'plan', rateLimits: [{ kind: 'five_hour', percentUsed: 34, resetsAt: NOW_LIMITS + 2 * HOUR }] })
+  const ui = await $.ui.mount(pane(WIDTH, 40))
+  expect(await turnsHead(ui)).toMatch(/ 1 turn ──$/)
+  await ui.unmount()
+})
+
+test("Limits: a roomy pane where Limits does not fit stays roomy, the windows in Turns' header", async ($, on) => {
+  mock.clock(on, { now: NOW_LIMITS })
+  const compactions = Array.from({ length: 5 }, (_, i) => ({ at: NOW_LIMITS - (5 - i) * MINUTE, trigger: 'auto', tokensBefore: 168_000, tokensAfter: 41_000 }))
+  const files = [repository(Array.from({ length: 6 }, (_, i) => fileRow(`f${i}.ts`, 'M', 1, 1, 60 - i)))]
+  const stored = {
+    ...storedActivity([], [turnSeed(1), turnSeed(2)]), billing: 'plan', compactions, files,
+    rateLimits: [{ kind: 'five_hour', percentUsed: 34, resetsAt: NOW_LIMITS + 2 * HOUR }, { kind: 'seven_day', percentUsed: 61, resetsAt: NOW_LIMITS + 48 * HOUR }],
+    context: { tokens: 124_000, window: 200_000, percent: 62 }, contextFills: Array.from({ length: 20 }, (_, i) => 40_000 + i * 4_000),
+  }
+  seed(on as never, stored)
+  // roomy with Limits needs 37 rows; without, 32
+  const fits = await $.ui.mount(pane(WIDTH, 37))
+  expect(await hasLimits(fits)).toBe(true)
+  await fits.unmount()
+  const ui = await $.ui.mount(pane(WIDTH, 34))
+  const lines = await linesOf(ui)
+  expect(await hasLimits(ui)).toBe(false)
+  // still roomy: every compaction is listed, where a tighter pane lists one
+  expect(lines.filter(line => /compacted/.test(line))).toHaveLength(5)
+  expect(await turnsHead(ui)).toMatch(/ 5h 34% · 7d 61% ──$/)
+  await ui.unmount()
+})
+
+test('Limits: the worst times stay whole, in short words', async ($, on) => {
+  // a quarter of an hour gone and 5.1% used: full in 4h39m, beside a reset in 4h45m
+  await planSession($, on, false, [{ kind: 'five_hour', percentUsed: 5.1, resetsAt: '2026-12-08T14:45:00Z' }])
+  for (const columns of [56, 57, 60]) {
+    const ui = await $.ui.mount(pane(columns, 40))
+    const row = await lineWith(ui, /^ {2}5h /, columns)
+    expect(row).toBeDefined()
+    expect(row).not.toMatch(/…/)
+    expect(row).toMatch(/ {2}~4h39m +4h45m {2}$/)
+    await ui.unmount()
+  }
+})
+
+test('while idle, Limits is redrawn each minute until its last reset, then rests', { timeoutMs: 30_000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: NOW_LIMITS })
+  let tickWrites = 0
+  ;(on as unknown as StateOn)('state.set', (_, e, next) => {
+    if (e.key === 'tick') tickWrites += 1
+    return next(e)
+  })
+  on('command.register', () => ({ value: { command: 'loopscope' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.measure', () => ({ changed: ['rateLimits'] }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.measure({
+    changed: ['rateLimits'], context: { window: 200_000 },
+    rateLimits: [{ kind: 'five_hour', percentUsed: 34, resetsAt: new Date(NOW_LIMITS + 3 * MINUTE).toISOString() }],
+  } as never)
+  const ui = await $.ui.mount(pane())
+  expect(await lineWith(ui, /^ {2}5h /)).toMatch(/resets 3m {2}$/)
+  await clock.advance(60_000)
+  expect(await lineWith(ui, /^ {2}5h /)).toMatch(/resets 2m {2}$/)
+  await clock.advance(3 * 60_000)
+  // a reset gone by has no time at the right
+  expect(await lineWith(ui, /^ {2}5h /)).toMatch(/ 34% {2}reset passed +$/)
+  const afterReset = tickWrites
+  await clock.advance(5 * 60_000)
+  expect(tickWrites).toBe(afterReset)
+  await ui.unmount()
+})
+
+// ── a turn's time ───────────────────────────────────────────────────────────
+
+test("pure helpers: a bar's cells add up to its width, and a part not zero has one", () => {
+  expect(splitCells([1, 1_000_000, 0, 3], 54)).toEqual([1, 52, 0, 1])
+  expect(splitCells([1, 1, 1], 10)).toEqual([4, 3, 3])
+  expect(splitCells([0, 0], 10)).toEqual([0, 0])
+  for (const width of [54, 30]) {
+    const split = splitCells([14, 52, 32, 101, 48], width)
+    expect(split.reduce((n, c) => n + c, 0)).toBe(width)
+    expect(split.every(c => c > 0)).toBe(true)
+  }
+})
+
+// A finished turn whose time went as given, in seconds: the model's is its wait, think and write together.
+const timedTurn = (turn: number, s: { wait?: number; think?: number; write?: number; tools?: number; you?: number; hooks?: number }, more: Record<string, unknown> = {}) => ({
+  ...turnSeed(turn), modelMs: ((s.wait ?? 0) + (s.think ?? 0) + (s.write ?? 0)) * 1000, thinkMs: (s.think ?? 0) * 1000, writeMs: (s.write ?? 0) * 1000,
+  toolsMs: (s.tools ?? 0) * 1000, youMs: (s.you ?? 0) * 1000, hooksMs: (s.hooks ?? 0) * 1000, cacheReadTokens: 0, ...more,
+})
+const openTurn = async ($: Body[0], columns: number, turn = 1) => {
+  const ui = await $.ui.mount(pane(columns))
+  await ui.press({ key: `turn:${turn}` })
+  return ui
+}
+
+test("an open turn's names take two lines at 60 columns with long times, and the spec's take two at 36", async ($, on) => {
+  mock.clock(on, { now: NOW_LIMITS })
+  seed(on as never, storedActivity([], [
+    timedTurn(1, { wait: 14, think: 52, write: 32, tools: 101, you: 48 }),
+    timedTurn(2, { wait: 74, think: 772, write: 212, tools: 701, you: 288, hooks: 120 }),
+  ]))
+  const wide = await openTurn($, WIDTH)
+  expect(await lineWith(wide, /^ {4}━/)).toMatch(/^ {4}━{54} {2}$/)
+  expect((await linesOf(wide)).filter(line => /^ {4}(wait|tools) /.test(line))).toEqual([
+    expect.stringMatching(/^ {4}wait 14s {2}think 52s {2}write 32s {2}tools 1m41s {2}you 48s +$/),
+  ])
+  await wide.press({ key: 'turn:1' })
+  await wide.press({ key: 'turn:2' })
+  expect((await linesOf(wide)).filter(line => /^ {4}(wait|you) /.test(line))).toEqual([
+    expect.stringMatching(/^ {4}wait 1m14s {2}think 12m52s {2}write 3m32s {2}tools 11m41s +$/),
+    expect.stringMatching(/^ {4}you 4m48s {2}hooks 2m0s +$/),
+  ])
+  await wide.unmount()
+  const narrow = await openTurn($, 36)
+  expect(await lineWith(narrow, /^ {4}━/, 36)).toMatch(/^ {4}━{30} {2}$/)
+  expect((await linesOf(narrow, 36)).filter(line => /^ {4}(wait|tools) /.test(line))).toEqual([
+    '    wait 14s  think 52s  write 32s  ',
+    expect.stringMatching(/^ {4}tools 1m41s {2}you 48s +$/),
+  ])
+  await narrow.unmount()
+})
+
+test('hooks below 5% of a turn are neither in its bar nor named; a turn cut short has no wait', async ($, on) => {
+  mock.clock(on, { now: NOW_LIMITS })
+  seed(on as never, storedActivity([], [
+    timedTurn(1, { tools: 96, hooks: 4 }),
+    timedTurn(2, { tools: 95, hooks: 5 }),
+    // a request cut short: its think and write pass its time
+    { ...timedTurn(3, {}), modelMs: 1000, thinkMs: 800, writeMs: 400 },
+  ]))
+  const ui = await openTurn($, WIDTH)
+  expect(await lineWith(ui, /^ {4}tools /)).toMatch(/^ {4}tools 1m36s +$/)
+  await ui.press({ key: 'turn:1' })
+  await ui.press({ key: 'turn:2' })
+  expect(await lineWith(ui, /^ {4}tools /)).toMatch(/^ {4}tools 1m35s {2}hooks 5\.0s +$/)
+  await ui.press({ key: 'turn:2' })
+  await ui.press({ key: 'turn:3' })
+  expect(await lineWith(ui, /^ {4}think /)).toMatch(/^ {4}think 0\.8s {2}write 0\.4s +$/)
+  expect(await lineWith(ui, /^ {4}━/)).toMatch(/^ {4}━{54} {2}$/)
+  await ui.unmount()
+})
+
+test('a turn with no time yet draws neither bar nor names', async ($, on) => {
+  mock.clock(on, { now: NOW_LIMITS })
+  seed(on as never, storedActivity([], [timedTurn(1, {})]))
+  const ui = await openTurn($, WIDTH)
+  expect((await linesOf(ui)).filter(line => /━|wait|think|write/.test(line))).toEqual([])
+  await ui.unmount()
+})
+
+test("a turn's requests say the share of their prompts read from cache", async ($, on) => {
+  mock.clock(on, { now: NOW_LIMITS })
+  seed(on as never, storedActivity([], [
+    timedTurn(1, { wait: 1 }, { requests: 1 }),
+    timedTurn(2, { wait: 1 }, { requests: 2, tokensIn: 10_000, cacheReadTokens: 9_100 }),
+  ]))
+  const ui = await openTurn($, WIDTH, 2)
+  expect(await lineWith(ui, / requests \(/)).toMatch(/ requests \(2\) {2}91% cached +$/)
+  await ui.press({ key: 'turn:2' })
+  await ui.press({ key: 'turn:1' })
+  // no usage heard: no share
+  expect(await lineWith(ui, / requests \(/)).toMatch(/ requests \(1\) +$/)
+  await ui.unmount()
+})
+
+test('a request adds what it read from cache to its turn', async ($, on) => {
+  mock.clock(on)
+  const stateOf = watchState(on as never)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.step', async function* (_, e) {
+    yield { kind: 'text', index: 0, text: 'ok' }
+    return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: usage(1_000, 50, 9_100, 0) }
+  })
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  for (const index of [0, 1]) {
+    const stream = $.turn.step({ turnId: 't1', index, model: 'claude-opus-5-5', messageCount: 1 })
+    while (!(await stream.next()).done) {}
+  }
+  expect(stateOf().turns[0]).toMatchObject({ tokensIn: 20_200, cacheReadTokens: 18_200 })
+})
+
+// ── Files: bars and the branch ──────────────────────────────────────────────
+
+test("pure helpers: the branch from git's own header lines", () => {
+  // git 2.53's own output, `--branch` with `-z`
+  const ahead = '# branch.oid 08cb38add46d7740dda31efee2cf5b67c2978e57\0# branch.head main\0# branch.upstream origin/main\0# branch.ab +2 -0\0? b.txt\0'
+  expect(branchOf(ahead)).toEqual({ name: 'main', ahead: 2, behind: 0 })
+  expect(changedFilesOf(ahead, '')).toEqual([{ path: 'b.txt', letter: 'A', added: 0, removed: 0 }])
+  expect(branchOf(ahead.replace('+2 -0', '+2 -1'))).toEqual({ name: 'main', ahead: 2, behind: 1 })
+  expect(branchOf('# branch.oid 08cb38add46d7740dda31efee2cf5b67c2978e57\0# branch.head local-only\0? b.txt\0')).toEqual({ name: 'local-only' })
+  expect(branchOf('# branch.oid 08cb38add46d7740dda31efee2cf5b67c2978e57\0# branch.head (detached)\0? b.txt\0')).toEqual({ name: '(detached)' })
+  expect(branchOf('# branch.oid (initial)\0# branch.head main\0? a.txt\0')).toEqual({ name: 'main' })
+  expect(branchOf('# branch.head evil\u001b[31m\0')).toEqual({ name: 'evil?[31m' })
+  expect(branchOf('? a.txt\0')).toBeUndefined()
+})
+
+const SAMPLE_FILES = [
+  fileRow('hooks/register.tsx', 'M', 128, 14, 40), fileRow('hooks/limits.ts', 'A', 96, 0, 30),
+  fileRow('tests/loopscope.test.tsx', 'M', 42, 9, 20), fileRow('docs/reference.md', 'M', 17, 31, 10),
+]
+
+test('Files draws a bar per file and the branch, as the spec draws it', async ($, on) => {
+  mock.clock(on)
+  seed(on as never, { ...storedActivity([]), files: [{ ...repository(SAMPLE_FILES), branch: { name: 'main', ahead: 2, behind: 0 } }] })
+  const ui = await $.ui.mount(pane(WIDTH, 40))
+  const lines = await linesOf(ui)
+  expect(lines.find(line => line.includes('Files'))).toMatch(/^╭─ Files ─+ main ↑2 · 4 files · \+283 −54 ──$/)
+  const ends = ['+128 −14  ━━━━━━━━━━━━  ', ' +96      ━━━━━━━━      ', ' +42  −9  ━━━━━         ', ' +17 −31  ━━━━          ']
+  SAMPLE_FILES.forEach((file, i) => {
+    const line = lines.find(found => found.includes(` ${file.path} `))!
+    // a file row is a button: its text starts a cell in, at the frame's margin
+    const start = ` ${file.letter} ${file.path} `
+    expect([line.slice(0, start.length), line.slice(-ends[i]!.length), cells(line)]).toEqual([start, ends[i], WIDTH - 1])
+  })
+  await ui.unmount()
+  const narrow = await $.ui.mount(pane(50, 40))
+  expect(await lineWith(narrow, /register\.tsx/, 50)).toMatch(/^ +M hooks\/register\.tsx +\+128 −14 {2}$/)
+  expect((await linesOf(narrow, 50)).some(line => line.includes('━') && line.includes('.ts'))).toBe(false)
+  await narrow.unmount()
+})
+
+test("Files' header drops the branch, never its figures; a long branch is cut and keeps its arrows", async ($, on) => {
+  mock.clock(on)
+  const name = 'feature/a-branch-name-of-forty-six-characters-'
+  expect(name.length).toBe(46)
+  seed(on as never, { ...storedActivity([]), files: [{ ...repository(SAMPLE_FILES), branch: { name, ahead: 3, behind: 1 } }] })
+  const wide = await $.ui.mount(pane(WIDTH, 40))
+  // 24 cells: the name to 18 with its ellipsis, then its arrows
+  expect(await lineWith(wide, /Files/)).toMatch(/ feature\/a-branch-… ↑3 ↓1 · 4 files · \+283 −54 ──$/)
+  await wide.unmount()
+  const narrow = await $.ui.mount(pane(36, 40))
+  const head = await lineWith(narrow, /Files/, 36)
+  expect(head).toMatch(/─ 4 files · \+283 −54 ─+$/)
+  expect(head).not.toMatch(/feature|↑/)
+  await narrow.unmount()
+})
+
+test('a file without figures draws no bar, every one of them', async ($, on) => {
+  mock.clock(on)
+  seed(on as never, { ...storedActivity([]), files: [repository([fileRow('a.txt', 'A', 0, 0, 20), fileRow('b.txt', 'A', 0, 0, 10)])] })
+  const ui = await $.ui.mount(pane(WIDTH, 40))
+  expect((await linesOf(ui)).filter(line => /^ +A [ab]\.txt +$/.test(line)).length).toBe(2)
+  await ui.unmount()
+})
+
+test('beside a file without figures, only the one with figures has a bar', async ($, on) => {
+  mock.clock(on)
+  seed(on as never, { ...storedActivity([]), files: [repository([fileRow('a.txt', 'A', 0, 0, 20), fileRow('c.ts', 'M', 5, 0, 10)])] })
+  const both = await $.ui.mount(pane(WIDTH, 40))
+  expect(await lineWith(both, /a\.txt/)).toMatch(/^ +A a\.txt +$/)
+  expect(await lineWith(both, /c\.ts/)).toMatch(/^ +M c\.ts +\+5 {2}━{12} {2}$/)
+  await both.unmount()
+})
+
+test("with more than one repository each name row has its branch at its right, and the header none", async ($, on) => {
+  mock.clock(on)
+  const other = { ...repository([fileRow('core.py', 'M', 12, 3, 50)], { root: '/work/silica-wt/core-index-image', isStart: false }), branch: { name: 'image', ahead: 1, behind: 0 } }
+  const start = { ...repository([fileRow('README.md', 'M', 2, 2, 30)]), branch: { name: 'main' } }
+  seed(on as never, { ...storedActivity([]), files: [start, other] })
+  const ui = await $.ui.mount(pane(WIDTH, 40))
+  expect(await lineWith(ui, /core-index-image/)).toMatch(/^ +core-index-image +image ↑1 {2}$/)
+  expect(await lineWith(ui, /^ +loopscope /)).toMatch(/^ +loopscope +main {2}$/)
+  expect(await lineWith(ui, /Files/)).toMatch(/─ 2 files · \+14 −5 ──$/)
+  await ui.unmount()
+})
+
+test('a read of git keeps the branch it says; a read git refuses keeps the last one', { timeoutMs: 20_000 }, async ($, on) => {
+  mock.clock(on, { now: NOW_PEERS })
+  const session = filesSession($, on)
+  let status: string | { exitCode: number; stderr: string } = '# branch.oid 08cb38add46d7740dda31efee2cf5b67c2978e57\0# branch.head main\0# branch.upstream origin/main\0# branch.ab +1 -0\0'
+  fakeGit(on as never, { [START]: { status: () => status } })
+  await session.start()
+  expect(session.stateOf().files[0]?.branch).toEqual({ name: 'main', ahead: 1, behind: 0 })
+  status = { exitCode: 128, stderr: 'fatal: index file corrupt' }
+  await endBatch($, 'make')
+  expect(session.stateOf().files[0]).toMatchObject({ unknown: 'fatal: index file corrupt', branch: { name: 'main', ahead: 1, behind: 0 } })
+})
+
+// ── Now: strips, speed, effort ──────────────────────────────────────────────
+
+// A finished main-thread request writing `output` tokens in ten seconds.
+const timedStep = (reqNo: number, output: number) => ({
+  key: `s${reqNo}`, index: reqNo - 1, model: 'claude-opus-5-5', effort: 'xhigh', startedAt: reqNo * 20_000, turn: 1, reqNo,
+  durationMs: 10_000, input: 0, output, cacheRead: 0, cacheWrite: 0, stop: 'end_turn', serverTools: [],
+})
+const endedCall = (i: number, tool: string, summary: string, status: string) => ({ id: `t${i}`, tool, summary, callHash: `h${i}`, turn: 1, startedAt: i, status, durationMs: 10 })
+
+test("Now shows each station's last five calls and the model's speed and effort", async ($, on) => {
+  mock.clock(on)
+  const shell = ['ok', 'ok', 'err', 'deny', 'deny', 'err', 'err'].map((status, i) => endedCall(i, 'Bash', 'npm test', status))
+  seed(on as never, {
+    ...storedActivity([...shell, endedCall(9, 'Read', 'a.ts', 'ok')]), stations: { shell: 7, files: 1 },
+    steps: [40, 60, 20, 80].map((rate, i) => timedStep(i + 1, rate * 10)), reqCounts: { main: 4 },
+  })
+  const ui = await $.ui.mount(pane(WIDTH, 40))
+  expect(await lineWith(ui, /^ {2}· model/)).toMatch(/^ {2}· model {3}opus-5-5 xhigh {2}800 out + ▄▆▂█ {3}4 {4}10s {2}$/)
+  expect(await lineWith(ui, /^ {2}✗ shell/)).toMatch(/^ {2}✗ shell {3}Bash npm test +✗⊘⊘✗✗ {3}7 {3}0\.0s {2}$/)
+  expect(await lineWith(ui, /^ {2}· files/)).toMatch(/^ {2}· files {3}Read a\.ts + {4}▪ {3}1 {3}0\.0s {2}$/)
+  await ui.unmount()
+  const narrow = await $.ui.mount(pane(49, 40))
+  expect(await lineWith(narrow, /^ {2}· model/, 49)).toMatch(/^ {2}· model {3}opus-5-5 {2}800 out +10s {2}$/)
+  expect(await lineWith(narrow, /^ {2}✗ shell/, 49)).toMatch(/^ {2}✗ shell {3}Bash npm test +0\.0s {2}$/)
+  await narrow.unmount()
+})
+
+test("the model's phase stays whole: its effort goes first, then its name", async ($, on) => {
+  mock.clock(on, { now: 100_000 })
+  seed(on as never, {
+    ...storedActivity([]), reqCounts: { main: 1 },
+    live: [{ key: 'k1', index: 0, model: 'claude-opus-5-5', effort: 'xhigh', startedAt: 98_000, turn: 1, reqNo: 1, phase: 'thinking', thinkingChars: 12_000, textChars: 0, inputChars: 0, phaseSince: 98_000, thinkMs: 0, writeMs: 0 }],
+  })
+  for (const [columns, text] of [[60, 'opus-5-5 xhigh  thinking 12k'], [55, 'opus-5-5  thinking 12k'], [50, 'thinking 12k']] as const) {
+    const ui = await $.ui.mount(pane(columns, 40))
+    // the row opens with exactly this text, then the gap before its count
+    expect(await lineWith(ui, /^ {2}● model/, columns)).toMatch(new RegExp(`^ {2}● model {3}${text} {2,}1 {3}2\\.0s {2}$`))
+    await ui.unmount()
+  }
+})
+
+// ── Context: where compaction comes ─────────────────────────────────────────
+
+const curveRows = async ($: Body[0]) => {
+  const ui = await $.ui.mount(pane(WIDTH, 40))
+  const rows = (await linesOf(ui)).filter(line => line.includes('┤'))
+  await ui.unmount()
+  return rows
+}
+
+test('the curve marks the row compaction comes in, with few requests too', async ($, on) => {
+  mock.clock(on)
+  seed(on as never, contextOf([60_000, 90_000, 120_000], { compactAt: 334_000 }))
+  const rows = await curveRows($)
+  // labels pad to the widest, the mark's included; the mark's row runs to its end, before the curve's ▸
+  expect(rows[0]).toMatch(/^ ⇣334k ┤╌{47} ▸ {2}$/)
+  expect(rows.slice(1).map(row => row.slice(0, 8))).toEqual(['  300k ┤', '  200k ┤', '  100k ┤'])
+})
+
+test('a compaction at 300k of 400k marks the second row', async ($, on) => {
+  mock.clock(on)
+  seed(on as never, contextOf([60_000, 90_000, 120_000], { compactAt: 300_000 }))
+  expect((await curveRows($)).map(row => row.slice(0, 8))).toEqual(['  400k ┤', ' ⇣300k ┤', '  200k ┤', '  100k ┤'])
+})
+
+test("the mark's row keeps its blocks, the line only in its empty cells", async ($, on) => {
+  mock.clock(on)
+  seed(on as never, contextOf([60_000, 90_000, 120_000], { compactAt: 100_000 }))
+  expect((await curveRows($))[3]).toMatch(/^ ⇣100k ┤[▁▂▃▄▅▆▇█]{3}╌{44} {4}$/)
+})
+
+// ── widths ──────────────────────────────────────────────────────────────────
+
+test('a branch of wide characters is cut by cells, its arrows kept', async ($, on) => {
+  mock.clock(on)
+  seed(on as never, { ...storedActivity([]), files: [{ ...repository([fileRow('a.ts', 'M', 1, 0, 10)]), branch: { name: 'ブランチ名前がとても長いです', ahead: 1 } }] })
+  const ui = await $.ui.mount(pane(WIDTH, 40))
+  const head = (await lineWith(ui, /Files/))!
+  expect(head).toMatch(/ ブランチ名前がとても… ↑1 · 1 file · \+1 ──$/)
+  expect(cells(head)).toBe(WIDTH)
+  await ui.unmount()
+})
+
+test('every new row is as wide as the pane at 36, 50, 56 and 60 columns', async ($, on) => {
+  mock.clock(on, { now: NOW_LIMITS })
+  seed(on as never, {
+    ...contextOf(Array.from({ length: 30 }, (_, i) => 60_000 + i * 8_000), { compactAt: 334_000 }),
+    billing: 'plan',
+    rateLimits: [{ kind: 'five_hour', percentUsed: 78, resetsAt: NOW_LIMITS + 113 * MINUTE }, { kind: 'seven_day', percentUsed: 34, resetsAt: NOW_LIMITS + 50 * HOUR }],
+    tools: ['ok', 'err', 'deny'].map((status, i) => endedCall(i, 'Bash', 'npm test', status)), stations: { shell: 3 },
+    steps: [40, 60, 20, 80].map((rate, i) => timedStep(i + 1, rate * 10)), reqCounts: { main: 4 },
+    turn: 1, turns: [timedTurn(1, { wait: 74, think: 772, write: 212, tools: 701, you: 288, hooks: 120 }, { requests: 4, tokensIn: 10_000, cacheReadTokens: 9_100 })],
+    files: [{ ...repository([fileRow('hooks/register.tsx', 'M', 128, 14, 40), fileRow('hooks/limits.ts', 'A', 96, 0, 30), fileRow('docs/reference.md', 'M', 17, 31, 10)]), branch: { name: 'main', ahead: 1, behind: 0 } }],
+  })
+  for (const columns of [36, 50, 56, 60]) {
+    const ui = await $.ui.mount(pane(columns, 60))
+    await ui.press({ key: 'turn:1' })
+    const texts = (await ui.findAll({ type: 'Text' })).map(found => found.text ?? '')
+    expect([columns, texts.filter(text => cells(text) > columns)]).toEqual([columns, []])
+    const lines = await linesOf(ui, columns)
+    const holds = (pattern: RegExp) => lines.some(line => pattern.test(line))
+    expect([columns, holds(/^ {2}5h .*┃/), holds(/^ {4}━+ {2}$/), holds(/^ {4}wait /), holds(/register\.tsx +\+128 −14 {2}━/), holds(/✗⊘/), holds(/⇣334k ┤/)])
+      .toEqual([columns, true, true, true, columns >= 56, columns >= 50, true])
+    // the open turn outlives the pane: closed again for the next width
+    await ui.press({ key: 'turn:1' })
+    await ui.unmount()
+    // too short for frames: title rules, and still no row past the pane
+    const short = await $.ui.mount(pane(columns, 14))
+    expect([columns, (await short.findAll({ type: 'Text' })).map(found => found.text ?? '').filter(text => cells(text) > columns)]).toEqual([columns, []])
+    expect((await linesOf(short, columns)).length).toBeLessThanOrEqual(14)
+    await short.unmount()
+  }
+})
+
+test('a part of a turn that would read 0.0s is neither in its bar nor named', async ($, on) => {
+  mock.clock(on, { now: NOW_LIMITS })
+  // seen live: auto mode answered in a few milliseconds, a request thought for as few
+  seed(on as never, storedActivity([], [timedTurn(1, { think: 0.01, write: 2, tools: 1, you: 0.02 })]))
+  const ui = await openTurn($, WIDTH)
+  expect((await linesOf(ui)).filter(line => /^ {4}\S/.test(line) && !/━/.test(line))).toEqual([expect.stringMatching(/^ {4}write 2\.0s {2}tools 1\.0s +$/)])
+  // two parts in the bar: write's cells, then tools'
+  expect(await lineWith(ui, /^ {4}━/)).toMatch(/^ {4}━{54} {2}$/)
+  await ui.unmount()
+})
+
+test('a reached window says so whole at every width, its short word fitting beside its reset', async ($, on) => {
+  mock.clock(on, { now: NOW_LIMITS })
+  seed(on as never, { ...storedActivity([]), billing: 'plan', rateLimits: [{ kind: 'five_hour', percentUsed: 100, resetsAt: NOW_LIMITS + 150 * MINUTE }] })
+  for (const columns of [36, 50, 56, 60]) {
+    const ui = await $.ui.mount(pane(columns, 40))
+    const row = await lineWith(ui, /^ {2}5h /, columns)
+    expect([columns, row]).toEqual([columns, columns < 56 ? expect.stringMatching(/^ {2}5h ━{10} 100% {2}full +2h30m {2}$/) : expect.stringMatching(/ 100% {2}reached +resets 2h30m {2}$/)])
+    expect(cells(row!)).toBe(columns)
+    await ui.unmount()
+  }
+})
+
+test('with more than one repository a name row has its branch only where the name stays whole', async ($, on) => {
+  mock.clock(on)
+  const other = { ...repository([fileRow('core.py', 'M', 1, 0, 50)], { root: '/work/silica-wt/core-index-image', isStart: false }), branch: { name: 'feature/very-long-branch-name-here', ahead: 12, behind: 3 } }
+  const start = { ...repository([fileRow('README.md', 'M', 1, 0, 30)]), branch: { name: 'main' } }
+  seed(on as never, { ...storedActivity([]), files: [start, other] })
+  const ui = await $.ui.mount(pane(36, 40))
+  expect(await lineWith(ui, /core-index-image/, 36)).toMatch(/^ {2}core-index-image +$/)
+  expect(await lineWith(ui, /^ {2}loopscope /, 36)).toMatch(/^ {2}loopscope +main {2}$/)
+  await ui.unmount()
+})
+
+// ── spec 1 review fixes ─────────────────────────────────────────────────────
+
+test('a window about to fill says under a minute with no tilde', async ($, on) => {
+  mock.clock(on, { now: NOW_LIMITS })
+  // 4 h gone at 99.9%: full in about 14 s
+  seed(on as never, { ...storedActivity([]), billing: 'plan', rateLimits: [{ kind: 'five_hour', percentUsed: 99.9, resetsAt: NOW_LIMITS + HOUR }] })
+  const wide = await $.ui.mount(pane(WIDTH, 40))
+  expect(await lineWith(wide, /^ {2}5h /)).toMatch(/ 100% {2}full in <1m +resets 1h0m {2}$/)
+  await wide.unmount()
+  const narrow = await $.ui.mount(pane(36, 40))
+  expect(await lineWith(narrow, /^ {2}5h /, 36)).toMatch(/ 100% {2}<1m +1h0m {2}$/)
+  await narrow.unmount()
+})
+
+test('with the pane closed the minute redraw rests after one more tick', { timeoutMs: 30_000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: NOW_LIMITS })
+  let tickWrites = 0
+  ;(on as unknown as StateOn)('state.set', (_, e, next) => {
+    if (e.key === 'tick') tickWrites += 1
+    return next(e)
+  })
+  on('command.register', () => ({ value: { command: 'loopscope' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.measure', () => ({ changed: ['rateLimits'] }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.session.measure({
+    changed: ['rateLimits'], context: { window: 200_000 },
+    rateLimits: [{ kind: 'five_hour', percentUsed: 34, resetsAt: new Date(NOW_LIMITS + 2 * HOUR).toISOString() }],
+  } as never)
+  const ui = await $.ui.mount(pane())
+  expect(await lineWith(ui, /^ {2}5h /)).toMatch(/resets 2h0m {2}$/)
+  await clock.advance(60_000)
+  expect(await lineWith(ui, /^ {2}5h /)).toMatch(/resets 1h59m {2}$/)
+  await ui.unmount()
+  const closedAt = tickWrites
+  await clock.advance(5 * 60_000)
+  expect(tickWrites - closedAt).toBeLessThanOrEqual(1)
+})
+
+test("the branch is read from git's header lines alone, never from a file's name", () => {
+  const rename = '2 R. N... 100644 100644 100644 aaaaaaa aaaaaaa R100 new.ts\0# branch.head x\0'
+  expect(branchOf(`# branch.oid 08cb38add46d7740dda31efee2cf5b67c2978e57\0# branch.head main\0${rename}`)).toEqual({ name: 'main' })
 })

@@ -1,4 +1,4 @@
-import type { FileRow } from '../types'
+import type { Branch, FileRow } from '../types'
 
 export type { FileRow }
 
@@ -15,6 +15,20 @@ export const printable = (text: string) => text.replace(CONTROL_CHARACTERS, '?')
 
 // Past this many changed files a repository is not listed: what fills it is a build's output, not the session's work.
 export const MAX_CHANGED_FILES = 500
+
+/** The branch from the header lines `git status --branch` puts before the files; undefined with none. */
+export function branchOf(status: string): Branch | undefined {
+  let name: string | undefined
+  let counts: { ahead: number; behind: number } | undefined
+  for (const entry of status.split('\0')) {
+    // The header lines come first: past them a name is a file's, whatever it says.
+    if (!entry.startsWith('# ')) break
+    if (entry.startsWith('# branch.head ')) name = printable(entry.slice('# branch.head '.length))
+    const ab = /^# branch\.ab \+(\d+) -(\d+)$/.exec(entry)
+    if (ab !== null) counts = { ahead: Number(ab[1]), behind: Number(ab[2]) }
+  }
+  return name === undefined ? undefined : { name, ...counts }
+}
 
 /**
  * What git lists as changed, from the two commands' own output: `status --porcelain=v2 -z` has each file and its state,

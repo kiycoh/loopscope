@@ -2,10 +2,11 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionContextBreakdown, TurnStepChunk } from 'claude-code'
 
 import type {
-  Activity, AgentRow, Billing, CacheState, Compaction, ContextState, FileRow, Friction, HookCost, LiveStep, LoopTotals, OpenedDiff, Permission,
+  Activity, AgentRow, Billing, Branch, CacheState, Compaction, ContextState, FileRow, Friction, HookCost, LiveStep, LoopTotals, OpenedDiff, Permission,
   Phase, RepositoryFiles, StepRow, ToolRow, Totals, TurnRow,
 } from '../types'
-import { changedFilesOf, foldersWritten, hunksOf, MAX_CHANGED_FILES, printable, signaturesOf, trackFiles, type ChangedFile } from './files'
+import { branchOf, changedFilesOf, foldersWritten, hunksOf, MAX_CHANGED_FILES, printable, signaturesOf, trackFiles, type ChangedFile } from './files'
+import { limitBarCells, limitWindow, WINDOW_MS, type LimitWindow, type WindowState } from './limits'
 import { byUrgency, isActive, isRow, keysToDelete, PEER_PREFIX, projectOf, stateKind, type PeerRow } from './sessions'
 
 const PANE = 'loopscope'
@@ -23,6 +24,7 @@ const CACHE_MISS_SHARE = 0.5
 // cache countdown while idle.
 const AGENT_REFRESH_TICKS = 5
 const IDLE_REDRAW_TICKS = 15
+const LIMITS_REDRAW_TICKS = 60
 // A loop that makes the same call, or meets the same error, this many times in a row looks stuck.
 const STALL_REPEATS = 3
 // Tool results that added fewer prompt tokens than this get no row under Context; this many is a big one.
@@ -70,7 +72,7 @@ const EMPTY: Activity = {
   compactions: [], contextFills: [], hooks: [], files: [], turns: [],
 }
 // Change the tag when Activity's fields change: an old stored value is declined.
-const activity = atom({ plugin: 'loopscope', key: 'activity' } as const, EMPTY, { shape: 'activity-14' })
+const activity = atom({ plugin: 'loopscope', key: 'activity' } as const, EMPTY, { shape: 'activity-15' })
 const tick = atom({ plugin: 'loopscope', key: 'tick' } as const, 0)
 const peers = atom({ plugin: 'loopscope', key: 'peers' } as const, [] as PeerRow[])
 const openedDiff = atom({ plugin: 'loopscope', key: 'openedDiff' } as const, null as OpenedDiff | null)
@@ -84,6 +86,9 @@ const runningTools = new Set<string>()
 const isBusy = () => liveSteps.size + runningTools.size > 0
 // The main conversation's cache expiry, so the idle timer knows whether a countdown is on screen.
 let cacheExpiresAt: number | undefined
+// The last reset still to come among the windows Limits draws, so the idle timer knows their times move. Each drawing
+// sets it anew; the timer clears it at each minute's redraw, so with the pane closed it rests after one write.
+let limitsLastResetAt: number | undefined
 
 // Bookkeeping never breaks the session: its failures are dropped.
 const quiet = (work: Promise<unknown>) => work.catch(() => undefined)
@@ -371,6 +376,7 @@ function recordStep(a: Activity, row: StepRow, hasUsage: boolean): Activity {
     ...t,
     requests: t.requests + 1,
     tokensIn: t.tokensIn + (hasUsage ? row.input + row.cacheRead + row.cacheWrite : 0),
+    cacheReadTokens: t.cacheReadTokens + (hasUsage ? row.cacheRead : 0),
     tokensOut: t.tokensOut + (hasUsage ? row.output : 0),
     modelMs: t.modelMs + (row.agentId === undefined ? row.durationMs : 0),
     thinkMs: t.thinkMs + (row.agentId === undefined ? row.thinkMs ?? 0 : 0),
@@ -877,13 +883,19 @@ function gaugeSegs(share: number, width: number, color?: string): Line {
   return [seg('━'.repeat(filled), { color }), dim('╌'.repeat(width - filled))]
 }
 
+/** Whether a title line has room for its right part beside the title. */
+function fitsTitle(title: string, right: Line, width: number, isFramed: boolean): boolean {
+  const room = width - (isFramed ? cells('╭─ ') + cells('──') : cells('─ ') + cells('─')) - 1
+  return lineCells(fit([seg(title)], room)) + lineCells(right) + 2 <= room
+}
+
 // A box's top line, or a title rule: the title, a fill of ─, the right part, which goes first when the line is too
 // narrow.
 function titleLine(title: string, right: Line, width: number, isFramed: boolean): Line {
   const [start, end] = isFramed ? ['╭─ ', '──'] : ['─ ', '─']
   const room = width - cells(start) - 1 - cells(end)
   const name = fit([seg(title, { bold: true, color: 'claude' })], room)
-  const isRightShown = right.length > 0 && lineCells(name) + lineCells(right) + 2 <= room
+  const isRightShown = right.length > 0 && fitsTitle(title, right, width, isFramed)
   const rightPart = isRightShown ? [dim(' '), ...right, dim(' ')] : []
   return [dim(start), ...name, dim(` ${'─'.repeat(room - lineCells(name) - lineCells(rightPart))}`), ...rightPart, dim(end)]
 }
@@ -1012,6 +1024,8 @@ type View = {
   width: number
   isFramed: boolean
   isRoomy: boolean
+  /** Limits is drawn whatever its windows say: the roomiest layout, with the footer off. */
+  isLimitsAlways: boolean
   who: (agentId?: string) => string
   agentById: Map<string, AgentRow>
   stalls: Stall[]
@@ -1187,6 +1201,10 @@ const NAME_CELLS = 8
 // Narrower than this, a station's row leaves out its count: the call says more.
 const MIN_COLUMNS_FOR_COUNT = 50
 
+// From MIN_COLUMNS_FOR_COUNT, each station's last calls before its count, a cell each.
+const STRIP_CELLS = 5
+const OUTCOME_MARKS: Record<'ok' | 'err' | 'deny', Seg> = { ok: seg('▪', { color: 'success' }), err: seg('✗', { color: 'error' }), deny: seg('⊘', { color: 'error' }) }
+
 /**
  * What runs now, station by station: you while a prompt waits on your answer, the main thread's model, then where its
  * calls went. What to look at sits under the station it concerns. A roomy pane lists every station used; a tighter
@@ -1314,12 +1332,14 @@ function nowSection(v: View): Section | undefined {
 
   const rows: Row[] = []
   const hasCount = v.width >= MIN_COLUMNS_FOR_COUNT
-  const stationRow = (glyph: Seg, name: string, text: Line, count: number | undefined, time: string, isAtWork: boolean): Row => ({
+  // The right part: the station's last calls, its count and its time; padded to keep their columns. Without the count
+  // the time stands flush right alone.
+  const rightOf = (strip: Line, count: number | undefined, time: string, isAtWork: boolean): Line => hasCount
+    ? [seg(' '.repeat(STRIP_CELLS - lineCells(strip))), ...strip, dim((count === undefined ? '' : String(count)).padStart(4)), isAtWork ? seg(time.padStart(7)) : dim(time.padStart(7))]
+    : [isAtWork ? seg(time) : dim(time)]
+  const stationRow = (glyph: Seg, name: string, text: Line, strip: Line, count: number | undefined, time: string, isAtWork: boolean): Row => ({
     line: [glyph, seg(` ${name.padEnd(NAME_CELLS)}`), ...text],
-    // Padded only to keep the count's column: without it the time stands flush right alone.
-    right: hasCount
-      ? [dim((count === undefined ? '' : String(count)).padStart(4)), isAtWork ? seg(time.padStart(7)) : dim(time.padStart(7))]
-      : [isAtWork ? seg(time) : dim(time)],
+    right: rightOf(strip, count, time, isAtWork),
   })
   // What sits under a station is indented, so it reads as that station's.
   const add = (station: string, row: Row, isAtWork: boolean, isUsed: boolean) => {
@@ -1330,19 +1350,33 @@ function nowSection(v: View): Section | undefined {
 
   if (a.waiting !== undefined) {
     const who = asked?.agentId === undefined ? '' : `${v.who(asked.agentId)}: `
-    add('you', stationRow(seg('◷', warning), 'you', [seg(asked === undefined ? 'permission prompt' : `${who}${callText(asked)}`)], undefined, secs(now - a.waiting.since), true), true, true)
+    add('you', stationRow(seg('◷', warning), 'you', [seg(asked === undefined ? 'permission prompt' : `${who}${callText(asked)}`)], [], undefined, secs(now - a.waiting.since), true), true, true)
   }
 
   const step = a.live.filter(l => l.agentId === undefined).pop()
   const lastStep = a.steps.filter(s => s.agentId === undefined).pop()
   const requests = a.reqCounts.main
-  add('model', step !== undefined
-    ? stationRow(seg('●', { color: 'claude' }), 'model', [...modelName(step.model), seg(phaseText(step))], requests, secs(now - step.startedAt), true)
-    : stationRow(
+  // The output speed of the main thread's last requests, on the fastest of them.
+  const rates = a.steps.filter(s => s.agentId === undefined).flatMap(s => tokensPerSecond(s) ?? []).slice(-STRIP_CELLS)
+  const speeds = rates.length === 0 ? [] : [seg(rates.map(rate => EIGHTHS[Math.max(1, Math.round((rate / Math.max(...rates)) * 8))]).join(''), { color: 'success' })]
+  // Where the row would be cut, the effort goes first, then the name: the phase says more.
+  const modelText = (drawn: LiveStep | StepRow, phase: Seg, time: string, isAtWork: boolean): Line => {
+    const room = v.width - (v.isFramed ? 4 : 2) - lineCells(rightOf(speeds, requests, time, isAtWork)) - 1 - (2 + NAME_CELLS)
+    const name = modelName(drawn.model)
+    const withEffort = name.length > 0 && drawn.effort !== undefined && hasCount ? [dim(`${shortModel(drawn.model)} ${drawn.effort}  `)] : name
+    return [withEffort, name].map(first => [...first, phase]).find(line => lineCells(line) <= room) ?? [phase]
+  }
+  if (step !== undefined) {
+    const time = secs(now - step.startedAt)
+    add('model', stationRow(seg('●', { color: 'claude' }), 'model', modelText(step, seg(phaseText(step)), time, true), speeds, requests, time, true), true, (requests ?? 0) > 0)
+  } else {
+    const time = lastStep === undefined ? '' : secs(lastStep.durationMs)
+    add('model', stationRow(
       lastStep?.stop === NO_RESPONSE ? seg('✗', { color: 'error' }) : dim('·'), 'model',
-      lastStep === undefined ? [] : [...modelName(lastStep.model), dim(`${k(lastStep.output)} out`)],
-      requests, lastStep === undefined ? '' : secs(lastStep.durationMs), false,
-    ), step !== undefined, (requests ?? 0) > 0)
+      lastStep === undefined ? [] : modelText(lastStep, dim(`${k(lastStep.output)} out`), time, false),
+      speeds, requests, time, false,
+    ), false, (requests ?? 0) > 0)
+  }
 
   const mainCalls = a.tools.filter(t => t.agentId === undefined && t !== asked)
   for (const station of STATIONS) {
@@ -1356,19 +1390,86 @@ function nowSection(v: View): Section | undefined {
       : dim('·')
     const time = shown === undefined ? '' : isAtWork ? secs(now - shown.startedAt) : shown.durationMs === undefined ? '' : secs(shown.durationMs)
     const text = shown === undefined ? [] : [isAtWork ? seg(callText(shown)) : dim(callText(shown))]
-    add(station, stationRow(glyph, station, text, a.stations[station], time, isAtWork), isAtWork, (a.stations[station] ?? 0) > 0)
+    // The station's last ended calls, the latest at the right.
+    const strip = calls.flatMap(t => (t.status === 'run' ? [] : [OUTCOME_MARKS[t.status]])).slice(-STRIP_CELLS)
+    add(station, stationRow(glyph, station, text, strip, a.stations[station], time, isAtWork), isAtWork, (a.stations[station] ?? 0) > 0)
   }
 
   // shortcut: a.hooks keeps each event's totals per turn for the last turns, not single runs: no run in progress, no last
   // run's time, and the count covers the turns kept; keep runs with their times if this row should say more.
   const lastHook = a.hooks[a.hooks.length - 1]
   const hookRuns = a.hooks.reduce((n, hook) => n + hook.runs, 0)
-  add('hooks', stationRow(dim('·'), 'hooks', lastHook === undefined ? [] : [dim(lastHook.event)], hookRuns > 0 ? hookRuns : undefined, '', false), false, hookRuns > 0)
+  add('hooks', stationRow(dim('·'), 'hooks', lastHook === undefined ? [] : [dim(lastHook.event)], [], hookRuns > 0 ? hookRuns : undefined, '', false), false, hookRuns > 0)
 
   if (rows.length === 0) return undefined
   const calls = Object.values(a.stations).reduce((n, count) => n + count, 0)
   const head = calls === 0 ? [] : [dim(`${calls} call${calls === 1 ? '' : 's'}`)]
   return { title: 'Now', topRight: head, ruleRight: head, rows }
+}
+
+const LIMIT_BAR_CELLS = 20
+const LIMIT_BAR_CELLS_NARROW = 10
+// Narrower than this, a window's bar has 10 cells and its words are short.
+const MIN_COLUMNS_FOR_LONG_LIMITS = 56
+const LIMIT_COLOR: Record<WindowState, string | undefined> = {
+  past: undefined, reached: 'error', unknown: 'success', measuring: 'success', fills: 'warning', 'resets first': 'success',
+}
+
+/** The windows Limits draws, 5h first; none on a plan with no reading, and none where the layout leaves them to Turns. */
+function limitsShown(v: View): LimitWindow[] {
+  if (v.a.billing !== 'plan') return []
+  const windows = v.a.rateLimits.flatMap(limit => limitWindow(limit, v.now) ?? []).sort((x, y) => WINDOW_MS[x.kind] - WINDOW_MS[y.kind])
+  return v.isLimitsAlways || windows.some(w => w.state === 'fills' || w.state === 'reached') ? windows : []
+}
+
+function limitWords(w: LimitWindow, isShort: boolean): Line {
+  switch (w.state) {
+    case 'past': return [dim(isShort ? 'passed' : 'reset passed')]
+    case 'reached': return [seg(isShort ? 'full' : 'reached', { color: 'error' })]
+    case 'unknown': return []
+    case 'measuring': return [dim(isShort ? '…' : 'measuring')]
+    case 'fills': {
+      // `<1m` is already a bound: no tilde before it.
+      const fullIn = span(w.fullInMs!)
+      return [seg(`${isShort ? '' : 'full in '}${fullIn.startsWith('<') ? '' : '~'}${fullIn}`, { color: 'warning' })]
+    }
+    case 'resets first': return [dim(isShort ? 'ok' : 'resets first')]
+  }
+}
+
+/** A window's row: its bar, its use, where it is going; when it resets at the right. */
+function limitRow(w: LimitWindow, barCells: number, isShort: boolean): { line: Line; right: Line } {
+  const { filled, mark } = limitBarCells(w, barCells)
+  const style: Style = w.state === 'past' ? { dim: true } : { color: LIMIT_COLOR[w.state] }
+  // The cells from `from` to `to`: those filled, then those empty.
+  const cellsOf = (from: number, to: number): Line => {
+    const full = Math.max(0, Math.min(filled, to) - from)
+    return [seg('━'.repeat(full), style), dim('╌'.repeat(to - from - full))]
+  }
+  const bar = mark === undefined ? cellsOf(0, barCells) : [...cellsOf(0, mark), seg('┃', { bold: true }), ...cellsOf(mark + 1, barCells)]
+  const words = limitWords(w, isShort)
+  const resetsIn = w.state === 'past' ? undefined : w.resetsInMs
+  return {
+    line: [seg(`${RATE_LIMIT_NAMES[w.kind]} `), ...bar, seg(` ${String(Math.round(w.usedShare * 100)).padStart(3)}%`), ...(words.length > 0 ? [seg('  '), ...words] : [])],
+    right: resetsIn === undefined ? [] : [dim(isShort ? span(resetsIn) : `resets ${span(resetsIn)}`)],
+  }
+}
+
+/** Each limit window: how much is used, how much of its time is gone, whether it fills before it resets. */
+function limitsSection(v: View): Section | undefined {
+  const windows = limitsShown(v)
+  if (windows.length === 0) return undefined
+  const inner = v.width - (v.isFramed ? 4 : 2)
+  const isNarrow = v.width < MIN_COLUMNS_FOR_LONG_LIMITS
+  const barCells = isNarrow ? LIMIT_BAR_CELLS_NARROW : LIMIT_BAR_CELLS
+  // The long words only where every row has them whole beside its reset: none is cut with an ellipsis.
+  const long = windows.map(w => limitRow(w, barCells, false))
+  const isShort = isNarrow || long.some(row => lineCells(row.line) + (row.right.length > 0 ? 1 + lineCells(row.right) : 0) > inner)
+  const rows = isShort ? windows.map(w => limitRow(w, barCells, true)) : long
+  const filling = windows.filter(w => w.state === 'fills').sort((x, y) => x.fullInMs! - y.fullInMs!)[0]
+  const head = filling === undefined ? []
+    : [seg(`${RATE_LIMIT_NAMES[filling.kind]} fills ${span(filling.resetsInMs! - filling.fullInMs!)} before its reset`, { color: 'warning' })]
+  return { title: 'Limits', topRight: head, ruleRight: head, rows }
 }
 
 /** How many more main-thread requests fit before auto-compaction, at the prompt's recent growth per request. */
@@ -1392,8 +1493,10 @@ const EIGHTHS = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█']
  * moves than columns each column keeps the highest of its own, so the peak before a compaction is never drawn lower
  * than it was. A row has the color of the fill it stands for.
  */
-function contextCurve(fills: readonly number[], window: number, width: number, height: number): Line[] {
-  const labels = Array.from({ length: height }, (_, row) => k((window * (height - row)) / height))
+function contextCurve(fills: readonly number[], window: number, width: number, height: number, compactAt?: number): Line[] {
+  // The row auto-compaction comes in, row 0 the top.
+  const markRow = compactAt !== undefined && compactAt > 0 && compactAt <= window ? height - Math.ceil((compactAt / window) * height) : undefined
+  const labels = Array.from({ length: height }, (_, row) => (row === markRow ? `⇣${k(compactAt!)}` : k((window * (height - row)) / height)))
   const labelCells = Math.max(...labels.map(cells))
   const columns = Math.min(fills.length, width - labelCells - 2)
   const highest = Array.from({ length: columns }, (_, i) =>
@@ -1401,19 +1504,42 @@ function contextCurve(fills: readonly number[], window: number, width: number, h
   return labels.map((label, i) => {
     const row = height - 1 - i
     const blocks = highest.map(tokens => EIGHTHS[Math.round(Math.min(1, Math.max(0, (tokens / window) * height - row)) * 8)]!)
-    return [dim(`${label.padStart(labelCells)} ┤`), seg(blocks.join(''), { color: heat(((row + 0.5) / height) * 100) })]
+    const color = heat(((row + 0.5) / height) * 100)
+    if (i !== markRow) return [dim(`${label.padStart(labelCells)} ┤`), seg(blocks.join(''), { color })]
+    // The mark's line runs to the row's end, so it shows with few requests too.
+    const runs = blocks.join('').padEnd(width - labelCells - 2).match(/ +|[^ ]+/g) ?? []
+    return [seg(label.padStart(labelCells), { color: 'suggestion' }), dim(' ┤'), ...runs.map(run => (run.startsWith(' ') ? dim('╌'.repeat(run.length)) : seg(run, { color })))]
   })
 }
 
-/** Parts joined by ` · ` in as many lines as they need, none broken. */
-function packed(parts: readonly string[], max: number): string[] {
-  const lines: string[] = []
+/** Parts in as many lines of `max` cells as they need, `separator` between two on one line, none broken. */
+function packedLines(parts: readonly Line[], max: number, separator: string): Line[] {
+  const lines: Line[] = []
   for (const part of parts) {
-    const joined = lines.length === 0 ? part : `${lines[lines.length - 1]} · ${part}`
-    if (lines.length > 0 && cells(joined) <= max) lines[lines.length - 1] = joined
-    else lines.push(part)
+    const last = lines[lines.length - 1]
+    if (last !== undefined && lineCells(last) + cells(separator) + lineCells(part) <= max) lines[lines.length - 1] = [...last, seg(separator), ...part]
+    else lines.push([...part])
   }
   return lines
+}
+
+/**
+ * A bar's cells shared among its parts: each its whole cells, and at least one for a part that is not zero. The cells
+ * left go to the parts furthest below their share, the earlier first; cells over come from the largest, the later first.
+ */
+export function splitCells(parts: readonly number[], width: number): number[] {
+  const sum = parts.reduce((n, part) => n + part, 0)
+  if (sum <= 0) return parts.map(() => 0)
+  const exact = parts.map(part => (part / sum) * width)
+  const split = exact.map((share, i) => (parts[i]! > 0 ? Math.max(1, Math.floor(share)) : 0))
+  const left = width - split.reduce((n, c) => n + c, 0)
+  const furthestBelow = split.map((_, i) => i).filter(i => parts[i]! > 0).sort((x, y) => exact[y]! - split[y]! - (exact[x]! - split[x]!) || x - y)
+  for (const i of furthestBelow.slice(0, Math.max(0, left))) split[i]! += 1
+  for (let over = -left; over > 0; over -= 1) {
+    const largest = split.reduce((at, c, i) => (c >= split[at]! ? i : at), 0)
+    split[largest]! -= 1
+  }
+  return split
 }
 
 /** What fills the main conversation's context: the fixed part by source, the results that grew it, compactions. */
@@ -1439,14 +1565,14 @@ function contextSection(v: View): Section | undefined {
   const fixed = `fixed ${k(context?.baselineTokens ?? 0)}  `
   const inner = v.width - (v.isFramed ? 4 : 2)
   // Less the mark at the right of the first row and its space; less a detail's branch.
-  const curve = v.isFramed && context !== undefined && a.contextFills.length > 0 ? contextCurve(a.contextFills, context.window, inner - 2, v.isRoomy ? 4 : 2) : []
+  const curve = v.isFramed && context !== undefined && a.contextFills.length > 0 ? contextCurve(a.contextFills, context.window, inner - 2, v.isRoomy ? 4 : 2, context.compactAt) : []
   // A name too long is cut, never its figure.
   const named = sources.map((x, i) => {
     const before = i === 0 ? fixed : ''
     const room = inner - 5 - cells(before) - cells(k(x.tokens))
     return `${before}${cells(x.name) <= room ? x.name : cutTo(x.name, room)} ${k(x.tokens)}`
   })
-  const details = packed(named, inner - 4).map(line => [seg(line)])
+  const details = packedLines(named.map(name => [seg(name)]), inner - 4, ' · ')
   const right = sources.length > 0 ? [dim('▸')] : []
   if (curve.length > 0) rows.push({ key: 'sources', line: curve[0]!, right, notes: curve.slice(1), details })
   else if (sources.length > 0) rows.push({ key: 'sources', line: [seg(fixed), dim(sources.map(x => `${x.name} ${k(x.tokens)}`).join(' · '))], right, details })
@@ -1699,7 +1825,28 @@ function groupItems(items: Row[], open: string, total: number): Row[] {
   ]
 }
 
-/** An open turn's rows: its time split, then a row per group, the open group's items under it. */
+// A turn's time, part by part, in the state line's colors.
+const TIME_PARTS: readonly { name: string; style: Style }[] = [
+  { name: 'wait', style: { dim: true } }, { name: 'think', style: { color: 'claude' } }, { name: 'write', style: { color: 'success' } },
+  { name: 'tools', style: { color: 'suggestion' } }, { name: 'you', style: { color: 'warning' } }, { name: 'hooks', style: { color: 'merged' } },
+]
+// Below this share of the turn, its hooks are said only by their own row.
+const MIN_HOOKS_SHARE = 0.05
+
+/** A turn's time as one bar of `width` cells, its parts named beneath; nothing while every part is zero. */
+function timeRows(t: TurnRow, width: number): Line[] {
+  // A part that would read 0.0s is taken as none: named, it would say nothing.
+  const ms = [Math.max(0, t.modelMs - t.thinkMs - t.writeMs), t.thinkMs, t.writeMs, t.toolsMs, t.youMs, t.hooksMs].map(part => (secs(part) === secs(0) ? 0 : part))
+  const sum = ms.reduce((n, part) => n + part, 0)
+  if (sum <= 0) return []
+  if (t.hooksMs < sum * MIN_HOOKS_SHARE) ms[5] = 0
+  const shares = splitCells(ms, width)
+  const bar = TIME_PARTS.map((part, i) => seg('━'.repeat(shares[i]!), part.style))
+  const names = TIME_PARTS.flatMap((part, i): Line[] => (ms[i]! > 0 ? [[seg(part.name, part.style), dim(` ${secs(ms[i]!)}`)]] : []))
+  return [bar, ...packedLines(names, width, '  ')]
+}
+
+/** An open turn's rows: its time as a bar, then a row per group, the open group's items under it. */
 function turnChildren(v: View, t: TurnRow): Row[] {
   const { a, open } = v
   const base = `turn:${t.turn}`
@@ -1715,14 +1862,12 @@ function turnChildren(v: View, t: TurnRow): Row[] {
       items: () => a.agents.filter(ag => ag.turn === t.turn).map(ag => agentItem(v, ag, `${base}/agents/${ag.toolUseId}`)) },
     { name: 'hooks', count: hooks.length, label: `${runs} runs · ${secs(hooks.reduce((n, hook) => n + hook.ms, 0))}`, items: () => hooks.map(hookItem) },
   ]
-  const rows: Row[] = [{
-    line: [dim(`${GROUP}model ${secs(t.modelMs)} · tools ${secs(t.toolsMs)} · you ${secs(t.youMs)} · hooks ${secs(t.hooksMs)}`)],
-  }]
-  // A row of its own: on the split's row it would pass the 60 columns of a docked pane.
-  if (t.thinkMs + t.writeMs > 0) rows.push({ line: [dim(`${GROUP}model: think ${secs(t.thinkMs)} · write ${secs(t.writeMs)}`)] })
+  const rows: Row[] = timeRows(t, v.width - (v.isFramed ? 4 : 2) - cells(GROUP)).map(line => ({ line: [seg(GROUP), ...line] }))
+  // Only the latest requests are kept: the share is the turn's own counter's.
+  const cached = t.tokensIn > 0 ? [dim(`  ${pct(t.cacheReadTokens, t.tokensIn)}% cached`)] : []
   for (const group of groups.filter(g => g.count > 0)) {
     const key = `${base}/${group.name}`
-    rows.push({ key, opens: true, line: [seg(`${GROUP}${group.name} `), dim(`(${group.label})`)] })
+    rows.push({ key, opens: true, line: [seg(`${GROUP}${group.name} `), dim(`(${group.label})`), ...(group.name === 'requests' ? cached : [])] })
     if (!isOnPath(key, open)) continue
     const items = group.items()
     rows.push(...groupItems(items, open, group.name === 'hooks' ? items.length : group.count))
@@ -1811,7 +1956,8 @@ function turnsSection(v: View, room: number): Section {
   if (rows.length === 0) rows.push({ line: [dim('no turns yet')] })
   const windows = a.rateLimits.filter(limit => limit.kind !== 'spend_limit')
     .map(limit => `${RATE_LIMIT_NAMES[limit.kind] ?? limit.kind} ${Math.round(limit.percentUsed)}%`).join(' · ')
-  const head = v.isFooterOn ? [seg(`${a.turn} turns`)]
+  // One home per fact: the windows are the footer's, or Limits', or else this header's.
+  const head = v.isFooterOn || limitsShown(v).length > 0 ? [seg(`${a.turn} ${a.turn === 1 ? 'turn' : 'turns'}`)]
     : a.billing === 'plan' ? (windows === '' ? [] : [seg(windows)])
     : isBilledInDollars(a.billing) && a.sessionCostUsd !== undefined ? [dim('session '), seg(usd(a.sessionCostUsd))]
     : []
@@ -1886,6 +2032,43 @@ const FILES_SHOWN_ROOMY = 6
 const FILES_SHOWN_FRAMED = 4
 const FILES_SHOWN_UNFRAMED = 2
 const LETTER_COLOR: Record<FileRow['letter'], string> = { M: 'warning', A: 'success', D: 'error', R: 'warning', U: 'error' }
+// From this width each file has a bar of this many cells, its figures in columns.
+const MIN_COLUMNS_FOR_FILE_BAR = 56
+const FILE_BAR_CELLS = 12
+const BRANCH_CELLS = 24
+
+/** A branch as Files says it: its name, then how far it is ahead of its upstream and behind; cut, the arrows stay. */
+function branchText(branch: Branch): string {
+  const arrows = `${branch.ahead ? ` ↑${branch.ahead}` : ''}${branch.behind ? ` ↓${branch.behind}` : ''}`
+  const room = BRANCH_CELLS - cells(arrows)
+  return `${cells(branch.name) <= room ? branch.name : cutTo(branch.name, room)}${arrows}`
+}
+
+/** Each file's figures in columns as wide as the widest drawn, then a bar scaled on the largest change drawn. */
+function barredFigures(files: readonly FileRow[]): (f: FileRow) => Line {
+  const largest = Math.max(0, ...files.map(f => f.added + f.removed))
+  const plusCells = Math.max(0, ...files.map(f => (f.added > 0 ? cells(`+${k(f.added)}`) : 0)))
+  const minusCells = Math.max(0, ...files.map(f => (f.removed > 0 ? cells(`−${k(f.removed)}`) : 0)))
+  const barOf = (n: number) => (n === 0 ? 0 : Math.max(1, Math.round((n / largest) * FILE_BAR_CELLS)))
+  return f => {
+    // An untracked file has no figures at all, git counting no lines for it.
+    if (f.added + f.removed === 0) return []
+    let added = barOf(f.added)
+    let removed = barOf(f.removed)
+    const over = added + removed - FILE_BAR_CELLS
+    if (over > 0 && added >= removed) added -= over
+    else if (over > 0) removed -= over
+    // A file git no longer lists keeps the last figures it had, dim.
+    const style = (color: string): Style => (f.isInDiff ? { color } : { dim: true })
+    return [
+      ...(plusCells > 0 ? [seg((f.added > 0 ? `+${k(f.added)}` : '').padStart(plusCells), style('success'))] : []),
+      ...(plusCells > 0 && minusCells > 0 ? [seg(' ')] : []),
+      ...(minusCells > 0 ? [seg((f.removed > 0 ? `−${k(f.removed)}` : '').padStart(minusCells), style('error'))] : []),
+      seg('  '), seg('━'.repeat(added), style('success')), seg('━'.repeat(removed), style('error')),
+      seg(' '.repeat(FILE_BAR_CELLS - added - removed)),
+    ]
+  }
+}
 
 /**
  * The files git says changed since the conversation began, each with git's own figures: the repository changed last
@@ -1903,32 +2086,51 @@ function filesSection(v: View): Section | undefined {
   // A row's room, as bodyLine lays it out: the margins, the letter and its space, the figures and theirs.
   const inner = v.width - (v.isFramed ? 4 : 2)
   const isNamed = repositories.length > 1 || !repositories[0]!.isStart
-  const rows: Row[] = []
+  // The files each repository draws, first: the bars are scaled on all of them.
   let room = v.isRoomy ? FILES_SHOWN_ROOMY : v.isFramed ? FILES_SHOWN_FRAMED : FILES_SHOWN_UNFRAMED
-  let shownCount = 0
-  for (const { root, rows: files, unknown } of repositories) {
+  const drawn: { repository: RepositoryFiles; shown: FileRow[] }[] = []
+  for (const repository of repositories) {
     // A name with nothing beneath it would say less than one more in the count below.
     if (room < (isNamed ? 2 : 1)) break
-    if (isNamed) rows.push({ line: [dim(cutStart(printable(projectOf(root)), inner))] })
     // The name and the reason take their rows from the files: the box is no taller for them.
-    const shown = files.slice(0, room - (isNamed ? 1 : 0) - (unknown === undefined ? 0 : 1))
+    const shown = repository.rows.slice(0, room - (isNamed ? 1 : 0) - (repository.unknown === undefined ? 0 : 1))
+    drawn.push({ repository, shown })
+    room -= shown.length + (isNamed ? 1 : 0) + (repository.unknown === undefined ? 0 : 1)
+  }
+  const shownFiles = drawn.flatMap(({ shown }) => shown)
+  // A file git no longer lists (committed, or put back) keeps the last figures it had, dim.
+  const rightOf = v.width >= MIN_COLUMNS_FOR_FILE_BAR ? barredFigures(shownFiles) : (f: FileRow) => figures(f.added, f.removed, !f.isInDiff)
+  const rows: Row[] = []
+  for (const { repository: { root, unknown, branch }, shown } of drawn) {
+    if (isNamed) {
+      // With one repository listed its branch is in the header; beside a name, only where the name stays whole.
+      const name = printable(projectOf(root))
+      const text = branch === undefined || repositories.length === 1 ? '' : branchText(branch)
+      const right = text !== '' && cells(name) + 1 + cells(text) <= inner ? [dim(text)] : []
+      rows.push({ line: [dim(cutStart(name, inner))], right })
+    }
     for (const f of shown) {
-      // A file git no longer lists (committed, or put back) keeps the last figures it had, dim.
-      const right = figures(f.added, f.removed, !f.isInDiff)
+      const right = rightOf(f)
       const path = cutStart(f.path, inner - 2 - lineCells(right) - (right.length > 0 ? 1 : 0))
       rows.push({ key: `file/${root}/${f.path}`, diffOf: { root, file: f }, line: f.isInDiff ? [seg(f.letter, { color: LETTER_COLOR[f.letter] }), seg(` ${path}`)] : [dim(`${f.letter} ${path}`)], right })
     }
     if (unknown !== undefined) rows.push({ line: [dim(`not read: ${unknown}`)] })
-    room -= shown.length + (isNamed ? 1 : 0) + (unknown === undefined ? 0 : 1)
-    shownCount += shown.length
   }
+  const shownCount = shownFiles.length
   const all = repositories.flatMap(repository => repository.rows)
   if (shownCount < all.length) rows.push({ line: [dim(`… ${all.length - shownCount} more`)] })
   const total = figures(all.reduce((n, f) => n + f.added, 0), all.reduce((n, f) => n + f.removed, 0))
   const head: Line = all.length === 0 ? [] : [
     seg(`${all.length} ${all.length === 1 ? 'file' : 'files'}`), ...(total.length > 0 ? [dim(' · '), ...total] : []),
   ]
-  return { title: 'Files', topRight: head, ruleRight: head, rows }
+  // Where the branch does not fit the header goes without it, never without its figures.
+  const branch = repositories.length === 1 ? repositories[0]!.branch : undefined
+  const headOf = (isFramed: boolean): Line => {
+    if (branch === undefined || head.length === 0) return head
+    const withBranch = [seg(branchText(branch)), dim(' · '), ...head]
+    return fitsTitle('Files', withBranch, v.width, isFramed) ? withBranch : head
+  }
+  return { title: 'Files', topRight: headOf(true), ruleRight: headOf(false), rows }
 }
 
 // This session's part in the store, for an interactive session only: undefined for a -p run or an SDK script, and
@@ -2060,17 +2262,17 @@ async function findRepository($: EngineInterface, folder: string): Promise<strin
  * git's list for one repository, or why there is none. Programs a repository's settings name are left out (a file
  * monitor, an external diff, a text conversion), but a clean filter runs as it does for any `git status`.
  */
-async function listChanged($: EngineInterface, root: string): Promise<{ files: ChangedFile[] } | { unknown: string }> {
+async function listChanged($: EngineInterface, root: string): Promise<{ files: ChangedFile[]; branch?: Branch } | { unknown: string }> {
   // A worktree taken away has nothing changed: its rows stay, dim.
   if (!(await $.fs.exists(root))) return { files: [] }
   const [status, numstat] = await Promise.all([
-    $.process.run([...READING_GIT, 'status', '--porcelain=v2', '-z', '--untracked-files=all', '--ignore-submodules=dirty'], { cwd: root, timeoutMs: GIT_TIMEOUT_MS }),
+    $.process.run([...READING_GIT, 'status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all', '--ignore-submodules=dirty'], { cwd: root, timeoutMs: GIT_TIMEOUT_MS }),
     $.process.run([...READING_GIT, 'diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', '--numstat', '-z', '-M', 'HEAD'], { cwd: root, timeoutMs: GIT_TIMEOUT_MS }),
   ])
   if (status.exitCode !== 0) return { unknown: printable(status.stderr.split('\n')[0] || 'git gave no reason') }
   // With no commit yet there is no HEAD to count lines against: the files are listed without.
   const files = changedFilesOf(status.stdout, numstat.exitCode === 0 ? numstat.stdout : '')
-  return status.isStdoutTruncated || files.length > MAX_CHANGED_FILES ? { unknown: `more than ${MAX_CHANGED_FILES} changed files` } : { files }
+  return status.isStdoutTruncated || files.length > MAX_CHANGED_FILES ? { unknown: `more than ${MAX_CHANGED_FILES} changed files` } : { files, branch: branchOf(status.stdout) }
 }
 
 // The engine draws no more than 100,000 characters in one drawing.
@@ -2142,7 +2344,7 @@ async function readRepository($: EngineInterface, root: string): Promise<void> {
         baseline = signaturesOf(isSameConversation ? changedNow.filter((_, i) => times[i]! < since) : changedNow)
         filesBaselines.set(root, baseline)
       }
-      changed = { root, isStart: found.isStart, rows: trackFiles(found.rows, baseline, changedNow, now) }
+      changed = { root, isStart: found.isStart, rows: trackFiles(found.rows, baseline, changedNow, now), ...(listed.branch === undefined ? {} : { branch: listed.branch }) }
     }
     return { ...a, files: a.files.includes(found) ? a.files.map(repository => (repository === found ? changed : repository)) : [...a.files, changed] }
   })
@@ -2253,10 +2455,14 @@ export const register: Register = (on, options) => {
         if (ticks % AGENT_REFRESH_TICKS === 0) void quiet(refreshAgents($))
         return
       }
-      if (cacheExpiresAt === undefined || ticks % IDLE_REDRAW_TICKS !== 0) return
+      const isCacheDue = cacheExpiresAt !== undefined && ticks % IDLE_REDRAW_TICKS === 0
+      const isLimitsDue = limitsLastResetAt !== undefined && ticks % LIMITS_REDRAW_TICKS === 0
+      if (!isCacheDue && !isLimitsDue) return
       void quiet((async () => {
-        // One last redraw after expiry shows the cache cold, then the idle timer rests.
-        if ((await $.clock.now()) > cacheExpiresAt!) cacheExpiresAt = undefined
+        // One last redraw after expiry shows the cache cold, or a window's reset passed; then the idle timer rests.
+        const now = await $.clock.now()
+        if (isCacheDue && cacheExpiresAt !== undefined && now > cacheExpiresAt) cacheExpiresAt = undefined
+        if (isLimitsDue) limitsLastResetAt = undefined
         await update($, tick, n => n + 1)
       })())
     })
@@ -2277,7 +2483,7 @@ export const register: Register = (on, options) => {
         const turn = a.turn + 1
         const started: TurnRow = {
           turn, title: turnTitle(e.text), startedAt: now, startCostUsd: a.sessionCostUsd,
-          tokensIn: 0, tokensOut: 0, modelMs: 0, thinkMs: 0, writeMs: 0, toolsMs: 0, youMs: 0, requests: 0, calls: 0, agents: 0,
+          tokensIn: 0, tokensOut: 0, cacheReadTokens: 0, modelMs: 0, thinkMs: 0, writeMs: 0, toolsMs: 0, youMs: 0, requests: 0, calls: 0, agents: 0,
           // Hooks heard before the turn began (UserPromptSubmit) are its own.
           hooksMs: a.hooks.filter(hook => hook.turn === turn).reduce((ms, hook) => ms + hook.ms, 0),
         }
@@ -2663,13 +2869,17 @@ export const register: Register = (on, options) => {
       .filter(c => !stalls.some(stall => stall.agentId === c.agentId && stall.summary === c.summary))
 
     // The roomiest layout that leaves the Tools frame three rows: a full pane steps down, to title rules at last.
+    // Limits goes first: a roomy pane is tried without it before the layout steps down.
+    const isRoomyPossible = canFrame && height >= ROOMY_ROWS
     const layouts = [
-      ...(canFrame && height >= ROOMY_ROWS ? [{ isFramed: true, isRoomy: true }] : []),
-      ...(canFrame ? [{ isFramed: true, isRoomy: false }] : []),
-      { isFramed: false, isRoomy: false },
+      ...(isRoomyPossible && options.footer !== true ? [{ isFramed: true, isRoomy: true, isLimitsAlways: true }] : []),
+      ...(isRoomyPossible ? [{ isFramed: true, isRoomy: true, isLimitsAlways: false }] : []),
+      ...(canFrame ? [{ isFramed: true, isRoomy: false, isLimitsAlways: false }] : []),
+      { isFramed: false, isRoomy: false, isLimitsAlways: false },
     ]
     let isFramed = false
     let sections: Section[] = []
+    let windowsDrawn: LimitWindow[] = []
     for (const layout of layouts) {
       const v: View = { a, now, width, ...layout, who, agentById, stalls, churn, open, chatRefusal: refusal, isFooterOn: options.footer === true, limits: notifySettings.limits, sessions, ownSessionId: own?.sessionId }
       isFramed = layout.isFramed
@@ -2677,7 +2887,7 @@ export const register: Register = (on, options) => {
       const present = (list: (Section | undefined)[]) => list.filter((section): section is Section => section !== undefined)
       const rowsOf = (list: Section[], openKey: string) => list.reduce((n, section) => n + sectionRows(section, isFramed, openKey), 0)
       const sectionsOf = (view: View, itemRoom?: number) => present([
-        nowSection(view), sessionsSection(view, itemRoom), contextSection(view), permissionsSection(view, isStuckOrWaiting, itemRoom),
+        nowSection(view), sessionsSection(view, itemRoom), limitsSection(view), contextSection(view), permissionsSection(view, isStuckOrWaiting, itemRoom),
       ])
       // The layout is chosen with every row closed, a folder of Sessions and a Permissions group too: a row opened
       // must not change the layout under the press and take the row away with it.
@@ -2690,8 +2900,11 @@ export const register: Register = (on, options) => {
       // What an open group lists takes the room Turns can spare.
       const above = sectionsOf(v, Math.max(1, spare - 3))
       sections = [...above, turnsSection(v, room - rowsOf([...above, ...files], open)), ...files]
+      windowsDrawn = limitsShown(v)
       if (fits) break
     }
+    const resets = windowsDrawn.flatMap(w => (w.resetsInMs !== undefined && w.resetsInMs > 0 ? [now + w.resetsInMs] : []))
+    limitsLastResetAt = resets.length === 0 ? undefined : Math.max(...resets)
 
     const lineElement = (line: Line, key: number) => (
       <Text key={`line${key}`}>{line.map((s, i) => <Text key={`seg${i}`} color={s.color} dimColor={s.dim} bold={s.bold} inverse={s.inverse}>{s.text}</Text>)}</Text>

@@ -16,7 +16,6 @@ From the owner's notes of 2026-12-09; the code has changed since (0.5, 0.6), so 
 - The 50-key notified list could send a notification again once a key falls out.
 - Duplicate helpers: `tokensIn` / `promptOf`, two `nameOf`.
 - Two comments sit above the wrong code.
-- `1 turns` (no singular).
 - A refusal with no rule is labelled `auto`.
 - On a plan, `earlier` undercounts after 40+ subagents.
 - The README footer lines come from a throwaway test, not a kept one.
@@ -38,6 +37,10 @@ From the owner's notes of 2026-12-09; the code has changed since (0.5, 0.6), so 
 
 - Agent row (0.8): `limits` with an API key; `compactAt` with auto-compaction off.
 
+- Limits and bars (2026-12-16): a window `reached`; the footer on with no window filling early (Limits gone, the
+  windows in the footer alone); the short words in a pane wide enough for the long ones; Limits giving way in a full
+  roomy pane; a branch behind its upstream, detached, or with none; the colors of Files' bar.
+
 ## Not in Anthropic's plugin directory
 
 What the directory's validation refuses (2026-12-14), once what the code could change was changed:
@@ -48,6 +51,18 @@ What the directory's validation refuses (2026-12-14), once what the code could c
   since.
 - The `tool.check` hook reads the verdict before it returns it, unchanged; the check wants `return next(e)`, unread.
   Permissions says who decided each call from that verdict, and no other event carries the rule, hook or setting.
+
+## Accepted limits (limits and bars, 2026-12-16)
+
+- A burst after an idle stretch reads as `resets first` until the window's average catches up.
+- A session's limit figures are as old as its last response; another session may have used more since.
+- A window's start is taken as its reset less 5 h or 7 days: the engine gives no start.
+- The branch is as of the last read: a push or a commit made outside the session shows at the next one.
+- `--branch` makes git count the commits ahead and behind, which a plain porcelain status does not: in a very large,
+  far-diverged repository the read is slower and may meet its 5 s timeout. From reading git's behaviour, not measured.
+- A station's last calls are in the order they began: two of one station run side by side show in that order.
+- A window of another kind than 5 h or 7 days has no row in Limits; the engine names no other on a plan.
+- Under 36 columns a Limits row's words may be cut with an ellipsis: the short words fit from 36 up.
 
 ## Accepted limits (0.8, agent row)
 

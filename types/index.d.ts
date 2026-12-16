@@ -235,6 +235,8 @@ export type TurnRow = {
   /** Over every request that began in the turn, any agent's: input + cache read + cache write, and output. */
   tokensIn: number
   tokensOut: number
+  /** The part of `tokensIn` read from cache. */
+  cacheReadTokens: number
   /** Where the main thread's time went: its requests, its tools running, waiting on your answer, hooks. */
   modelMs: number
   /** The parts of modelMs spent thinking, and writing text or tool calls. */
@@ -269,6 +271,15 @@ export type FileRow = {
   isInDiff: boolean
 }
 
+/** A repository's branch, as `git status --branch` says it. */
+export type Branch = {
+  /** Through `printable`; `(detached)` as git says it. */
+  name: string
+  /** Commits ahead of its upstream and behind it; both absent with no upstream. */
+  ahead?: number
+  behind?: number
+}
+
 /** A repository the session worked in, and the files changed there since the conversation began. */
 export type RepositoryFiles = {
   /** The working copy's own folder: a linked worktree is a repository of its own here. */
@@ -279,6 +290,8 @@ export type RepositoryFiles = {
   rows: FileRow[]
   /** Why git's list was not read last; absent when it was. */
   unknown?: string
+  /** As the last read found it. */
+  branch?: Branch
 }
 
 /** How the session is paid for, read from its limit windows: see `billingOf`. */

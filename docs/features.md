@@ -11,7 +11,8 @@ Specs: [0.2](loopscope-0.2-design.md) · [0.4](superpowers/specs/2026-12-09-loop
 [0.8, Sessions by folder](superpowers/specs/2026-12-13-loopscope-sessions-by-folder-design.md) ·
 [0.8, agent row](superpowers/specs/2026-12-12-loopscope-agent-row-design.md) ·
 [0.9, Files by git](superpowers/specs/2026-12-14-loopscope-files-by-git-design.md) ·
-[0.9, boxes and curve](superpowers/specs/2026-12-14-loopscope-boxes-and-curve-design.md). 0.6 has no spec: its decisions come from the owner's
+[0.9, boxes and curve](superpowers/specs/2026-12-14-loopscope-boxes-and-curve-design.md) ·
+[limits and bars](superpowers/specs/2026-12-16-loopscope-limits-and-bars-design.md). 0.6 has no spec: its decisions come from the owner's
 review of a mockup (2026-12-10) and are recorded here.
 
 ## Whole product
@@ -26,6 +27,8 @@ review of a mockup (2026-12-10) and are recorded here.
   (0.7), which keeps nothing once the sessions are gone.
 - A box closes with a full line, or with what it has to say and no line after it (`╰─ you answered in 24s`).
   (2026-12-15) ~~Only the last box has the full line (2026-12-14)~~: built, then put back.
+- Bars are drawn with the line, `━` filled and `╌` empty, as the footer's gauges; blocks (`█` `░`) offered and not
+  taken. (2026-12-16)
 - Units follow billing: plan in tokens and windows, dollars only as `≈$ … not billed` in details; API key `~$`. (0.4)
 - One home per fact; other surfaces alert or point. (0.4) Yielded for Permissions listing every call. (0.7)
 - Engines `>=2.1.346`, the version of 0.8's checks; Files by git was checked on 2.1.347. (0.8, the builder's call, for
@@ -45,6 +48,9 @@ hooks), anomalies indented under their station.
 - By station, replacing the per-agent live rows and the one-row `stations` in Context. (0.6) ~~A wait on you is said
   on the asking agent's own row (0.4)~~: now Now's `you` row. (0.6)
 - Every station only in a roomy pane; rows not pressable; hooks row has no time. (0.6)
+- The last five calls of each station, `model` its last requests' output speed, and the effort beside the model's
+  name. (2026-12-16) Where the `model` row would be cut, the effort goes first, then the name; the fastest request is
+  `█`. (2026-12-16, the coordinator's answers)
 
 ## Sessions (0.7)
 
@@ -62,6 +68,17 @@ The interactive sessions on this machine by folder, their state, the ones waitin
 - The row also carries the context's fill and the limit windows, for a reader with no pane (an agent coordinating
   sessions reads the store's file); not drawn. ([agent row](superpowers/specs/2026-12-12-loopscope-agent-row-design.md), 0.8)
 
+## Limits
+
+On a plan, each window's use, the time gone by in it, and whether it fills before it resets.
+- A box of its own; the average so far for both windows, not the last minutes' pace. (2026-12-16)
+- After Sessions, before Context. Footer off, a roomy pane: always, and the first thing to go when it does not fit,
+  the same roomy pane tried without it before the layout steps down; a tighter pane, or the footer on: only while a
+  window fills early or is reached. (2026-12-16, the coordinator's answer)
+- One home per fact: while it is drawn Turns' header counts the turns (`1 turn`), else it has the windows. (2026-12-16)
+- Short words for every row when any long one does not fit; an idle pane redrawn once a minute while a reset is to
+  come, once after the last. (2026-12-16, the coordinator's answers)
+
 ## Context
 
 Fill over time, `fixed` sources, results that grew the prompt, compactions and the forecast.
@@ -72,6 +89,7 @@ Fill over time, `fixed` sources, results that grew the prompt, compactions and t
   (2026-12-15)
   ~~A bar on the box's bottom line (0.4), the sources in a row of their own.~~
 - Compaction forecast counted in requests, from 50 requests away. (0.3)
+- Where compaction comes, marked on the curve: `⇣167k` for the row's label, `╌` to its end. (2026-12-16)
 
 ## Files (0.8)
 
@@ -91,6 +109,7 @@ path, the lines added and removed.
 - Figures are git's net ones against HEAD. (0.8)
 - Interactive sessions only; read at the start, after a batch of calls and at a turn's end, never awaited. (0.8)
 - Not built: who changed a file, files in no repository. (0.8)
+- A bar per file from 56 columns, and the branch in the header, from the `git status` already run. (2026-12-16)
 
 ## Permissions
 
@@ -104,7 +123,10 @@ path, the lines added and removed.
 ## Turns
 
 Each main-thread turn, newest first, with its spend, its time split and its requests, calls, agents and hooks.
-- Model time split into think and write. (0.5, option a)
+- The time as a bar filling the row, its parts named beneath: wait, think, write, tools, you, hooks (from 5%), in
+  place of its two lines of text. (2026-12-16) ~~Model, tools, you and hooks on one line, think and write on another
+  (0.5, option a).~~
+- The `requests` row says the share of the turn's prompts read from cache. (2026-12-16)
 - 30 turns kept; `earlier` carries what is not listed so the column adds up. (0.4)
 
 ## Agent rows

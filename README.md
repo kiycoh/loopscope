@@ -43,12 +43,13 @@ The pane opens by itself when a session starts, if the terminal is wide enough. 
 The pane has these sections, from top to bottom. A section with nothing to show is left out. Where a row has details, click it or press Enter on it to open them.
 
 - **State line:** what the session is doing right now. `THINKING`, `WRITING` and `CALLING ×2` (two tool calls running) say what Claude is at. `WAITING ON YOU` means a permission, a question or a dialog needs your answer, and `STUCK ×3` that the same call or the same error came three times in a row. The rest are `WAITING` (for the model), `AGENTS ×2` (the turn is over, two subagents still work) and `IDLE`. The right side shows the last turn and how long it took.
-- **Now:** one row for each kind of work (`model`, `files`, `shell`, `browser`, `web`, `mcp`, `agents`, `skills`, `other`, `hooks`) with the call running or the last one, and a `you` row while a permission waits on your answer. Problems appear under the row they belong to: a stuck loop, a subagent over the limit you set in [Options](#options), a slow or failed request, a slow hook, a file read again for nothing.
+- **Now:** one row for each kind of work (`model`, `files`, `shell`, `browser`, `web`, `mcp`, `agents`, `skills`, `other`, `hooks`) with the call running or the last one, and a `you` row while a permission waits on your answer. From 50 columns a row also marks its last five calls (`▪` fine, `✗` failed, `⊘` refused), and the `model` row its last requests' output speed and, beside the model's name, its effort. Problems appear under the row they belong to: a stuck loop, a subagent over the limit you set in [Options](#options), a slow or failed request, a slow hook, a file read again for nothing.
 - **Sessions:** your Claude Code sessions on this machine, this one included, once there is more than one. They are grouped by folder, the ones waiting on you first. Open a folder to see each session by the name you gave it.
-- **Context:** a curve of how full the context has been since the session began, each drop a compaction, then the tool results that added the most and the past compactions. Click the curve to see what every request carries before the conversation itself.
+- **Limits:** on a subscription, how much of each limit window (5 hours, 7 days) is used, how much of its time has gone by (`┃`), and whether it fills before it resets, at its average so far. It is always there in a tall pane with the footer off; otherwise only while a window would fill early or is full. When it is not drawn, the windows are in the footer, or in the Turns header with the footer off.
+- **Context:** a curve of how full the context has been since the session began, each drop a compaction and `⇣` on the row where the next one comes, then the tool results that added the most and the past compactions. Click the curve to see what every request carries before the conversation itself.
 - **Permissions:** every call, grouped by outcome (success, failed, refused, waiting), with who decided it and why: `your rule`, `auto`, `hook`, `you` or `host` (the program Claude Code runs in). Once you have approved three calls that a single allow rule would cover, it shows you the rule; adding it is up to you.
-- **Turns:** how long each turn took and what it spent, in tokens on a subscription and in estimated dollars with an API key. Open a turn to see where its time went (model, tools, you, hooks) and every request, call, agent and hook in it.
-- **Files:** the files changed since the session began, in every repository or worktree the session worked in, each with git's status letter and its lines added and removed. Click a file to see its diff. git cannot say who changed a file, so your own edits are listed too.
+- **Turns:** how long each turn took and what it spent, in tokens on a subscription and in estimated dollars with an API key. Open a turn to see where its time went, as a bar (the wait for the model, thinking, writing, tools, you, hooks), how much of its prompts came from cache, and every request, call, agent and hook in it.
+- **Files:** the files changed since the session began, in every repository or worktree the session worked in, each with git's status letter and its lines added and removed, with a bar of them from 56 columns. The header has the branch, with how far it is ahead of its upstream (`↑2`) or behind it (`↓1`). Click a file to see its diff. git cannot say who changed a file, so your own edits are listed too.
 
 Outside the pane:
 
@@ -62,9 +63,9 @@ Outside the pane:
 ```text
   STUCK ×3                                    turn 3 · 3.9s
 ╭─ Now ────────────────────────────────────────── 6 calls ──
-  · model   opus-5-5  900 out                     4   1.5s
-  · files   Read auth/session.ts                  1   0.8s
-  ✗ shell   Bash npm test -- auth                 5   0.8s
+  · model   opus-5-5  900 out              ████   4   1.5s
+  · files   Read auth/session.ts              ▪   1   0.8s
+  ✗ shell   Bash npm test -- auth         ⊘⊘✗✗✗   5   0.8s
    ▲ stuck  main  Bash npm test -- auth          ×3  2.4s
 ╰───────────────────────────────────────────────────────────
 ╭─ Context ─────────────────────────── 124k of 200k · 62% ──
@@ -88,7 +89,7 @@ Outside the pane:
 ╰───────────────────────────────────────────────────────────
 ```
 
-In Now, the number on a row counts that kind of work over the session: five shell commands here, the last three the same failing test.
+In Now, the number on a row counts that kind of work over the session: five shell commands here, two refused and then three times the same failing test, as the marks before the number show.
 
 </details>
 
