@@ -3433,13 +3433,13 @@ test('with more than one repository a name row has its branch only where the nam
 
 test('a window about to fill says under a minute with no tilde', async ($, on) => {
   mock.clock(on, { now: NOW_LIMITS })
-  // 4 h gone at 99.9%: full in about 14 s
+  // 4 h gone at 99.9%: full in about 14 s, and not full yet: 99%
   seed(on as never, { ...storedActivity([]), billing: 'plan', rateLimits: [{ kind: 'five_hour', percentUsed: 99.9, resetsAt: NOW_LIMITS + HOUR }] })
   const wide = await $.ui.mount(pane(WIDTH, 40))
-  expect(await lineWith(wide, /^ {2}5h /)).toMatch(/ 100% {2}full in <1m +resets 1h0m {2}$/)
+  expect(await lineWith(wide, /^ {2}5h /)).toMatch(/ 99% {2}full in <1m +resets 1h0m {2}$/)
   await wide.unmount()
   const narrow = await $.ui.mount(pane(36, 40))
-  expect(await lineWith(narrow, /^ {2}5h /, 36)).toMatch(/ 100% {2}<1m +1h0m {2}$/)
+  expect(await lineWith(narrow, /^ {2}5h /, 36)).toMatch(/ 99% {2}<1m +1h0m {2}$/)
   await narrow.unmount()
 })
 
@@ -3981,4 +3981,265 @@ test('pure: an ISO timestamp is masked whole, so the hour makes no new kind', ()
   expect(errorKindOf('2026-12-16T10:02:44Z ERROR db timeout after 30s')).toBe(kind)
   expect(errorKindOf('2026-12-16T10:02:44 ERROR db timeout after 30s')).toBe(kind)
   expect(errorKindOf('2026-12-16T10:02:44+01:00 ERROR db timeout after 30s')).toBe(kind)
+})
+
+// ── review of specs 1 and 2 ─────────────────────────────────────────────────
+
+test('a 7d window in its last day keeps its words whole at 36 columns: both bars give up the cells', async ($, on) => {
+  mock.clock(on, { now: NOW_LIMITS })
+  seed(on as never, { ...storedActivity([], [turnSeed(1)]), billing: 'plan', rateLimits: [
+    { kind: 'five_hour', percentUsed: 70, resetsAt: NOW_LIMITS + 2 * HOUR },
+    { kind: 'seven_day', percentUsed: 90, resetsAt: NOW_LIMITS + 21 * HOUR + 36 * MINUTE },
+  ] })
+  const ui = await $.ui.mount(pane(36, 40))
+  const rows = [await lineWith(ui, /^ {2}5h /, 36), await lineWith(ui, /^ {2}7d /, 36)]
+  expect(rows).toEqual([
+    expect.stringMatching(/^ {2}5h [━╌┃]{8} {2}70% {2}~1h17m +2h0m {2}$/),
+    expect.stringMatching(/^ {2}7d [━╌┃]{8} {2}90% {2}~16h15m 21h36m {2}$/),
+  ])
+  await ui.unmount()
+})
+
+test('at 32 columns, framed, the widest short row fits with bars of 4; at 31 it does not', async ($, on) => {
+  mock.clock(on, { now: NOW_LIMITS })
+  // full in ~17h49m, resets in 23h50m: the longest short words a row can have
+  seed(on as never, { ...storedActivity([], [turnSeed(1)]), billing: 'plan', rateLimits: [
+    { kind: 'five_hour', percentUsed: 70, resetsAt: NOW_LIMITS + 2 * HOUR },
+    { kind: 'seven_day', percentUsed: 89, resetsAt: NOW_LIMITS + 23 * HOUR + 50 * MINUTE },
+  ] })
+  const fits = await $.ui.mount(pane(32, 40))
+  expect([await lineWith(fits, /^ {2}5h /, 32), await lineWith(fits, /^ {2}7d /, 32)]).toEqual([
+    expect.stringMatching(/^ {2}5h [━╌┃]{4} {2}70% {2}~1h17m +2h0m {2}$/),
+    expect.stringMatching(/^ {2}7d [━╌┃]{4} {2}89% {2}~17h49m 23h50m {2}$/),
+  ])
+  await fits.unmount()
+  const cut = await $.ui.mount(pane(31, 40))
+  expect(await lineWith(cut, /^ {2}7d /, 31)).toMatch(/…/)
+  await cut.unmount()
+})
+
+test('a pressed slowest call stays under the press when slower calls end', async ($, on) => {
+  const clock = mock.clock(on, { now: at(9, 0) })
+  quietTools(on as never)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  const events = $ as unknown as ToolEvents
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  const run = async (id: string, ms: number) => {
+    await events.tool.check({ tool: 'Bash', input: { command: id }, tool_use_id: id } as never)
+    await clock.advance(ms)
+    await events.classic.PostToolUse({ tool_name: 'Bash', tool_input: { command: id }, tool_use_id: id, duration_ms: ms, tool_response: '' } as never)
+  }
+  await run('three', 3000); await run('two', 2000); await run('one', 1000)
+  const ui = await $.ui.mount(pane(WIDTH, 40))
+  await ui.press({ key: 'station/shell' })
+  await ui.press({ key: 'station/shell/one' })
+  expect(await lineWith(ui, /├ input/)).toMatch(/Bash one/)
+  for (const id of ['d', 'e', 'f']) await run(id, 10_000)
+  const lines = await linesOf(ui)
+  const slowest = lines.filter(line => /^ +[\d.]+s {2}✓ Bash /.test(line)).map(line => line.trim().split(/ +/).slice(0, 3).join(' '))
+  expect(slowest).toEqual(['10s ✓ Bash', '10s ✓ Bash', '1.0s ✓ Bash'])
+  expect(await lineWith(ui, /├ input/)).toMatch(/Bash one/)
+  await ui.press({ key: 'station/shell/one' })
+  await ui.press({ key: 'station/shell' })
+  await ui.unmount()
+})
+
+test('a window not yet full never reads 100%: in Limits and in Turns\' header', async ($, on) => {
+  mock.clock(on, { now: NOW_LIMITS })
+  const stored = { ...storedActivity([], [turnSeed(1)]), billing: 'plan' }
+  let rateLimits: unknown[] = [{ kind: 'five_hour', percentUsed: 99.6, resetsAt: NOW_LIMITS + 2 * HOUR }]
+  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-16', value: { ...stored, rateLimits } }, version: 1 } } : next(e)))
+  const roomy = await $.ui.mount(pane(WIDTH, 40))
+  expect(await lineWith(roomy, /^ {2}5h /)).toMatch(/ 99% {2}full in <1m /)
+  await roomy.unmount()
+  // no reset known: not drawn in a tighter pane, so the header has the window
+  rateLimits = [{ kind: 'five_hour', percentUsed: 99.6 }]
+  const tight = await $.ui.mount(pane(WIDTH, 24))
+  expect(await lineWith(tight, /Turns/)).toMatch(/5h 99%/)
+  await tight.unmount()
+})
+
+test('a window not yet full never reads 100% in the footer', { options: { footer: true } }, async ($, on) => {
+  mock.clock(on, { now: NOW_LIMITS })
+  on('session.measure', () => ({ changed: ['rateLimits'] }))
+  await $.session.measure({ changed: ['rateLimits'], context: { window: 200_000, tokens: 124_000, percent: 62 }, rateLimits: [{ kind: 'five_hour', percentUsed: 99.6, resetsAt: '2026-12-08T12:00:00Z' }] } as never)
+  const footer = await $.ui.mount({
+    plugin: 'loopscope', component: 'StatusLine', requestId: 'status', surface: 'terminal',
+    props: { text: null, isManaged: false, isWorking: false, maxRows: 5, columns: 234 },
+  } as never)
+  const texts = (await footer.findAll({ type: 'Text' })).map(found => found.text ?? '')
+  expect(texts.filter(text => /^5h .+ used/.test(text))).toEqual([expect.stringMatching(/ 99% used/)])
+  await footer.unmount()
+})
+
+// The pane's height as drawn, from its outer Box down: a Text is a line, a Box its margin and what it stacks.
+type DrawnElement = { type: string; props: Record<string, unknown>; children: (string | DrawnElement)[] }
+const linesBelow = (element: string | DrawnElement): number => typeof element === 'string' ? 0
+  : element.type === 'Text' ? 1
+  : Number(element.props.marginTop ?? 0) + element.children.reduce((n, child) => n + linesBelow(child), 0)
+const heightOf = async (ui: { findAll: (query: { type: string }) => Promise<unknown[]> }) =>
+  linesBelow((await ui.findAll({ type: 'Box' }))[0] as DrawnElement)
+const FAILED_KIND = 'AssertionError: # != #'
+// Limits filling (or not), Context, Permissions with failures of four kinds, two shell runs, one turn, three files:
+// footer off. No call at work: an open station stays listed in a tight pane as it is open.
+const fullState = (percentUsed: number) => {
+  const failed = (i: number) => ({ ...endedCall(10 + i, i < 3 ? 'Bash' : 'Edit', `x ${i}`, 'err'), errorKind: i < 3 ? FAILED_KIND : `kind ${i}`, error: 'x' })
+  return {
+    ...contextOf(Array.from({ length: 30 }, (_, i) => 60_000 + i * 8_000), { compactAt: 334_000 }),
+    billing: 'plan',
+    rateLimits: [{ kind: 'five_hour', percentUsed, resetsAt: NOW_LIMITS + 113 * MINUTE }, { kind: 'seven_day', percentUsed: 34, resetsAt: NOW_LIMITS + 50 * HOUR }],
+    tools: [
+      ...['ok', 'err', 'deny', 'ok', 'ok'].map((status, i) => endedCall(i, 'Bash', 'npm test', status)), ...[0, 1, 2, 3, 4, 5].map(failed),
+      shellCall('build', 'npm run build', 'ok', NOW_LIMITS - 20 * MINUTE, 108_000), shellCall('test', 'npm test', 'ok', NOW_LIMITS - 10 * MINUTE, 52_000),
+    ],
+    stations: { shell: { calls: 11, failed: 4, ranMs: 169_000 }, files: { calls: 3, failed: 3, ranMs: 0 } },
+    outcomes: { ok: 5, err: 7, deny: 1 },
+    steps: [40, 60, 20, 80].map((rate, i) => timedStep(i + 1, rate * 10)), reqCounts: { main: 4 },
+    turn: 1, turns: [timedTurn(1, { wait: 74, think: 772, write: 212, tools: 701, you: 288, hooks: 120 }, { requests: 4, tokensIn: 10_000, cacheReadTokens: 9_100 })],
+    files: [{ ...repository([fileRow('hooks/register.tsx', 'M', 128, 14, 40), fileRow('hooks/limits.ts', 'A', 96, 0, 30), fileRow('docs/reference.md', 'M', 17, 31, 10)]), branch: { name: 'main', ahead: 1, behind: 0 } }],
+  }
+}
+const KIND_KEY = kindKey('Bash', FAILED_KIND)
+// Each press path, from the top; the row its last press leaves drawn; the first height checked. An open station is
+// listed closed too, so its row and Now's title rule are two more than this state's sections hold at 14 and 15 rows:
+// there nothing else gives way (known-issues).
+const PRESS_PATHS: [string[], RegExp, number][] = [
+  [[], /^ ?[▶ ] /, 14],
+  [['perm/err'], /✗ failed \(7\)/, 14],
+  [['perm/err', KIND_KEY], /✗ Bash {2}Assertion/, 14],
+  [['perm/err', KIND_KEY, `${KIND_KEY}/t10`], /Bash x 0/, 14],
+  [['station/shell'], /[·●✗⊘] shell /, 16],
+  [['station/shell', 'station/shell/build'], /1m48s {2}✓ Bash npm/, 16],
+  [['turn:1'], /1 {2}turn 1/, 14],
+]
+test('under title rules Limits goes where Turns would keep under three rows, and Turns\' header has the windows', async ($, on) => {
+  mock.clock(on, { now: NOW_LIMITS })
+  seed(on as never, fullState(78))
+  const fits = await $.ui.mount(pane(WIDTH, 18))
+  expect((await linesOf(fits)).some(line => /^─ Limits /.test(line))).toBe(true)
+  expect(await lineWith(fits, /^─ Turns /)).toMatch(/ 1 turn ─$/)
+  await fits.unmount()
+  const gone = await $.ui.mount(pane(WIDTH, 17))
+  expect((await linesOf(gone)).some(line => /Limits/.test(line))).toBe(false)
+  expect(await lineWith(gone, /^─ Turns /)).toMatch(/ 5h 78% · 7d 34% ─$/)
+  await gone.unmount()
+})
+
+// Every press path opened in a pane tall enough for each row, then the pane drawn at every height from 14 rows: never taller than its
+// height, the row pressed last still drawn.
+const sweepHeights = async ($: Body[0]) => {
+  const wrong: string[] = []
+  for (const [presses, pressed, fromRows] of PRESS_PATHS) {
+    const tall = await $.ui.mount(pane(WIDTH, 80))
+    for (const key of presses) await tall.press({ key })
+    await tall.unmount()
+    for (const columns of [36, 56, 60]) {
+      for (let rows = fromRows; rows <= 40; rows += 1) {
+        const ui = await $.ui.mount(pane(columns, rows))
+        const height = await heightOf(ui as never)
+        const lines = await linesOf(ui, columns)
+        if (height > rows) wrong.push(`${columns}x${rows} [${presses.join(' ')}]: ${height} lines`)
+        if (!lines.some(line => pressed.test(line))) wrong.push(`${columns}x${rows} [${presses.join(' ')}]: pressed row not drawn`)
+        await ui.unmount()
+      }
+    }
+    const closing = await $.ui.mount(pane(WIDTH, 80))
+    for (const key of [...presses].reverse()) await closing.press({ key })
+    await closing.unmount()
+  }
+  return wrong
+}
+
+test('the pane is never taller than its height from 14 to 40 rows (an open station from 16), Limits filling, with every press path', { timeoutMs: 240_000 }, async ($, on) => {
+  mock.clock(on, { now: NOW_LIMITS })
+  seed(on as never, fullState(78))
+  expect(await sweepHeights($)).toEqual([])
+})
+
+test('the pane is never taller than its height from 14 to 40 rows (an open station from 16), no window filling, with every press path', { timeoutMs: 240_000 }, async ($, on) => {
+  mock.clock(on, { now: NOW_LIMITS })
+  seed(on as never, fullState(30))
+  expect(await sweepHeights($)).toEqual([])
+})
+
+// ── colours ──────────────────────────────────────────────────────────────────
+
+type Run = { text: string; color?: string; isDim: boolean }
+const textOf = (element: string | DrawnElement): string => (typeof element === 'string' ? element : (element.children ?? []).map(textOf).join(''))
+// The colored runs of the first whole line matching `pattern`, the empty ones left out.
+const runsOf = async (ui: { findAll: (query: { type: string }) => Promise<unknown[]> }, pattern: RegExp): Promise<Run[]> => {
+  const line = ((await ui.findAll({ type: 'Text' })) as DrawnElement[]).find(found => (found.children ?? []).some(child => typeof child !== 'string') && pattern.test(textOf(found)))
+  if (line === undefined) throw new Error(`no line matches ${pattern}`)
+  return line.children.flatMap(child => (typeof child === 'string' ? [] : [{ text: textOf(child), color: child.props?.color as string | undefined, isDim: child.props?.dimColor === true }]))
+    .filter(run => run.text !== '')
+}
+// A Limits row's bar: the colors of its filled runs before `┃`, and after it.
+const barColors = (runs: Run[]) => {
+  const mark = runs.findIndex(run => run.text === '┃')
+  const filled = (list: Run[]) => list.filter(run => run.text.includes('━')).map(run => run.color ?? (run.isDim ? 'dim' : 'none'))
+  return mark === -1 ? { before: filled(runs), after: [] } : { before: filled(runs.slice(0, mark)), after: filled(runs.slice(mark + 1)) }
+}
+
+test("colors: Limits' bar by state, the color past its mark only while it fills", async ($, on) => {
+  mock.clock(on, { now: NOW_LIMITS })
+  let rateLimits: unknown[] = [
+    { kind: 'five_hour', percentUsed: 78, resetsAt: NOW_LIMITS + 113 * MINUTE },
+    { kind: 'seven_day', percentUsed: 34, resetsAt: NOW_LIMITS + 50 * HOUR },
+  ]
+  const stored = { ...storedActivity([], [turnSeed(1)]), billing: 'plan' }
+  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-16', value: { ...stored, rateLimits } }, version: 1 } } : next(e)))
+  const first = await $.ui.mount(pane(WIDTH, 40))
+  expect(barColors(await runsOf(first, /^ {2}5h /))).toEqual({ before: ['warning'], after: ['warning'] })
+  expect(barColors(await runsOf(first, /^ {2}7d /))).toEqual({ before: ['success'], after: [] })
+  await first.unmount()
+  rateLimits = [{ kind: 'five_hour', percentUsed: 100, resetsAt: NOW_LIMITS + HOUR }, { kind: 'seven_day', percentUsed: 34, resetsAt: NOW_LIMITS - MINUTE }]
+  const second = await $.ui.mount(pane(WIDTH, 40))
+  const reached = await runsOf(second, /^ {2}5h /)
+  expect(barColors(reached)).toEqual({ before: ['error'], after: [] })
+  expect(reached.find(run => run.text === 'reached')?.color).toBe('error')
+  expect(barColors(await runsOf(second, /^ {2}7d /))).toEqual({ before: ['dim'], after: [] })
+  await second.unmount()
+  // no reset known; a week an hour old, measuring
+  rateLimits = [{ kind: 'five_hour', percentUsed: 50 }, { kind: 'seven_day', percentUsed: 10, resetsAt: NOW_LIMITS + 7 * 24 * HOUR - HOUR }]
+  const third = await $.ui.mount(pane(WIDTH, 40))
+  expect(barColors(await runsOf(third, /^ {2}5h /))).toEqual({ before: ['success'], after: [] })
+  expect(barColors(await runsOf(third, /^ {2}7d /))).toEqual({ before: ['success'], after: [] })
+  await third.unmount()
+})
+
+test("colors: a turn's bar part by part", async ($, on) => {
+  mock.clock(on, { now: NOW_LIMITS })
+  seed(on as never, { ...storedActivity([], [timedTurn(1, { wait: 74, think: 772, write: 212, tools: 701, you: 288, hooks: 120 })]) })
+  const ui = await $.ui.mount(pane(WIDTH, 40))
+  await ui.press({ key: 'turn:1' })
+  const bar = (await runsOf(ui, /━{20}/)).filter(run => run.text.includes('━'))
+  expect(bar.map(run => run.color ?? (run.isDim ? 'dim' : 'none'))).toEqual(['dim', 'claude', 'success', 'suggestion', 'warning', 'merged'])
+  await ui.press({ key: 'turn:1' })
+  await ui.unmount()
+})
+
+test('colors: a station\'s strip, ▪ ok, ✗ failed, ⊘ refused', async ($, on) => {
+  mock.clock(on, { now: NOW_LIMITS })
+  seed(on as never, storedActivity(['ok', 'err', 'deny'].map((status, i) => endedCall(i, 'Bash', 'npm test', status))))
+  const ui = await $.ui.mount(pane(WIDTH, 40))
+  const strip = (await runsOf(ui, / shell /)).filter(run => /^[▪✗⊘]$/.test(run.text)).slice(-3)
+  expect(strip.map(run => [run.text, run.color])).toEqual([['▪', 'success'], ['✗', 'error'], ['⊘', 'error']])
+  await ui.unmount()
+})
+
+test("colors: Files' lines added and removed, figures and bar", async ($, on) => {
+  mock.clock(on, { now: NOW_LIMITS })
+  seed(on as never, { ...storedActivity([]), files: [repository([fileRow('hooks/register.tsx', 'M', 128, 14, 40)])] })
+  const ui = await $.ui.mount(pane(WIDTH, 40))
+  const runs = (await runsOf(ui, /register\.tsx/)).filter(run => /[+−━]/.test(run.text))
+  expect(runs.map(run => [run.text.trim().replace(/━+/, '━'), run.color])).toEqual([['+128', 'success'], ['−14', 'error'], ['━', 'success'], ['━', 'error']])
+  await ui.unmount()
+})
+
+test("colors: the curve's mark of the compaction", async ($, on) => {
+  mock.clock(on, { now: NOW_LIMITS })
+  seed(on as never, { ...storedActivity([]), ...contextOf(Array.from({ length: 30 }, (_, i) => 60_000 + i * 8_000), { compactAt: 334_000 }) })
+  const ui = await $.ui.mount(pane(WIDTH, 40))
+  expect((await runsOf(ui, /⇣334k ┤/)).find(run => run.text.includes('⇣'))?.color).toBe('suggestion')
+  await ui.unmount()
 })

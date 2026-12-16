@@ -50,7 +50,8 @@ hooks), anomalies indented under their station.
 - Every station only in a roomy pane; hooks row has no time. (0.6) ~~Rows not pressable (0.6).~~
 - A press on a station (files to other) opens it: the session's failures and run in all, the typical run of its calls
   kept (from three), the three slowest (from two), each opening as a call does; `you`, `model`, `hooks` do not open.
-  The open station stays listed in a tighter pane; its rows take what Turns can spare, the pressed call never cut.
+  The open station stays listed in a tighter pane; its rows take what Turns can spare, the pressed call never cut,
+  and kept in the third's place when slower calls end.
   (2026-12-16)
 - The last five calls of each station, `model` its last requests' output speed, and the effort beside the model's
   name. (2026-12-16) Where the `model` row would be cut, the effort goes first, then the name; the fastest request is
@@ -78,10 +79,13 @@ On a plan, each window's use, the time gone by in it, and whether it fills befor
 - A box of its own; the average so far for both windows, not the last minutes' pace. (2026-12-16)
 - After Sessions, before Context. Footer off, a roomy pane: always, and the first thing to go when it does not fit,
   the same roomy pane tried without it before the layout steps down; a tighter pane, or the footer on: only while a
-  window fills early or is reached. (2026-12-16, the coordinator's answer)
+  window fills early or is reached. (2026-12-16, the coordinator's answer) Under title rules it goes too where Turns
+  would keep fewer than three rows: the pane is not taller for it. (2026-12-16, the review)
 - One home per fact: while it is drawn Turns' header counts the turns (`1 turn`), else it has the windows. (2026-12-16)
 - Short words for every row when any long one does not fit; an idle pane redrawn once a minute while a reset is to
-  come, once after the last. (2026-12-16, the coordinator's answers)
+  come, once after the last. (2026-12-16, the coordinator's answers) Where the short ones do not fit either, both
+  bars give up cells, down to 4; a window not yet full never reads `100%`, here, in Turns' header or in the footer.
+  (2026-12-16, the review)
 
 ## Context
 
@@ -126,7 +130,9 @@ path, the lines added and removed.
 - The failed calls by kind of error: the tool and the error's line that says what went wrong, what changes from call
   to call masked; the most frequent first, with how many and when the last ended; a kind opens to its calls. An error
   on a call's input (an Edit whose text is not found), heard only in the batch's end, is a failure; before, the call
-  was not listed. An open group keeps the call pressed and marks its cut. (2026-12-16)
+  was not listed. An open group keeps the call pressed and marks its cut. (2026-12-16) An open group, an open
+  station and an open turn are never taller than their room: where a row or two is all of it, the mark goes first,
+  then the rows above the call; the call stays, its details cut. (2026-12-16, the review)
 
 ## Turns
 

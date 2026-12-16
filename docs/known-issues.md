@@ -68,6 +68,10 @@ What the directory's validation refuses (2026-12-14), once what the code could c
 - At 36 columns a kind under a long tool name (an MCP tool's) has no room left: its calls, opened, say it.
 - Sessions' open folder still cuts its rows unmarked when the pane is short; Permissions and an open station keep the
   row pressed and mark the cut.
+- A pane too short for its sections even closed draws taller than its height: Turns keeps a row and an open group its
+  first, and nothing else gives way. Measured in tests with Context, Permissions, Turns and Files drawn: a station
+  open (its row is listed closed too), 16 lines at 14 and 15 rows; a call at work in Now, 15 lines at 14 rows, the
+  same at 0.9.1 (measured on a copy of de42b01).
 - Calls side by side in one batch that fail on their input with the same text count as a repeat: three parallel Edits
   whose text is not found read as `▲ stuck`, as three parallel failing commands already do. The same would hold for
   calls the engine cancels with one tagged text (not seen live).
@@ -82,7 +86,10 @@ What the directory's validation refuses (2026-12-14), once what the code could c
   far-diverged repository the read is slower and may meet its 5 s timeout. From reading git's behaviour, not measured.
 - A station's last calls are in the order they began: two of one station run side by side show in that order.
 - A window of another kind than 5 h or 7 days has no row in Limits; the engine names no other on a plan.
-- Under 36 columns a Limits row's words may be cut with an ellipsis: the short words fit from 36 up.
+- Framed, under 32 columns, a Limits row's words may still be cut with an ellipsis. From 32 columns (unframed, from 30,
+  the narrowest pane) the bars give up cells, down to 4, so the short words fit.
+- Limits' header and a row can differ by a minute: each time is rounded down by itself (`full in ~48m`, `resets 2h7m`,
+  `fills 1h18m before its reset`).
 
 ## Accepted limits (0.8, agent row)
 

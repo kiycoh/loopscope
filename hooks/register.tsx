@@ -7,7 +7,7 @@ import type {
 } from '../types'
 import { branchOf, changedFilesOf, foldersWritten, hunksOf, MAX_CHANGED_FILES, printable, signaturesOf, trackFiles, type ChangedFile } from './files'
 import { errorKindOf, inputErrorOf } from './failures'
-import { limitBarCells, limitWindow, WINDOW_MS, type LimitWindow, type WindowState } from './limits'
+import { limitBarCells, limitWindow, wholePercent, WINDOW_MS, type LimitWindow, type WindowState } from './limits'
 import { byUrgency, isActive, isRow, keysToDelete, PEER_PREFIX, projectOf, stateKind, type PeerRow } from './sessions'
 
 const PANE = 'loopscope'
@@ -1055,8 +1055,11 @@ type View = {
   width: number
   isFramed: boolean
   isRoomy: boolean
-  /** Limits is drawn whatever its windows say: the roomiest layout, with the footer off. */
-  isLimitsAlways: boolean
+  /**
+   * When Limits is drawn: whatever its windows say (the roomiest layout, with the footer off), while a window fills
+   * early or is reached, or not at all (the last layout, where it does not fit).
+   */
+  limitsWhen: 'always' | 'filling' | 'never'
   who: (agentId?: string) => string
   agentById: Map<string, AgentRow>
   stalls: Stall[]
@@ -1447,6 +1450,13 @@ const MIN_RUNS_FOR_TYPICAL = 3
 const MIN_RUNS_FOR_SLOWEST = 2
 const SLOWEST_SHOWN = 3
 
+/** The slowest runs first; a pressed one not among them takes the place of the last, as an open group keeps its row. */
+function slowestShown<T extends { ms: number }>(runs: T[], isPressed: (run: T) => boolean): T[] {
+  const shown = [...runs].sort((x, y) => y.ms - x.ms).slice(0, SLOWEST_SHOWN)
+  const pressed = runs.find(isPressed)
+  return pressed === undefined || shown.includes(pressed) ? shown : [...shown.slice(0, SLOWEST_SHOWN - 1), pressed]
+}
+
 /** An open station: the session's failures and run in all, the typical run and the slowest calls of those kept. */
 function stationItems(v: View, station: string, key: string, itemRoom: number): Row[] {
   const totals = v.a.stations[station] ?? NO_STATION
@@ -1468,7 +1478,7 @@ function stationItems(v: View, station: string, key: string, itemRoom: number): 
   const summary = packedLines(parts, inner - cells(ITEM), ' · ').map((line): Row => ({ line: [seg(ITEM), ...line] }))
   const slowest: Row[] = runs.length < MIN_RUNS_FOR_SLOWEST ? [] : [
     { line: [dim(`${ITEM}slowest`)] },
-    ...[...runs].sort((x, y) => y.ms - x.ms).slice(0, SLOWEST_SHOWN).map(({ t, ms }): Row => ({
+    ...slowestShown(runs, run => isOnPath(`${key}/${run.t.id}`, v.open)).map(({ t, ms }): Row => ({
       key: `${key}/${t.id}`,
       line: [seg(`${ITEM}${secs(ms).padStart(6)}  `), seg(`${STATUS_ICON[t.status]} `, { color: statusColor(t.status) }), seg(callText(t))],
       right: [dim(clockTime(t.startedAt))],
@@ -1483,6 +1493,7 @@ function stationItems(v: View, station: string, key: string, itemRoom: number): 
 
 const LIMIT_BAR_CELLS = 20
 const LIMIT_BAR_CELLS_NARROW = 10
+const MIN_LIMIT_BAR_CELLS = 4
 // Narrower than this, a window's bar has 10 cells and its words are short.
 const MIN_COLUMNS_FOR_LONG_LIMITS = 56
 const LIMIT_COLOR: Record<WindowState, string | undefined> = {
@@ -1493,7 +1504,7 @@ const LIMIT_COLOR: Record<WindowState, string | undefined> = {
 function limitsShown(v: View): LimitWindow[] {
   if (v.a.billing !== 'plan') return []
   const windows = v.a.rateLimits.flatMap(limit => limitWindow(limit, v.now) ?? []).sort((x, y) => WINDOW_MS[x.kind] - WINDOW_MS[y.kind])
-  return v.isLimitsAlways || windows.some(w => w.state === 'fills' || w.state === 'reached') ? windows : []
+  return v.limitsWhen === 'always' || (v.limitsWhen === 'filling' && windows.some(w => w.state === 'fills' || w.state === 'reached')) ? windows : []
 }
 
 function limitWords(w: LimitWindow, isShort: boolean): Line {
@@ -1524,7 +1535,7 @@ function limitRow(w: LimitWindow, barCells: number, isShort: boolean): { line: L
   const words = limitWords(w, isShort)
   const resetsIn = w.state === 'past' ? undefined : w.resetsInMs
   return {
-    line: [seg(`${RATE_LIMIT_NAMES[w.kind]} `), ...bar, seg(` ${String(Math.round(w.usedShare * 100)).padStart(3)}%`), ...(words.length > 0 ? [seg('  '), ...words] : [])],
+    line: [seg(`${RATE_LIMIT_NAMES[w.kind]} `), ...bar, seg(` ${String(wholePercent(w.usedShare * 100)).padStart(3)}%`), ...(words.length > 0 ? [seg('  '), ...words] : [])],
     right: resetsIn === undefined ? [] : [dim(isShort ? span(resetsIn) : `resets ${span(resetsIn)}`)],
   }
 }
@@ -1536,10 +1547,14 @@ function limitsSection(v: View): Section | undefined {
   const inner = v.width - (v.isFramed ? 4 : 2)
   const isNarrow = v.width < MIN_COLUMNS_FOR_LONG_LIMITS
   const barCells = isNarrow ? LIMIT_BAR_CELLS_NARROW : LIMIT_BAR_CELLS
+  const rowCells = (row: { line: Line; right: Line }) => lineCells(row.line) + (row.right.length > 0 ? 1 + lineCells(row.right) : 0)
   // The long words only where every row has them whole beside its reset: none is cut with an ellipsis.
   const long = windows.map(w => limitRow(w, barCells, false))
-  const isShort = isNarrow || long.some(row => lineCells(row.line) + (row.right.length > 0 ? 1 + lineCells(row.right) : 0) > inner)
-  const rows = isShort ? windows.map(w => limitRow(w, barCells, true)) : long
+  const isShort = isNarrow || long.some(row => rowCells(row) > inner)
+  const short = isShort ? windows.map(w => limitRow(w, barCells, true)) : long
+  // Where the short words do not fit either (a 7d window in its last day, at 36 columns), both bars give up the cells.
+  const missing = Math.max(...short.map(row => rowCells(row) - inner))
+  const rows = missing > 0 ? windows.map(w => limitRow(w, Math.max(MIN_LIMIT_BAR_CELLS, barCells - missing), true)) : short
   const filling = windows.filter(w => w.state === 'fills').sort((x, y) => x.fullInMs! - y.fullInMs!)[0]
   const head = filling === undefined ? []
     : [seg(`${RATE_LIMIT_NAMES[filling.kind]} fills ${span(filling.resetsInMs! - filling.fullInMs!)} before its reset`, { color: 'warning' })]
@@ -1993,8 +2008,10 @@ function turnChildren(v: View, t: TurnRow): Row[] {
 }
 
 /**
- * Cut rows to the room: turns outside the open one go first, the oldest first; then the open turn's rows that are
- * not on the open path, from its end; then the open row's details, the cut marked.
+ * Cut rows to the room, never more than it from a room of one: turns outside the open one go first, the oldest first;
+ * then the open turn's rows that are not on the open path, from its end; then the open row's details, the cut marked.
+ * Where a row or two is all the room, the cut's mark goes too, then the rows above the pressed one from the top: the
+ * pressed row is the last, its notes and details cut to the room.
  */
 function fitRows(rows: Row[], room: number, open: string, block?: [number, number]): Row[] {
   const limit = Math.max(1, room)
@@ -2007,7 +2024,7 @@ function fitRows(rows: Row[], room: number, open: string, block?: [number, numbe
       if (out.length > 0 && sum([...out, row]) > limit) break
       out.push(row)
     }
-    return out
+    return sum(out) <= limit ? out : [squeezed(out[0]!, limit, open)]
   }
   let above = rows.slice(0, block[0])
   let inside = rows.slice(block[0], block[1])
@@ -2022,12 +2039,23 @@ function fitRows(rows: Row[], room: number, open: string, block?: [number, numbe
     inside = [...inside.slice(0, i), ...inside.slice(i + 1)]
     isCut = true
   }
-  const fitted = [...above, ...inside, ...(isCut ? [{ line: [dim(`${ITEM}…`)] }] : []), ...below]
+  const mark: Row = { line: [dim(`${ITEM}…`)] }
+  const fitted = [...above, ...inside, ...(isCut ? [mark] : []), ...below]
   const over = sum(fitted) - limit
-  return over <= 0 ? fitted : fitted.map(row => {
+  let cut = over <= 0 ? fitted : fitted.map(row => {
     if (row.key !== open || row.details === undefined) return row
     return { ...row, details: [...row.details.slice(0, Math.max(0, row.details.length - over - 1)), [dim('…')]] }
   })
+  if (sum(cut) > limit) cut = cut.filter(row => row !== mark)
+  while (sum(cut) > limit && cut.length > 1 && cut[0]!.key !== open) cut = cut.slice(1)
+  return sum(cut) <= limit ? cut : [squeezed(cut[0]!, limit, open), ...cut.slice(1)]
+}
+
+/** A row alone in a room too small for it: its notes and, open, its details, cut to the room. */
+function squeezed(row: Row, limit: number, open: string): Row {
+  const notes = (row.notes ?? []).slice(0, limit - 1)
+  const details = row.key === open ? (row.details ?? []).slice(0, limit - 1 - notes.length) : row.details
+  return { ...row, notes, details }
 }
 
 const STOPPED_BY = { user: 'you', session: 'another session', system: 'Claude Code' } as const
@@ -2072,7 +2100,7 @@ function turnsSection(v: View, room: number): Section {
   if (earlier !== '') rows.push({ line: [dim(`${GROUP}earlier`)], right: [seg(earlier)] })
   if (rows.length === 0) rows.push({ line: [dim('no turns yet')] })
   const windows = a.rateLimits.filter(limit => limit.kind !== 'spend_limit')
-    .map(limit => `${RATE_LIMIT_NAMES[limit.kind] ?? limit.kind} ${Math.round(limit.percentUsed)}%`).join(' · ')
+    .map(limit => `${RATE_LIMIT_NAMES[limit.kind] ?? limit.kind} ${wholePercent(limit.percentUsed)}%`).join(' · ')
   // One home per fact: the windows are the footer's, or Limits', or else this header's.
   const head = v.isFooterOn || limitsShown(v).length > 0 ? [seg(`${a.turn} ${a.turn === 1 ? 'turn' : 'turns'}`)]
     : a.billing === 'plan' ? (windows === '' ? [] : [seg(windows)])
@@ -2484,7 +2512,7 @@ function footerBoxes(a: Activity, now: number, who: (agentId?: string) => string
   const nameOf = (kind: string) => RATE_LIMIT_NAMES[kind] ?? kind
   // Used, not left: the glossary's reading of a window; its reset beside it, when it has one.
   const windows: Line[] = a.rateLimits.map(limit => [
-    dim(`${nameOf(limit.kind)} `), ...gaugeSegs(limit.percentUsed / 100, 8, heat(limit.percentUsed)), seg(` ${Math.round(limit.percentUsed)}% used`),
+    dim(`${nameOf(limit.kind)} `), ...gaugeSegs(limit.percentUsed / 100, 8, heat(limit.percentUsed)), seg(` ${wholePercent(limit.percentUsed)}% used`),
     ...(limit.resetsAt === undefined ? [] : [dim(` · ${span(limit.resetsAt - now)}`)]),
   ])
   // The main thread's since the session began: a subagent's time is inside its Agent call.
@@ -2986,13 +3014,15 @@ export const register: Register = (on, options) => {
       .filter(c => !stalls.some(stall => stall.agentId === c.agentId && stall.summary === c.summary))
 
     // The roomiest layout that leaves the Tools frame three rows: a full pane steps down, to title rules at last.
-    // Limits goes first: a roomy pane is tried without it before the layout steps down.
+    // Limits goes first: a roomy pane is tried without it before the layout steps down, and title rules are tried
+    // without it last.
     const isRoomyPossible = canFrame && height >= ROOMY_ROWS
-    const layouts = [
-      ...(isRoomyPossible && options.footer !== true ? [{ isFramed: true, isRoomy: true, isLimitsAlways: true }] : []),
-      ...(isRoomyPossible ? [{ isFramed: true, isRoomy: true, isLimitsAlways: false }] : []),
-      ...(canFrame ? [{ isFramed: true, isRoomy: false, isLimitsAlways: false }] : []),
-      { isFramed: false, isRoomy: false, isLimitsAlways: false },
+    const layouts: { isFramed: boolean; isRoomy: boolean; limitsWhen: View['limitsWhen'] }[] = [
+      ...(isRoomyPossible && options.footer !== true ? [{ isFramed: true, isRoomy: true, limitsWhen: 'always' as const }] : []),
+      ...(isRoomyPossible ? [{ isFramed: true, isRoomy: true, limitsWhen: 'filling' as const }] : []),
+      ...(canFrame ? [{ isFramed: true, isRoomy: false, limitsWhen: 'filling' as const }] : []),
+      { isFramed: false, isRoomy: false, limitsWhen: 'filling' },
+      { isFramed: false, isRoomy: false, limitsWhen: 'never' },
     ]
     let isFramed = false
     let sections: Section[] = []

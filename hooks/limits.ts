@@ -37,6 +37,9 @@ export function limitWindow(limit: RateLimitState, now: number): LimitWindow | u
   return { ...known, state: 'resets first' }
 }
 
+/** A window's use in whole percent, wherever it is drawn: one not yet full never reads 100. */
+export const wholePercent = (percentUsed: number) => (percentUsed < 100 ? Math.min(99, Math.round(percentUsed)) : Math.round(percentUsed))
+
 /**
  * A window's bar of `width` cells: how many are filled and, while it fills or resets first, the cell of the time gone
  * by. That mark is never the last cell, and the fill passes it exactly when the window fills: rounding may not draw
