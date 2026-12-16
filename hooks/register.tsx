@@ -3,9 +3,10 @@ import type { EngineInterface, Register, SessionContextBreakdown, TurnStepChunk 
 
 import type {
   Activity, AgentRow, Billing, Branch, CacheState, Compaction, ContextState, FileRow, Friction, HookCost, LiveStep, LoopTotals, OpenedDiff, Permission,
-  Phase, RepositoryFiles, StepRow, ToolRow, Totals, TurnRow,
+  Phase, RepositoryFiles, StationTotals, StepRow, ToolRow, Totals, TurnRow,
 } from '../types'
 import { branchOf, changedFilesOf, foldersWritten, hunksOf, MAX_CHANGED_FILES, printable, signaturesOf, trackFiles, type ChangedFile } from './files'
+import { errorKindOf, inputErrorOf } from './failures'
 import { limitBarCells, limitWindow, WINDOW_MS, type LimitWindow, type WindowState } from './limits'
 import { byUrgency, isActive, isRow, keysToDelete, PEER_PREFIX, projectOf, stateKind, type PeerRow } from './sessions'
 
@@ -72,7 +73,7 @@ const EMPTY: Activity = {
   compactions: [], contextFills: [], hooks: [], files: [], turns: [],
 }
 // Change the tag when Activity's fields change: an old stored value is declined.
-const activity = atom({ plugin: 'loopscope', key: 'activity' } as const, EMPTY, { shape: 'activity-15' })
+const activity = atom({ plugin: 'loopscope', key: 'activity' } as const, EMPTY, { shape: 'activity-16' })
 const tick = atom({ plugin: 'loopscope', key: 'tick' } as const, 0)
 const peers = atom({ plugin: 'loopscope', key: 'peers' } as const, [] as PeerRow[])
 const openedDiff = atom({ plugin: 'loopscope', key: 'openedDiff' } as const, null as OpenedDiff | null)
@@ -155,7 +156,7 @@ export function summarize(args: Record<string, unknown>): string {
   return ''
 }
 
-function hashText(text: string): string {
+export function hashText(text: string): string {
   let hash = 5381
   for (let i = 0; i < text.length; i += 1) hash = ((hash << 5) + hash + text.charCodeAt(i)) | 0
   return (hash >>> 0).toString(36)
@@ -466,10 +467,15 @@ export function stationOf(tool: string): string {
   return BROWSER_SERVER.test(tool.split('__')[1] ?? '') ? 'browser' : 'mcp'
 }
 
+const NO_STATION: StationTotals = { calls: 0, failed: 0, ranMs: 0 }
+const withStation = (a: Activity, tool: string, change: (s: StationTotals) => StationTotals): Activity => {
+  const station = stationOf(tool)
+  return { ...a, stations: { ...a.stations, [station]: change(a.stations[station] ?? NO_STATION) } }
+}
+
 const addCall = (a: Activity, row: ToolRow): Activity => {
-  const station = stationOf(row.tool)
-  const stations = row.agentId === undefined ? { ...a.stations, [station]: (a.stations[station] ?? 0) + 1 } : a.stations
-  return withTurn({ ...a, tools: [...a.tools, row].slice(-MAX_TOOLS), stations }, row.turn, t => ({ ...t, calls: t.calls + 1 }))
+  const counted = row.agentId === undefined ? withStation(a, row.tool, s => ({ ...s, calls: s.calls + 1 })) : a
+  return withTurn({ ...counted, tools: [...counted.tools, row].slice(-MAX_TOOLS) }, row.turn, t => ({ ...t, calls: t.calls + 1 }))
 }
 
 type ToolEnd = {
@@ -479,6 +485,10 @@ type ToolEnd = {
   resultChars?: number
   /** The error or the refusal, as the model reads it. */
   text?: string
+  /** The error's kind (errorKindOf). */
+  kind?: string
+  /** An error on the call's input: the tool never ran, whatever its check had said. */
+  isInputError?: boolean
 }
 
 /** A call's end, as a classic event or its loop's next move told it. A call that already ended stays as it was. */
@@ -487,7 +497,7 @@ function endTool(a: Activity, id: string, now: number, end: ToolEnd): Activity {
   if (before === undefined || before.status !== 'run') return a
   runningTools.delete(id) // the same on a second run of this update
   const durationMs = now - before.startedAt
-  const ranAt = end.ranMs === undefined ? before.ranAt : Math.max(before.startedAt, now - end.ranMs)
+  const ranAt = end.isInputError ? undefined : end.ranMs === undefined ? before.ranAt : Math.max(before.startedAt, now - end.ranMs)
   // An error on a call that never ran, after a verdict other than allow, is a refusal.
   const isRefusal = end.status === 'err' && ranAt === undefined
     && before.permission !== undefined && before.permission.decision !== 'allow'
@@ -496,9 +506,12 @@ function endTool(a: Activity, id: string, now: number, end: ToolEnd): Activity {
     ...before, status, ranAt, durationMs, resultChars: end.resultChars,
     denied: status === 'deny' ? end.text : undefined,
     error: status === 'err' ? end.text : undefined,
+    errorKind: status === 'err' ? end.kind : undefined,
   }
+  // A station's failures, as `outcomes` counts them: whether or not the run's time is known.
+  const counted = before.agentId === undefined && status === 'err' ? withStation(a, before.tool, s => ({ ...s, failed: s.failed + 1 })) : a
   const ended = withLoop(
-    { ...changeTool(a, id, () => done), friction: addFriction(a.friction, done, durationMs), outcomes: { ...a.outcomes, [status]: a.outcomes[status] + 1 } },
+    { ...changeTool(counted, id, () => done), friction: addFriction(a.friction, done, durationMs), outcomes: { ...a.outcomes, [status]: a.outcomes[status] + 1 } },
     before.agentId,
     t => ({ ...t, tools: t.tools + 1, toolErrors: t.toolErrors + (status === 'err' ? 1 : 0) }),
   )
@@ -506,7 +519,8 @@ function endTool(a: Activity, id: string, now: number, end: ToolEnd): Activity {
   if (before.agentId !== undefined || ranAt === undefined) return ended
   const waitedMs = ranAt - before.startedAt
   const ranMs = Math.max(0, durationMs - waitedMs)
-  return withTurn(withLoop(ended, undefined, t => ({ ...t, toolsMs: t.toolsMs + ranMs })), before.turn, t => ({
+  const ran = withStation(ended, before.tool, s => ({ ...s, ranMs: s.ranMs + ranMs }))
+  return withTurn(withLoop(ran, undefined, t => ({ ...t, toolsMs: t.toolsMs + ranMs })), before.turn, t => ({
     ...t,
     toolsMs: t.toolsMs + ranMs,
     youMs: t.youMs + (isPersonApproval(done) && !done.isWaitCounted ? waitedMs : 0),
@@ -576,7 +590,7 @@ type ClassicEvent = {
   source?: string
   session_title?: string
   cwd?: string
-  tool_calls?: readonly { tool_input: unknown; tool_use_id: string }[]
+  tool_calls?: readonly { tool_name: string; tool_input: unknown; tool_use_id: string; tool_response?: unknown }[]
 }
 
 const sizeOf = (value: unknown) => (typeof value === 'string' ? value : JSON.stringify(value) ?? '').length
@@ -584,7 +598,7 @@ const sizeOf = (value: unknown) => (typeof value === 'string' ? value : JSON.str
 function toolEndOf(e: ClassicEvent): ToolEnd | undefined {
   if (e.hook_event_name === 'PostToolUse') return { status: 'ok', ranMs: e.duration_ms, resultChars: sizeOf(e.tool_response) }
   if (e.hook_event_name === 'PostToolUseFailure') {
-    return { status: 'err', ranMs: e.duration_ms, resultChars: sizeOf(e.error), text: firstSentence(String(e.error)) }
+    return { status: 'err', ranMs: e.duration_ms, resultChars: sizeOf(e.error), text: firstSentence(String(e.error)), kind: errorKindOf(String(e.error)) }
   }
   if (e.hook_event_name === 'PermissionDenied') return { status: 'deny', text: e.reason }
   return undefined
@@ -611,6 +625,23 @@ async function watchHooks<R>($: EngineInterface, e: ClassicEvent, next: (e: neve
         const known = a.tools.some(t => t.id === id) ? a : addCall(a, row)
         return endTool(known, id, now, end)
       })
+      await notifyNew($)
+      startedAt = await $.clock.now()
+    }
+    // An input error (a string not found, an edit that changes nothing) has no check and no end of its own: the batch
+    // alone tells of it, as a text that starts with the tag. A call that already ended stays as it was (endTool).
+    const inputErrors = (e.tool_calls ?? []).flatMap(call => {
+      const text = inputErrorOf(call.tool_response)
+      return text === undefined ? [] : [{ call, text }]
+    })
+    if (inputErrors.length > 0) {
+      await update($, activity, a => inputErrors.reduce((changed, { call, text }) => {
+        const callId = call.tool_use_id
+        const listed = changed.tools.some(t => t.id === callId) ? changed : addCall(changed, toolRow(call.tool_name, call.tool_input, callId, e.agent_id, now, changed.turn))
+        return endTool(listed, callId, now, {
+          status: 'err', resultChars: sizeOf(call.tool_response), text: firstSentence(text), kind: errorKindOf(text), isInputError: true,
+        })
+      }, a))
       await notifyNew($)
       startedAt = await $.clock.now()
     }
@@ -1032,6 +1063,8 @@ type View = {
   churn: Churn[]
   /** The key of the row shown with its details; empty for none. */
   open: string
+  /** The station of Now the open path is in: listed in every pass, so its call ending never moves the layout. */
+  stationKept?: string
   /** Why the conversation did not move to the tool call last pressed; empty when it moved. */
   chatRefusal: string
   /** The footer shows the session's glance values: the pane leaves them out. */
@@ -1210,7 +1243,7 @@ const OUTCOME_MARKS: Record<'ok' | 'err' | 'deny', Seg> = { ok: seg('▪', { col
  * calls went. What to look at sits under the station it concerns. A roomy pane lists every station used; a tighter
  * one, those at work or with something under them.
  */
-function nowSection(v: View): Section | undefined {
+function nowSection(v: View, itemRoom = Infinity): Section | undefined {
   const { a, now } = v
   const turn = runningTurn(a)
   const cap = v.isRoomy ? 4 : v.isFramed ? 2 : 1
@@ -1341,11 +1374,11 @@ function nowSection(v: View): Section | undefined {
     line: [glyph, seg(` ${name.padEnd(NAME_CELLS)}`), ...text],
     right: rightOf(strip, count, time, isAtWork),
   })
-  // What sits under a station is indented, so it reads as that station's.
-  const add = (station: string, row: Row, isAtWork: boolean, isUsed: boolean) => {
+  // What sits under a station is indented, so it reads as that station's; an open station's rows come first.
+  const add = (station: string, row: Row, isAtWork: boolean, isUsed: boolean, opened: Row[] = []) => {
     const beneath = under.get(station) ?? []
-    if (!isAtWork && beneath.length === 0 && !(v.isRoomy && isUsed)) return
-    rows.push(row, ...beneath.map(r => ({ ...r, line: [seg('  '), ...r.line] })))
+    if (!isAtWork && beneath.length === 0 && !(v.isRoomy && isUsed) && station !== v.stationKept) return
+    rows.push(row, ...opened, ...beneath.map(r => ({ ...r, line: [seg('  '), ...r.line] })))
   }
 
   if (a.waiting !== undefined) {
@@ -1392,7 +1425,10 @@ function nowSection(v: View): Section | undefined {
     const text = shown === undefined ? [] : [isAtWork ? seg(callText(shown)) : dim(callText(shown))]
     // The station's last ended calls, the latest at the right.
     const strip = calls.flatMap(t => (t.status === 'run' ? [] : [OUTCOME_MARKS[t.status]])).slice(-STRIP_CELLS)
-    add(station, stationRow(glyph, station, text, strip, a.stations[station], time, isAtWork), isAtWork, (a.stations[station] ?? 0) > 0)
+    const key = `station/${station}`
+    const opened = isOnPath(key, v.open) ? stationItems(v, station, key, itemRoom) : []
+    const row: Row = { ...stationRow(glyph, station, text, strip, a.stations[station]?.calls, time, isAtWork), key, opens: true }
+    add(station, row, isAtWork, (a.stations[station]?.calls ?? 0) > 0, opened)
   }
 
   // shortcut: a.hooks keeps each event's totals per turn for the last turns, not single runs: no run in progress, no last
@@ -1402,9 +1438,47 @@ function nowSection(v: View): Section | undefined {
   add('hooks', stationRow(dim('·'), 'hooks', lastHook === undefined ? [] : [dim(lastHook.event)], [], hookRuns > 0 ? hookRuns : undefined, '', false), false, hookRuns > 0)
 
   if (rows.length === 0) return undefined
-  const calls = Object.values(a.stations).reduce((n, count) => n + count, 0)
+  const calls = Object.values(a.stations).reduce((n, totals) => n + totals.calls, 0)
   const head = calls === 0 ? [] : [dim(`${calls} call${calls === 1 ? '' : 's'}`)]
   return { title: 'Now', topRight: head, ruleRight: head, rows }
+}
+
+const MIN_RUNS_FOR_TYPICAL = 3
+const MIN_RUNS_FOR_SLOWEST = 2
+const SLOWEST_SHOWN = 3
+
+/** An open station: the session's failures and run in all, the typical run and the slowest calls of those kept. */
+function stationItems(v: View, station: string, key: string, itemRoom: number): Row[] {
+  const totals = v.a.stations[station] ?? NO_STATION
+  const ended = v.a.tools.filter(t => t.agentId === undefined && stationOf(t.tool) === station && t.status !== 'run')
+  if (ended.length === 0 && totals.failed === 0 && totals.ranMs === 0) return [{ line: [dim(`${ITEM}no call ended yet`)] }]
+  // The tool's run, less its checks and the wait for an approval, as a turn's `tools` is; a refused call never ran.
+  const runs = ended.flatMap(t => (t.status !== 'deny' && t.ranAt !== undefined && t.durationMs !== undefined ? [{ t, ms: t.startedAt + t.durationMs - t.ranAt }] : []))
+  const sorted = runs.map(run => run.ms).sort((x, y) => x - y)
+  const middle = Math.floor(sorted.length / 2)
+  const typical = sorted.length % 2 === 1 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2
+  const said: Line[] = [
+    ...(totals.failed > 0 ? [[seg(`${totals.failed} failed`, { color: 'error' })]] : []),
+    ...(secs(totals.ranMs) !== secs(0) ? [[dim(`${secs(totals.ranMs)} in all`)]] : []),
+    ...(sorted.length >= MIN_RUNS_FOR_TYPICAL ? [[dim(`typical ${secs(typical)}`)]] : []),
+  ]
+  // Calls ended with nothing else to say (one quick call, refusals alone): the run in all, so the press shows something.
+  const parts = said.length > 0 || runs.length >= MIN_RUNS_FOR_SLOWEST ? said : [[dim(`${secs(totals.ranMs)} in all`)]]
+  const inner = v.width - (v.isFramed ? 4 : 2)
+  const summary = packedLines(parts, inner - cells(ITEM), ' · ').map((line): Row => ({ line: [seg(ITEM), ...line] }))
+  const slowest: Row[] = runs.length < MIN_RUNS_FOR_SLOWEST ? [] : [
+    { line: [dim(`${ITEM}slowest`)] },
+    ...[...runs].sort((x, y) => y.ms - x.ms).slice(0, SLOWEST_SHOWN).map(({ t, ms }): Row => ({
+      key: `${key}/${t.id}`,
+      line: [seg(`${ITEM}${secs(ms).padStart(6)}  `), seg(`${STATUS_ICON[t.status]} `, { color: statusColor(t.status) }), seg(callText(t))],
+      right: [dim(clockTime(t.startedAt))],
+      details: toolDetails(t, v.width, v.chatRefusal),
+      transcriptId: t.id,
+    })),
+  ]
+  const items = [...summary, ...slowest]
+  // As an open turn's rows: a pressed call is never cut from under the press, and the cut is marked.
+  return fitRows(items, itemRoom, v.open, [0, items.length])
 }
 
 const LIMIT_BAR_CELLS = 20
@@ -1652,20 +1726,52 @@ function decisionNote(t: ToolRow): string | undefined {
 }
 
 /** A call under its Permissions group: who decided it on the right, the rule or the reason beneath. */
-function permissionItem(v: View, t: ToolRow, key: string): Row {
+function permissionItem(v: View, t: ToolRow, key: string, indent = ITEM): Row {
   const note = decisionNote(t)
   return {
     key,
     line: [
-      seg(`${ITEM}${STATUS_ICON[t.status]} `, { color: statusColor(t.status) }),
+      seg(`${indent}${STATUS_ICON[t.status]} `, { color: statusColor(t.status) }),
       seg(`${t.agentId === undefined ? '' : `${v.who(t.agentId)}: `}${t.tool.replace(/^mcp__/, '')} `),
       seg(t.summary),
     ],
     right: [dim(decider(t))],
-    notes: note === undefined ? [] : [[dim(`${NOTE}└ `), seg(note, { dim: t.status !== 'deny' })]],
+    notes: note === undefined ? [] : [[dim(`${indent}  └ `), seg(note, { dim: t.status !== 'deny' })]],
     details: toolDetails(t, v.width, v.chatRefusal),
     transcriptId: t.id,
   }
+}
+
+type FailureKind = { tool: string; kind: string; calls: ToolRow[]; lastEndedAt: number }
+
+/** The failed calls kept, by tool and kind of error: the most calls first, then the latest; each kind's latest first. */
+function failureKinds(calls: readonly ToolRow[]): FailureKind[] {
+  const kinds = new Map<string, FailureKind>()
+  for (const t of calls) {
+    const kind = t.errorKind ?? 'no message'
+    const endedAt = t.startedAt + (t.durationMs ?? 0)
+    const found = kinds.get(`${t.tool}\0${kind}`) ?? { tool: t.tool, kind, calls: [], lastEndedAt: endedAt }
+    kinds.set(`${t.tool}\0${kind}`, { ...found, calls: [t, ...found.calls], lastEndedAt: Math.max(found.lastEndedAt, endedAt) })
+  }
+  return [...kinds.values()].sort((x, y) => y.calls.length - x.calls.length || y.lastEndedAt - x.lastEndedAt)
+}
+
+/** The open failed group: a row per kind, the open kind's calls under it. */
+function failureItems(v: View, calls: readonly ToolRow[], total: number): Row[] {
+  const kinds = failureKinds(calls).map(k => ({
+    k,
+    row: {
+      key: `perm/err/${hashText(`${k.tool}\0${k.kind}`)}`,
+      opens: true,
+      line: [seg(`${ITEM}✗ `, { color: 'error' }), seg(`${k.tool.replace(/^mcp__/, '')}  `), seg(k.kind)],
+      right: [seg(`×${k.calls.length}`), dim(`  ${clockTime(k.lastEndedAt)}`)],
+    } satisfies Row,
+  }))
+  return groupItems(kinds.map(({ row }) => row), v.open, total, calls.length).flatMap(row => {
+    const k = kinds.find(({ row: kindRow }) => kindRow.key === row.key)?.k
+    if (k === undefined || !isOnPath(row.key!, v.open)) return [row]
+    return [row, ...groupItems(k.calls.map(t => permissionItem(v, t, `${row.key}/${t.id}`, `${ITEM}  `)), v.open, k.calls.length)]
+  })
 }
 
 /** Every call of the session by outcome, one row per group, the open group's calls under it. */
@@ -1689,11 +1795,19 @@ function permissionsSection(v: View, isStuckOrWaiting: boolean, itemRoom = Infin
   // Without frames the pane is too short for calls that went fine: their rows go to an open call's details.
   for (const group of groups.filter(g => g.count > 0 && (g.key !== 'ok' || v.isFramed))) {
     const key = `perm/${group.key}`
+    const kindCount = group.key === 'err' ? new Set(group.calls.map(t => `${t.tool}\0${t.errorKind ?? 'no message'}`)).size : 0
     rows.push({
       key, opens: true,
-      line: [seg(`${STATUS_ICON[group.status]} `, { color: statusColor(group.status) }), seg(`${group.name} `), dim(`(${group.count})`)],
+      line: [
+        seg(`${STATUS_ICON[group.status]} `, { color: statusColor(group.status) }), seg(`${group.name} `), dim(`(${group.count})`),
+        ...(kindCount > 1 ? [dim(`  ${kindCount} kinds`)] : []),
+      ],
     })
-    if (isOnPath(key, open)) rows.push(...fitRows(groupItems([...group.calls].reverse().map(t => permissionItem(v, t, `${key}/${t.id}`)), open, group.count), itemRoom, open))
+    if (!isOnPath(key, open)) continue
+    const items = group.key === 'err' ? failureItems(v, group.calls, group.count)
+      : groupItems([...group.calls].reverse().map(t => permissionItem(v, t, `${key}/${t.id}`)), open, group.count)
+    // As an open turn's rows: a pressed call is never cut from under the press, and the cut is marked.
+    rows.push(...fitRows(items, itemRoom, open, [0, items.length]))
   }
   if (rows.length + suggestion.length === 0 && waited === 0) return undefined
   const asked = a.tools.filter(t => t.permission?.decision === 'ask').length
@@ -1811,13 +1925,16 @@ const withGap = (text: string) => (text === '' ? [] : [seg(`  ${text}`)])
 
 const isOnPath = (key: string, open: string) => open === key || open.startsWith(`${key}/`)
 
-/** An open group's items: the first few and the open one, how many more, and how many of `total` were not kept. */
-function groupItems(items: Row[], open: string, total: number): Row[] {
+/**
+ * An open group's items: the first few and the open one, how many more, and how many of `total` were not kept, of the
+ * `kept` the items stand for.
+ */
+function groupItems(items: Row[], open: string, total: number, kept = items.length): Row[] {
   const openAt = items.findIndex(item => item.key !== undefined && isOnPath(item.key, open))
   const shown = openAt < MAX_GROUP_ITEMS ? items.slice(0, MAX_GROUP_ITEMS) : [...items.slice(0, MAX_GROUP_ITEMS - 1), items[openAt]!]
   const more = items.length - shown.length
   // The session keeps so many rows: an old one may be gone.
-  const lost = total - items.length
+  const lost = total - kept
   return [
     ...shown,
     ...(more > 0 ? [{ line: [dim(`${ITEM}… ${more} more`)] }] : []),
@@ -2881,13 +2998,14 @@ export const register: Register = (on, options) => {
     let sections: Section[] = []
     let windowsDrawn: LimitWindow[] = []
     for (const layout of layouts) {
-      const v: View = { a, now, width, ...layout, who, agentById, stalls, churn, open, chatRefusal: refusal, isFooterOn: options.footer === true, limits: notifySettings.limits, sessions, ownSessionId: own?.sessionId }
+      const stationKept = open.startsWith('station/') ? open.split('/')[1] : undefined
+      const v: View = { a, now, width, ...layout, who, agentById, stalls, churn, open, stationKept, chatRefusal: refusal, isFooterOn: options.footer === true, limits: notifySettings.limits, sessions, ownSessionId: own?.sessionId }
       isFramed = layout.isFramed
       const isStuckOrWaiting = stalls.length > 0 || a.waiting !== undefined || a.personWait !== undefined
       const present = (list: (Section | undefined)[]) => list.filter((section): section is Section => section !== undefined)
       const rowsOf = (list: Section[], openKey: string) => list.reduce((n, section) => n + sectionRows(section, isFramed, openKey), 0)
       const sectionsOf = (view: View, itemRoom?: number) => present([
-        nowSection(view), sessionsSection(view, itemRoom), limitsSection(view), contextSection(view), permissionsSection(view, isStuckOrWaiting, itemRoom),
+        nowSection(view, itemRoom), sessionsSection(view, itemRoom), limitsSection(view), contextSection(view), permissionsSection(view, isStuckOrWaiting, itemRoom),
       ])
       // The layout is chosen with every row closed, a folder of Sessions and a Permissions group too: a row opened
       // must not change the layout under the press and take the row away with it.

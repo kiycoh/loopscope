@@ -47,7 +47,11 @@ What runs now and what needs you, by station (you, model, files, shell, browser,
 hooks), anomalies indented under their station.
 - By station, replacing the per-agent live rows and the one-row `stations` in Context. (0.6) ~~A wait on you is said
   on the asking agent's own row (0.4)~~: now Now's `you` row. (0.6)
-- Every station only in a roomy pane; rows not pressable; hooks row has no time. (0.6)
+- Every station only in a roomy pane; hooks row has no time. (0.6) ~~Rows not pressable (0.6).~~
+- A press on a station (files to other) opens it: the session's failures and run in all, the typical run of its calls
+  kept (from three), the three slowest (from two), each opening as a call does; `you`, `model`, `hooks` do not open.
+  The open station stays listed in a tighter pane; its rows take what Turns can spare, the pressed call never cut.
+  (2026-12-16)
 - The last five calls of each station, `model` its last requests' output speed, and the effort beside the model's
   name. (2026-12-16) Where the `model` row would be cut, the effort goes first, then the name; the fastest request is
   `█`. (2026-12-16, the coordinator's answers)
@@ -119,6 +123,10 @@ path, the lines added and removed.
   ~~Only calls that were decided, the latest four (0.4).~~
 - Who decided each: `your rule`, `auto`, `hook`, `you`, `host`. Suggests an allow rule after 3 approvals; never writes
   settings. (0.4)
+- The failed calls by kind of error: the tool and the error's line that says what went wrong, what changes from call
+  to call masked; the most frequent first, with how many and when the last ended; a kind opens to its calls. An error
+  on a call's input (an Edit whose text is not found), heard only in the batch's end, is a failure; before, the call
+  was not listed. An open group keeps the call pressed and marks its cut. (2026-12-16)
 
 ## Turns
 
@@ -154,4 +162,6 @@ its own prompts. (0.4)
 ## Stall and churn detection
 
 - Stuck: the same call or error 3× in a row in one agent; Bash's description ignored; `sleep` is polling. (0.2/0.3)
+- An Edit failing on its input three times in a row (the text not found) is stuck too, now that such a call is heard.
+  (2026-12-16, the coordinator's call)
 - `↻` re-read 3× with no edit between, or one file edited 5×; counted anew after a compaction. (0.3)

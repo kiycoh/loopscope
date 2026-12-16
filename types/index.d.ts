@@ -100,12 +100,17 @@ export type ToolRow = {
   denied?: string
   /** The first sentence of the error the model received. */
   error?: string
+  /** The error's kind: its line that says what went wrong, what changes from call to call masked (hooks/failures.ts). */
+  errorKind?: string
   /** Characters of the result as the model reads it. */
   resultChars?: number
   /** Prompt tokens this result added: the loop's prompt growth to its next request, split by result length. */
   addedTokens?: number
   status: 'run' | 'ok' | 'err' | 'deny'
 }
+
+/** A station's main-thread calls of the whole session: how many, how many failed, the tools' run in all. */
+export type StationTotals = { calls: number; failed: number; ranMs: number }
 
 /** What one agent loop (the main thread, a subagent, an engine fork) has spent. */
 export type Totals = {
@@ -316,7 +321,7 @@ export type Activity = {
   steps: StepRow[]
   tools: ToolRow[]
   /** The main thread's calls of the whole session by station (stationOf), past the rows kept in `tools`. */
-  stations: Record<string, number>
+  stations: Record<string, StationTotals>
   /** How the session's calls ended, past the rows kept in `tools`: ran fine, ran and errored, never ran. */
   outcomes: { ok: number; err: number; deny: number }
   agents: AgentRow[]

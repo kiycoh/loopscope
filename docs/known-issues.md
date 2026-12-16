@@ -41,6 +41,12 @@ From the owner's notes of 2026-12-09; the code has changed since (0.5, 0.6), so 
   windows in the footer alone); the short words in a pane wide enough for the long ones; Limits giving way in a full
   roomy pane; a branch behind its upstream, detached, or with none; the colors of Files' bar.
 
+- Failures and stations (2026-12-16): an input error drawn in the pane (the batch's text was captured live, its
+  handling seen in tests only); the conversation moving to a call pressed under a kind or among the slowest; an open
+  station in a pane under 30 rows as its call ends; a subagent's input error (the engine's types put `agent_id` on
+  every hook fired from within a subagent, `BaseHookInput`, so it is expected to be right); an MCP tool's failure in
+  the pane.
+
 ## Not in Anthropic's plugin directory
 
 What the directory's validation refuses (2026-12-14), once what the code could change was changed:
@@ -51,6 +57,20 @@ What the directory's validation refuses (2026-12-14), once what the code could c
   since.
 - The `tool.check` hook reads the verdict before it returns it, unchanged; the check wants `return next(e)`, unread.
   Permissions says who decided each call from that verdict, and no other event carries the rule, hook or setting.
+
+## Accepted limits (failures and stations, 2026-12-16)
+
+- Two errors that differ only in numbers or paths are one kind; one error worded two ways is two. A bare file or
+  folder name (`missing.py`, `src/lib`) is not seen as a path: two such names are two kinds.
+- The line that names the failure is picked by words in English.
+- An error on a call's input is read from the batch's end only as a text that starts with `<tool_use_error>`, as
+  Claude Code 2.1.348 gives it; one given as blocks of text would leave its call unlisted, as before. None was seen.
+- At 36 columns a kind under a long tool name (an MCP tool's) has no room left: its calls, opened, say it.
+- Sessions' open folder still cuts its rows unmarked when the pane is short; Permissions and an open station keep the
+  row pressed and mark the cut.
+- Calls side by side in one batch that fail on their input with the same text count as a repeat: three parallel Edits
+  whose text is not found read as `▲ stuck`, as three parallel failing commands already do. The same would hold for
+  calls the engine cancels with one tagged text (not seen live).
 
 ## Accepted limits (limits and bars, 2026-12-16)
 

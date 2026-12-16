@@ -1,9 +1,10 @@
 import type { AgentInfo, TurnUsage } from 'claude-code'
 import { expect, mock, test, type TestBody } from 'claude-code/testing'
 
-import { addFriction, agentRowLabel, billingOf, overLimit, cells, contextSources, findChurn, findStalls, hashCall, listPriceDetail, parentPath, requestsUntilCompaction, secs, sessionState, spendText, splitCells, stationOf, suggestRule, turnTitle, wrap } from '../hooks/register'
+import { addFriction, agentRowLabel, billingOf, overLimit, cells, contextSources, findChurn, findStalls, hashCall, hashText, listPriceDetail, parentPath, requestsUntilCompaction, secs, sessionState, spendText, splitCells, stationOf, suggestRule, turnTitle, wrap } from '../hooks/register'
 import { branchOf, changedFilesOf, foldersWritten, hunksOf, signaturesOf, trackFiles, type ChangedFile } from '../hooks/files'
 import { limitBarCells, limitWindow } from '../hooks/limits'
+import { errorKindOf } from '../hooks/failures'
 import { byUrgency, isActive, keysToDelete, projectOf, stateKind, type PeerRow } from '../hooks/sessions'
 import type { Activity } from '../types'
 
@@ -561,7 +562,7 @@ test('a loop repeating one failing call is stuck in Now and in the band, until t
   const ui = await $.ui.mount(pane())
   expect(await lineWith(ui, /STUCK/)).toMatch(/^ {2}STUCK ×3 +turn 1 · 0\.0s $/)
   // under the station the call went to
-  expect(await lineWith(ui, /shell/)).toMatch(/^ {2}✗ shell {3}Bash npm test +✗✗✗ {3}3 {3}0\.0s {2}$/)
+  expect(await lineWith(ui, /shell/)).toMatch(/^ ✗ shell {3}Bash npm test +✗✗✗ {3}3 {3}0\.0s {2}$/)
   expect(await lineWith(ui, /▲ stuck/)).toMatch(/^ {3}▲ stuck {2}main {2}Bash npm test +×3 {2}0\.0s {2}$/)
   await ui.press({ key: 'stall:0' })
   expect(await lineWith(ui, /└ error/)).toMatch(/└ error {4}Error: Cannot find module vitest\./)
@@ -602,12 +603,12 @@ test('a loop repeating one identical call is flagged, a command that sleeps to p
 const storedActivity = (tools: unknown[], turns: unknown[] = []) => ({
   turn: turns.length, billing: 'unknown', notified: [], reqCounts: {}, live: [], steps: [], agents: [], loops: [], rateLimits: [], compactions: [], contextFills: [], hooks: [], files: [], turns,
   main: { requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, tools: 3, toolErrors: 0, lastPromptTokens: 0, lastOutputTokens: 0, thinkMs: 0, writeMs: 0, toolsMs: 0 },
-  tools, stations: { shell: tools.length }, outcomes: { ok: 0, err: 0, deny: 0 },
+  tools, stations: { shell: { calls: tools.length, failed: 0, ranMs: 0 } }, outcomes: { ok: 0, err: 0, deny: 0 },
   friction: { waitedOnPersonMs: 24_000, ranMs: 6000, approvals: { 'Bash(npm test:*)': 3, 'Bash(ls)': 1 } },
 })
 type SeedOn = (event: 'state.get', hook: (_: unknown, e: { key: string }, next: (e: unknown) => unknown) => unknown) => void
 const seed = (on: SeedOn, stored: unknown) =>
-  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-15', value: stored }, version: 1 } } : next(e)))
+  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-16', value: stored }, version: 1 } } : next(e)))
 
 test("permission counts are the session's, past the calls kept", async ($, on) => {
   mock.clock(on)
@@ -745,14 +746,14 @@ test("Now lists the main thread's calls by station, marks a running one, and lea
 
   const ui = await $.ui.mount(pane())
   expect(await lineWith(ui, /^╭─ Now/)).toMatch(/ 7 calls ──$/)
-  expect((await linesOf(ui)).filter(line => /^ {2}[·●✗⊘] /.test(line))).toEqual([
+  expect((await linesOf(ui)).filter(line => /^ [·●✗⊘] (files|shell|browser|web|mcp|agents|skills|other) /.test(line))).toEqual([
     // each station's last calls before its count; a call still running has no mark yet
-    expect.stringMatching(/^ {2}· files {3}Grep x +▪▪ {3}2 {3}0\.0s {2}$/),
-    expect.stringMatching(/^ {2}✗ shell {3}Bash curl https:\/\/example\.com +✗ {3}1 {3}0\.0s {2}$/),
-    expect.stringMatching(/^ {2}· browser navigate http:\/\/x\.dev +▪ {3}1 {3}0\.0s {2}$/),
-    expect.stringMatching(/^ {2}● web {5}WebFetch https:\/\/example\.com {9,}1 {3}0\.0s {2}$/),
-    expect.stringMatching(/^ {2}· mcp {5}docs query +▪ {3}1 {3}0\.0s {2}$/),
-    expect.stringMatching(/^ {2}· other {3}TodoWrite +▪ {3}1 {3}0\.0s {2}$/),
+    expect.stringMatching(/^ · files {3}Grep x +▪▪ {3}2 {3}0\.0s {2}$/),
+    expect.stringMatching(/^ ✗ shell {3}Bash curl https:\/\/example\.com +✗ {3}1 {3}0\.0s {2}$/),
+    expect.stringMatching(/^ · browser navigate http:\/\/x\.dev +▪ {3}1 {3}0\.0s {2}$/),
+    expect.stringMatching(/^ ● web {5}WebFetch https:\/\/example\.com {9,}1 {3}0\.0s {2}$/),
+    expect.stringMatching(/^ · mcp {5}docs query +▪ {3}1 {3}0\.0s {2}$/),
+    expect.stringMatching(/^ · other {3}TodoWrite +▪ {3}1 {3}0\.0s {2}$/),
   ])
   // one home: the calls by station are Now's, no longer Context's
   expect(await lineWith(ui, /stations/)).toBeUndefined()
@@ -814,7 +815,7 @@ test('a call approved after an ask runs at its station, and the state line says 
   await clock.advance(2000)
   const ui = await $.ui.mount(pane())
   expect(await lineWith(ui, /CALLING/)).toMatch(/^ {2}CALLING +turn 1 · 5\.0s $/)
-  expect(await lineWith(ui, /shell/)).toMatch(/^ {2}● shell {3}Bash rm -rf build +1 {3}5\.0s {2}$/)
+  expect(await lineWith(ui, /shell/)).toMatch(/^ ● shell {3}Bash rm -rf build +1 {3}5\.0s {2}$/)
   expect(await lineWith(ui, /◷/)).toBeUndefined()
   await ui.unmount()
 })
@@ -836,12 +837,12 @@ test('a shorter pane lists only the stations at work and keeps its frames and Tu
   await $.tool.call({ tool: 'Bash', command: 'npm run dev', tool_use_id: 'tu-dev' } as never)
 
   const roomy = await $.ui.mount(pane(WIDTH, 40))
-  expect((await linesOf(roomy)).filter(line => /^ {2}[·●] /.test(line))).toHaveLength(8)
+  expect((await linesOf(roomy)).filter(line => /^ [·●] /.test(line))).toHaveLength(8)
   await roomy.unmount()
 
   const ui = await $.ui.mount(pane(WIDTH, 24))
   const lines = await linesOf(ui)
-  expect(lines.filter(line => /^ {2}[·●] /.test(line))).toEqual([expect.stringMatching(/^ {2}● shell {3}Bash npm run dev/)])
+  expect(lines.filter(line => /^ [·●] /.test(line))).toEqual([expect.stringMatching(/^ ● shell {3}Bash npm run dev/)])
   expect(lines.some(line => line.startsWith('╭─ Turns'))).toBe(true)
   expect(lines.filter(line => /^ [▶ ] \d {2}turn t/.test(line))).toHaveLength(3)
   expect(lines.length).toBeLessThanOrEqual(24)
@@ -3293,17 +3294,17 @@ test("Now shows each station's last five calls and the model's speed and effort"
   mock.clock(on)
   const shell = ['ok', 'ok', 'err', 'deny', 'deny', 'err', 'err'].map((status, i) => endedCall(i, 'Bash', 'npm test', status))
   seed(on as never, {
-    ...storedActivity([...shell, endedCall(9, 'Read', 'a.ts', 'ok')]), stations: { shell: 7, files: 1 },
+    ...storedActivity([...shell, endedCall(9, 'Read', 'a.ts', 'ok')]), stations: { shell: { calls: 7, failed: 0, ranMs: 0 }, files: { calls: 1, failed: 0, ranMs: 0 } },
     steps: [40, 60, 20, 80].map((rate, i) => timedStep(i + 1, rate * 10)), reqCounts: { main: 4 },
   })
   const ui = await $.ui.mount(pane(WIDTH, 40))
   expect(await lineWith(ui, /^ {2}· model/)).toMatch(/^ {2}· model {3}opus-5-5 xhigh {2}800 out + ▄▆▂█ {3}4 {4}10s {2}$/)
-  expect(await lineWith(ui, /^ {2}✗ shell/)).toMatch(/^ {2}✗ shell {3}Bash npm test +✗⊘⊘✗✗ {3}7 {3}0\.0s {2}$/)
-  expect(await lineWith(ui, /^ {2}· files/)).toMatch(/^ {2}· files {3}Read a\.ts + {4}▪ {3}1 {3}0\.0s {2}$/)
+  expect(await lineWith(ui, /^ ✗ shell/)).toMatch(/^ ✗ shell {3}Bash npm test +✗⊘⊘✗✗ {3}7 {3}0\.0s {2}$/)
+  expect(await lineWith(ui, /^ · files/)).toMatch(/^ · files {3}Read a\.ts + {4}▪ {3}1 {3}0\.0s {2}$/)
   await ui.unmount()
   const narrow = await $.ui.mount(pane(49, 40))
   expect(await lineWith(narrow, /^ {2}· model/, 49)).toMatch(/^ {2}· model {3}opus-5-5 {2}800 out +10s {2}$/)
-  expect(await lineWith(narrow, /^ {2}✗ shell/, 49)).toMatch(/^ {2}✗ shell {3}Bash npm test +0\.0s {2}$/)
+  expect(await lineWith(narrow, /^ ✗ shell/, 49)).toMatch(/^ ✗ shell {3}Bash npm test +0\.0s {2}$/)
   await narrow.unmount()
 })
 
@@ -3369,7 +3370,7 @@ test('every new row is as wide as the pane at 36, 50, 56 and 60 columns', async 
     ...contextOf(Array.from({ length: 30 }, (_, i) => 60_000 + i * 8_000), { compactAt: 334_000 }),
     billing: 'plan',
     rateLimits: [{ kind: 'five_hour', percentUsed: 78, resetsAt: NOW_LIMITS + 113 * MINUTE }, { kind: 'seven_day', percentUsed: 34, resetsAt: NOW_LIMITS + 50 * HOUR }],
-    tools: ['ok', 'err', 'deny'].map((status, i) => endedCall(i, 'Bash', 'npm test', status)), stations: { shell: 3 },
+    tools: ['ok', 'err', 'deny'].map((status, i) => endedCall(i, 'Bash', 'npm test', status)), stations: { shell: { calls: 3, failed: 0, ranMs: 0 } },
     steps: [40, 60, 20, 80].map((rate, i) => timedStep(i + 1, rate * 10)), reqCounts: { main: 4 },
     turn: 1, turns: [timedTurn(1, { wait: 74, think: 772, write: 212, tools: 701, you: 288, hooks: 120 }, { requests: 4, tokensIn: 10_000, cacheReadTokens: 9_100 })],
     files: [{ ...repository([fileRow('hooks/register.tsx', 'M', 128, 14, 40), fileRow('hooks/limits.ts', 'A', 96, 0, 30), fileRow('docs/reference.md', 'M', 17, 31, 10)]), branch: { name: 'main', ahead: 1, behind: 0 } }],
@@ -3471,4 +3472,513 @@ test('with the pane closed the minute redraw rests after one more tick', { timeo
 test("the branch is read from git's header lines alone, never from a file's name", () => {
   const rename = '2 R. N... 100644 100644 100644 aaaaaaa aaaaaaa R100 new.ts\0# branch.head x\0'
   expect(branchOf(`# branch.oid 08cb38add46d7740dda31efee2cf5b67c2978e57\0# branch.head main\0${rename}`)).toEqual({ name: 'main' })
+})
+
+// ── failures by kind ────────────────────────────────────────────────────────
+
+// Errors as the engine handed them to PostToolUseFailure and PostToolBatch, captured live on 2026-12-16; only the
+// home paths are made neutral.
+const REAL_ERRORS = {
+  unittest: 'Exit code 1\n.F\n======================================================================\nFAIL: test_sub (test_calc.CalcTest.test_sub)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File "/home/dev/calc/test_calc.py", line 11, in test_sub\n    self.assertEqual(sub(5, 3), 3)\n    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^\nAssertionError: 2 != 3\n\n----------------------------------------------------------------------\nRan 2 tests in 0.001s\n\nFAILED (failures=1)',
+  missingCommand: 'Exit code 127\n/bin/bash: line 2: nosuchcommand-xyz: command not found',
+  exitOnly: 'Exit code 3',
+  readMissing: 'File does not exist. Note: your current working directory is /home/dev/calc.',
+  mcp: 'Record 4711 not found at /srv/data/records.db',
+  editNotFound: '<tool_use_error>String to replace not found in file.\nString: return a * b</tool_use_error>',
+  editSame: '<tool_use_error>No changes to make: old_string and new_string are exactly the same.</tool_use_error>',
+}
+
+test('pure: the kind of each real error', () => {
+  expect(errorKindOf(REAL_ERRORS.unittest)).toBe('AssertionError: # != #')
+  expect(errorKindOf(REAL_ERRORS.missingCommand)).toBe('#: line #: nosuchcommand-xyz: command not found')
+  expect(errorKindOf(REAL_ERRORS.exitOnly)).toBe('Exit code 3')
+  expect(errorKindOf(REAL_ERRORS.readMissing)).toBe('File does not exist. Note: your current working directory is #.')
+  expect(errorKindOf(REAL_ERRORS.mcp)).toBe('Record # not found at #')
+  expect(errorKindOf(REAL_ERRORS.editNotFound)).toBe('String to replace not found in file.')
+  expect(errorKindOf(REAL_ERRORS.editSame)).toBe('No changes to make: old_string and new_string are exactly the same.')
+})
+
+test('pure: the line is picked by its words, not by a path or a zero', () => {
+  expect(errorKindOf('see src/errors.ts\nTypeError: x is undefined')).toBe('TypeError: x is undefined')
+  expect(errorKindOf('Tests: 0 failed, 4 passed\nlint: 2 errors')).toBe('lint: # errors')
+  expect(errorKindOf('Tests: 10 failed, 0 passed')).toBe('Tests: # failed, # passed')
+  expect(errorKindOf('Found 0 errors. Watching.\nbuild: cannot write out')).toBe('build: cannot write out')
+  expect(errorKindOf('Tests run: 4, Failures: 0, Errors: 0\nBUILD FAILURE')).toBe('Tests run: #, Failures: #, Errors: #')
+  expect(errorKindOf('summary errors=0\nsegfault: denied')).toBe('segfault: denied')
+  expect(errorKindOf('read: Input/output error')).toBe('read: Input/output error')
+})
+
+test('pure: what is left when nothing names a failure', () => {
+  expect(errorKindOf('Exit code 137')).toBe('Exit code 137')
+  expect(errorKindOf('Exit code 1\n\nall good here')).toBe('all good here')
+  expect(errorKindOf('')).toBe('no message')
+  expect(errorKindOf('  \n\n')).toBe('no message')
+})
+
+test('pure: what is masked, and what is not', () => {
+  expect(errorKindOf('GET https://x.dev/a?id=9 failed: 404')).toBe('GET # failed: #')
+  expect(errorKindOf('Traceback error: File "/srv/x.py", line 5')).toBe('Traceback error: File "#", line #')
+  expect(errorKindOf('error at (src/a.ts:12:5)')).toBe('error at (#)')
+  expect(errorKindOf("error: cannot open '/x/y'")).toBe("error: cannot open '#'")
+  expect(errorKindOf('error in ~/notes.md and ./b and ../c/d')).toBe('error in # and # and #')
+  expect(errorKindOf('error: missing.py and src/lib')).toBe('error: missing.py and src/lib')
+  expect(errorKindOf('session 3f2b8c1e-7d4a-4b9e-9c1a-2e5f6a7b8c9d failed')).toBe('session # failed')
+  expect(errorKindOf('commit deadbeef1 failed')).toBe('commit # failed')
+  expect(errorKindOf('error TS2345: E404 after 12.3s')).toBe('error TS2345: E404 after #s')
+  expect(errorKindOf('\u001b[31merror\u001b[0m: bad \u0007 bell')).toBe('error: bad ? bell')
+  expect(errorKindOf(`error ${'x'.repeat(200)}`)).toHaveLength(120)
+})
+
+
+type BatchCall = { tool_name: string; tool_input: unknown; tool_use_id: string; tool_response?: unknown }
+type ToolEvents = {
+  tool: { check: (e: never) => Promise<unknown> }
+  classic: { PostToolUse: (e: never) => Promise<unknown>; PostToolUseFailure: (e: never) => Promise<unknown>; PostToolBatch: (e: never) => Promise<unknown> }
+}
+const batch = ($: ToolEvents, calls: BatchCall[]) => $.classic.PostToolBatch({ tool_calls: calls } as never)
+type Check = (_: unknown, e: { tool_use_id?: string }) => unknown
+const quietTools = (on: (event: never, hook: unknown) => void, check: Check = () => ({ decision: 'allow' })) => {
+  for (const event of ['classic.PostToolUse', 'classic.PostToolUseFailure', 'classic.PostToolBatch'] as const) on(event as never, () => ({}))
+  on('tool.check' as never, check)
+}
+const EDIT_INPUT = { file_path: '/home/dev/calc/calc.py', old_string: 'return x', new_string: 'return y' }
+
+test('a failed call keeps the kind of its error, and its error as before', async ($, on) => {
+  mock.clock(on, { now: 1_000_000 })
+  const stateOf = watchState(on as never)
+  quietTools(on as never)
+  const events = $ as unknown as ToolEvents
+  await events.tool.check({ tool: 'Bash', input: { command: 'python3 -m unittest' }, tool_use_id: 'tu-test' } as never)
+  await events.classic.PostToolUseFailure({ tool_name: 'Bash', tool_input: { command: 'python3 -m unittest' }, tool_use_id: 'tu-test', duration_ms: 250, error: REAL_ERRORS.unittest } as never)
+  const row = stateOf().tools.find(t => t.id === 'tu-test')!
+  expect(row.status).toBe('err')
+  expect(row.errorKind).toBe('AssertionError: # != #')
+  expect(row.error).toMatch(/^Exit code 1 \.F =+ FAIL: test_sub/)
+})
+
+test('an input error heard in the batch ends its call as failed, with no run time', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const stateOf = watchState(on as never)
+  quietTools(on as never)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  const events = $ as unknown as ToolEvents
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  const read = { tool_name: 'Read', tool_input: { file_path: '/home/dev/calc/test_calc.py' }, tool_use_id: 'tu-read' }
+  await events.tool.check({ tool: 'Read', input: read.tool_input, tool_use_id: 'tu-read' } as never)
+  await clock.advance(1500)
+  await events.classic.PostToolUse({ ...read, duration_ms: 1500, tool_response: 'import unittest' } as never)
+  // the Edit never reached its check: the batch alone tells of it
+  await batch(events, [
+    { ...read, tool_response: '1\timport unittest' },
+    { tool_name: 'Edit', tool_input: EDIT_INPUT, tool_use_id: 'tu-edit', tool_response: REAL_ERRORS.editNotFound },
+  ])
+  const a = stateOf()
+  expect(a.tools.find(t => t.id === 'tu-read')!.status).toBe('ok')
+  const edit = a.tools.find(t => t.id === 'tu-edit')!
+  expect(edit).toMatchObject({ status: 'err', errorKind: 'String to replace not found in file.', error: 'String to replace not found in file.', turn: 1 })
+  expect(edit.ranAt).toBeUndefined()
+  expect(a.outcomes).toEqual({ ok: 1, err: 1, deny: 0 })
+  expect(a.stations.files).toEqual({ calls: 2, failed: 1, ranMs: 1500 })
+  expect(a.turns.find(t => t.turn === 1)!.toolsMs).toBe(1500)
+})
+
+test('an input error on a call already checked ends it failed, its run time dropped', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const stateOf = watchState(on as never)
+  quietTools(on as never)
+  const events = $ as unknown as ToolEvents
+  await events.tool.check({ tool: 'Edit', input: EDIT_INPUT, tool_use_id: 'tu-edit' } as never)
+  await clock.advance(400)
+  await batch(events, [{ tool_name: 'Edit', tool_input: EDIT_INPUT, tool_use_id: 'tu-edit', tool_response: REAL_ERRORS.editSame }])
+  const a = stateOf()
+  expect(a.tools).toHaveLength(1)
+  expect(a.tools[0]).toMatchObject({ status: 'err', errorKind: 'No changes to make: old_string and new_string are exactly the same.' })
+  expect(a.tools[0]!.ranAt).toBeUndefined()
+  expect(a.stations.files).toEqual({ calls: 1, failed: 1, ranMs: 0 })
+})
+
+test('the batch ends no call twice, and reads the tag only at the start', async ($, on) => {
+  mock.clock(on, { now: 1_000_000 })
+  const stateOf = watchState(on as never)
+  quietTools(on as never, (_, e) => (e.tool_use_id === 'tu-denied' ? { decision: 'deny', reason: 'no' } : { decision: 'allow' }))
+  const events = $ as unknown as ToolEvents
+  const bash = { tool_name: 'Bash', tool_input: { command: 'ls' }, tool_use_id: 'tu-ok' }
+  await events.tool.check({ tool: 'Bash', input: bash.tool_input, tool_use_id: 'tu-ok' } as never)
+  await events.classic.PostToolUse({ ...bash, tool_response: '' } as never)
+  await events.tool.check({ tool: 'Bash', input: { command: 'rm x' }, tool_use_id: 'tu-denied' } as never)
+  await events.tool.check({ tool: 'Read', input: { file_path: '/home/dev/a.md' }, tool_use_id: 'tu-file' } as never)
+  const before = stateOf()
+  await batch(events, [
+    { ...bash, tool_response: '<tool_use_error>late</tool_use_error>' },
+    { tool_name: 'Bash', tool_input: { command: 'rm x' }, tool_use_id: 'tu-denied', tool_response: '<tool_use_error>no</tool_use_error>' },
+    { tool_name: 'Read', tool_input: { file_path: '/home/dev/a.md' }, tool_use_id: 'tu-file', tool_response: 'notes\n<tool_use_error>quoted</tool_use_error>' },
+  ])
+  const a = stateOf()
+  expect(a.tools.map(t => t.status)).toEqual(['ok', 'deny', 'run'])
+  expect(a.outcomes).toEqual(before.outcomes)
+  expect(a.stations).toEqual(before.stations)
+})
+
+test('a station counts its calls, its failures and its run, the main thread alone', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const stateOf = watchState(on as never)
+  quietTools(on as never)
+  const events = $ as unknown as ToolEvents
+  const run = async (id: string, ms: number, waitedMs: number, ending: 'ok' | 'err', agentId?: string) => {
+    const call = { tool_name: 'Bash', tool_input: { command: id }, tool_use_id: id, agent_id: agentId }
+    await events.tool.check({ tool: 'Bash', input: call.tool_input, tool_use_id: id, agentId } as never)
+    await clock.advance(waitedMs + ms)
+    if (ending === 'ok') await events.classic.PostToolUse({ ...call, duration_ms: ms, tool_response: '' } as never)
+    else await events.classic.PostToolUseFailure({ ...call, duration_ms: ms, error: 'Exit code 1' } as never)
+  }
+  await run('build', 2000, 0, 'ok')
+  await run('test', 1000, 0, 'err')
+  // approved after 5 s, it ran 3 s
+  await run('deploy', 3000, 5000, 'ok')
+  await run('sub', 4000, 0, 'err', 'agent-1')
+  // no check, no run time: a failure all the same
+  await events.classic.PostToolUseFailure({ tool_name: 'Bash', tool_input: { command: 'lost' }, tool_use_id: 'lost', error: 'Exit code 2' } as never)
+  expect(stateOf().stations.shell).toEqual({ calls: 4, failed: 2, ranMs: 6000 })
+})
+
+test('the same input error three times in a row is a stall', async ($, on) => {
+  mock.clock(on, { now: 1_000_000 })
+  const stateOf = watchState(on as never)
+  quietTools(on as never)
+  const events = $ as unknown as ToolEvents
+  for (const n of [1, 2, 3]) {
+    await batch(events, [{ tool_name: 'Edit', tool_input: { ...EDIT_INPUT, old_string: `return x${n}` }, tool_use_id: `tu-edit-${n}`, tool_response: REAL_ERRORS.editNotFound }])
+  }
+  expect(findStalls(stateOf().tools)).toEqual([expect.objectContaining({ tool: 'Edit', count: 3, error: 'String to replace not found in file.' })])
+})
+
+// ── Permissions: failed calls by kind ───────────────────────────────────────
+
+const at = (hour: number, minute: number) => new Date(2026, 11, 16, hour, minute).getTime()
+const KINDS = {
+  bash: 'AssertionError: # != #',
+  edit: 'String to replace not found in file.',
+  read: 'File does not exist. Note: your current working directory is #.',
+}
+const failedCall = (id: string, tool: string, summary: string, errorKind: string, endedAt: number) =>
+  ({ id, tool, summary, callHash: `h-${id}`, turn: 1, startedAt: endedAt - 2000, ranAt: endedAt - 2000, durationMs: 2000, status: 'err', error: errorKind, errorKind })
+// Seven failures in three kinds: five of one, the latest at 09:17.
+const SEVEN_FAILURES = [
+  failedCall('read-1', 'Read', 'missing.py', KINDS.read, at(9, 4)),
+  ...[1, 2, 3, 4].map(n => failedCall(`bash-${n}`, 'Bash', `python3 -m unittest ${n}`, KINDS.bash, at(9, n))),
+  failedCall('edit-1', 'Edit', 'calc.py', KINDS.edit, at(9, 12)),
+  failedCall('bash-5', 'Bash', 'python3 -m unittest 5', KINDS.bash, at(9, 17)),
+]
+// A section's box as drawn: from its title to its closing line, a one-run line found twice kept once.
+const boxOf = (lines: string[], title: string) => {
+  const from = lines.findIndex(line => line.startsWith(`╭─ ${title}`))
+  const to = lines.findIndex((line, i) => i > from && line.startsWith('╰'))
+  return lines.slice(from, to + 1).filter((line, i, all) => line !== all[i - 1]).map(line => line.trimEnd())
+}
+const kindKey = (tool: string, kind: string) => `perm/err/${hashText(`${tool}\0${kind}`)}`
+
+test('failed calls by kind, as the spec draws it', async ($, on) => {
+  mock.clock(on, { now: at(9, 30) })
+  const friction = { waitedOnPersonMs: 0, ranMs: 0, approvals: {} }
+  seed(on as never, { ...storedActivity(SEVEN_FAILURES), outcomes: { ok: 0, err: 7, deny: 0 }, friction })
+  const ui = await $.ui.mount(pane())
+  expect(await lineWith(ui, /failed \(/)).toMatch(/^ ✗ failed \(7\) {2}3 kinds +$/)
+  await ui.press({ key: 'perm/err' })
+  const kinds = (await linesOf(ui)).filter(line => /^ {5}✗ /.test(line))
+  expect(kinds).toEqual([
+    expect.stringMatching(/^ {5}✗ Bash {2}AssertionError: # != # +×5 {2}09:17 {2}$/),
+    expect.stringMatching(/^ {5}✗ Edit {2}String to replace not found in fi… ×1 {2}09:12 {2}$/),
+    expect.stringMatching(/^ {5}✗ Read {2}File does not exist\. Note: your .*… ×1 {2}09:04 {2}$/),
+  ])
+  await ui.press({ key: kindKey('Edit', KINDS.edit) })
+  console.log(`REFERENCE-FAILED\n${boxOf(await linesOf(ui), 'Permissions').join('\n')}\nREFERENCE-END`)
+  await ui.press({ key: kindKey('Edit', KINDS.edit) })
+  await ui.press({ key: 'perm/err' })
+  await ui.unmount()
+})
+
+test('a kind opened lists its calls, the latest first, and a call opens as before', async ($, on) => {
+  mock.clock(on, { now: at(9, 30) })
+  seed(on as never, { ...storedActivity(SEVEN_FAILURES), outcomes: { ok: 0, err: 7, deny: 0 } })
+  const ui = await $.ui.mount(pane())
+  await ui.press({ key: 'perm/err' })
+  const bash = kindKey('Bash', KINDS.bash)
+  await ui.press({ key: bash })
+  expect((await linesOf(ui)).filter(line => /^ {7}✗ Bash /.test(line)).map(line => /unittest (\d)/.exec(line)![1])).toEqual(['5', '4', '3', '2', '1'])
+  // a kind of one call opens the same way
+  await ui.press({ key: kindKey('Read', KINDS.read) })
+  expect(await lineWith(ui, /^ {7}✗ Read missing\.py/)).toBeDefined()
+  await ui.press({ key: `${kindKey('Read', KINDS.read)}/read-1` })
+  expect(await lineWith(ui, /├ error/)).toMatch(/File does not exist/)
+  await ui.press({ key: kindKey('Read', KINDS.read) })
+  await ui.press({ key: 'perm/err' })
+  await ui.unmount()
+})
+
+test('one kind has no count of kinds', async ($, on) => {
+  mock.clock(on, { now: at(9, 30) })
+  seed(on as never, { ...storedActivity(SEVEN_FAILURES.filter(t => t.tool === 'Bash').slice(0, 2)), outcomes: { ok: 0, err: 2, deny: 0 } })
+  const ui = await $.ui.mount(pane())
+  expect((await lineWith(ui, /failed \(/))!.trimEnd()).toBe(' ✗ failed (2)')
+  await ui.unmount()
+})
+
+test('failed calls no longer kept are counted as calls, not kinds', async ($, on) => {
+  mock.clock(on, { now: at(9, 30) })
+  seed(on as never, { ...storedActivity(SEVEN_FAILURES), outcomes: { ok: 0, err: 130, deny: 0 } })
+  const ui = await $.ui.mount(pane())
+  await ui.press({ key: 'perm/err' })
+  expect(await lineWith(ui, /not kept/)).toMatch(/^ {6}… 123 not kept +$/)
+  await ui.press({ key: 'perm/err' })
+  await ui.unmount()
+})
+
+test('every Permissions row is as wide as the pane at 36 and 60 columns, a long kind cut', async ($, on) => {
+  mock.clock(on, { now: at(9, 30) })
+  const long = failedCall('long-1', 'mcp__records__lookup', 'id 4711', `Record # not found ${'x'.repeat(100)}`, at(9, 20))
+  seed(on as never, { ...storedActivity([...SEVEN_FAILURES, long]), outcomes: { ok: 0, err: 8, deny: 0 } })
+  for (const columns of [36, 60]) {
+    const ui = await $.ui.mount(pane(columns, 60))
+    await ui.press({ key: 'perm/err' })
+    await ui.press({ key: kindKey('mcp__records__lookup', long.errorKind) })
+    const texts = (await ui.findAll({ type: 'Text' })).map(found => found.text ?? '')
+    expect([columns, texts.filter(text => cells(text) > columns)]).toEqual([columns, []])
+    const lines = await linesOf(ui, columns)
+    // narrow, the tool's long name leaves the kind no room: the calls under it say it
+    const kindRow = columns === 36 ? /^ {5}✗ records__lookup… ×1 {2}09:20 {2}$/ : /^ {5}✗ records__lookup {2}Record # not found x+… ×1 {2}09:20 {2}$/
+    expect([columns, lines.filter(line => /records__lookup/.test(line))])
+      .toEqual([columns, [expect.stringMatching(kindRow), expect.stringMatching(/^ {7}✗ records__lookup id.* auto {2}$/)]])
+    await ui.press({ key: kindKey('mcp__records__lookup', long.errorKind) })
+    await ui.press({ key: 'perm/err' })
+    await ui.unmount()
+  }
+})
+
+test('a call pressed under a kind stays, and the pane never draws past its height', async ($, on) => {
+  mock.clock(on, { now: at(9, 30) })
+  seed(on as never, { ...storedActivity(SEVEN_FAILURES), outcomes: { ok: 0, err: 7, deny: 0 } })
+  const ui = await $.ui.mount(pane(WIDTH, 14))
+  await ui.press({ key: 'perm/err' })
+  await ui.press({ key: kindKey('Edit', KINDS.edit) })
+  await ui.press({ key: `${kindKey('Edit', KINDS.edit)}/edit-1` })
+  const lines = await linesOf(ui)
+  expect(lines.length).toBeLessThanOrEqual(14)
+  expect(lines.some(line => /✗ Edit calc\.py/.test(line))).toBe(true)
+  await ui.press({ key: kindKey('Edit', KINDS.edit) })
+  await ui.press({ key: 'perm/err' })
+  await ui.unmount()
+})
+
+
+// ── Now: a station opened ───────────────────────────────────────────────────
+
+const shellCall = (id: string, summary: string, status: string, startedAt: number, runMs: number, waitedMs = 0) =>
+  ({ id, tool: 'Bash', summary, callHash: `h-${id}`, turn: 1, startedAt, ranAt: startedAt + waitedMs, durationMs: waitedMs + runMs, status })
+// Seven ended runs, the median 3.1s; and `npm run build` at work for 12 s.
+const SHELL_RUNS = [
+  shellCall('build', 'npm run build', 'ok', at(9, 12), 108_000),
+  shellCall('test', 'npm test', 'err', at(9, 17), 52_000),
+  shellCall('auth', 'npm test -- auth', 'ok', at(9, 20), 41_000),
+  shellCall('ls-1', 'ls', 'ok', at(9, 21), 3100),
+  shellCall('ls-2', 'ls', 'ok', at(9, 22), 3100),
+  shellCall('ls-3', 'ls', 'ok', at(9, 23), 2000),
+  shellCall('ls-4', 'ls', 'ok', at(9, 24), 1000),
+]
+const SHELL_AT_WORK = { id: 'dev', tool: 'Bash', summary: 'npm run build', callHash: 'h-dev', turn: 1, startedAt: at(9, 30) - 12_000, status: 'run' }
+const SHELL_TOTALS = { shell: { calls: 23, failed: 4, ranMs: 372_000 } }
+
+test('a station opened, as the spec draws it', async ($, on) => {
+  mock.clock(on, { now: at(9, 30) })
+  seed(on as never, { ...storedActivity([...SHELL_RUNS, SHELL_AT_WORK]), stations: SHELL_TOTALS })
+  const ui = await $.ui.mount(pane())
+  await ui.press({ key: 'station/shell' })
+  const lines = await linesOf(ui)
+  const at_ = lines.findIndex(line => /^ ● shell {3}Bash npm run build .* 23 +12s {2}$/.test(line))
+  expect(at_).toBeGreaterThanOrEqual(0)
+  expect(lines.slice(at_ + 1, at_ + 6)).toEqual([
+    expect.stringMatching(/^ {6}4 failed · 6m12s in all · typical 3\.1s +$/),
+    expect.stringMatching(/^ {6}slowest +$/),
+    expect.stringMatching(/^ {6}1m48s {2}✓ Bash npm run build +09:12 {2}$/),
+    expect.stringMatching(/^ {8}52s {2}✗ Bash npm test +09:17 {2}$/),
+    expect.stringMatching(/^ {8}41s {2}✓ Bash npm test -- auth +09:20 {2}$/),
+  ])
+  console.log(`REFERENCE-STATION\n${boxOf(lines, 'Now').join('\n')}\nREFERENCE-END`)
+  await ui.press({ key: 'station/shell' })
+  await ui.unmount()
+})
+
+test('a press on each kind of station; you, model and hooks are not buttons', async ($, on) => {
+  mock.clock(on, { now: at(9, 30) })
+  const tools = ['Bash', 'mcp__claude-in-chrome__navigate', 'WebFetch', 'mcp__docs__query', 'Agent', 'Skill', 'TodoWrite']
+    .map((tool, i) => ({ ...shellCall(`c${i}`, 'x', 'ok', at(9, i), 1000), tool }))
+  const stations = Object.fromEntries(tools.map(t => [stationOf(t.tool), { calls: 1, failed: 0, ranMs: 1000 }]))
+  seed(on as never, { ...storedActivity([...tools, { ...SHELL_AT_WORK, id: 'first', tool: 'Grep', summary: 'TODO' }]), stations, steps: [timedStep(1, 400)], reqCounts: { main: 1 } })
+  const ui = await $.ui.mount(pane())
+  for (const station of ['browser', 'web', 'mcp', 'agents', 'skills', 'other', 'shell']) {
+    await ui.press({ key: `station/${station}` })
+    const lines = await linesOf(ui)
+    const row = lines.findIndex(line => new RegExp(`^ · ${station} `).test(line))
+    // one ended call: its run in all, nothing typical, no slowest
+    expect([station, lines[row + 1]]).toEqual([station, expect.stringMatching(/^ {6}1\.0s in all +$/)])
+    expect([station, lines.some(line => /slowest/.test(line))]).toEqual([station, false])
+    await ui.press({ key: `station/${station}` })
+  }
+  // files is at work with its first call: nothing has ended there yet
+  await ui.press({ key: 'station/files' })
+  expect(await lineWith(ui, /no call ended yet/)).toMatch(/^ {6}no call ended yet +$/)
+  await ui.press({ key: 'station/files' })
+  expect(await lineWith(ui, /· model/)).toMatch(/^ {2}· model /)
+  await ui.unmount()
+})
+
+test('a slowest call opens as a call does', async ($, on) => {
+  mock.clock(on, { now: at(9, 30) })
+  seed(on as never, { ...storedActivity([...SHELL_RUNS, SHELL_AT_WORK]), stations: SHELL_TOTALS })
+  const ui = await $.ui.mount(pane())
+  await ui.press({ key: 'station/shell' })
+  await ui.press({ key: 'station/shell/test' })
+  expect(await lineWith(ui, /├ input/)).toMatch(/├ input {4}Bash npm test/)
+  expect(await lineWith(ui, /├ ran/)).toMatch(/├ ran +52s/)
+  await ui.press({ key: 'station/shell' })
+  await ui.unmount()
+})
+
+test('a wait for approval is left out of a run', async ($, on) => {
+  const clock = mock.clock(on, { now: at(9, 0) })
+  quietTools(on as never, () => ({ decision: 'ask', reason: 'Bash needs approval' }))
+  const events = $ as unknown as ToolEvents
+  const run = async (id: string, waitedMs: number, ms: number) => {
+    const call = { tool_name: 'Bash', tool_input: { command: id }, tool_use_id: id }
+    await events.tool.check({ tool: 'Bash', input: call.tool_input, tool_use_id: id, approver: 'person' } as never)
+    await clock.advance(waitedMs + ms)
+    await events.classic.PostToolUse({ ...call, duration_ms: ms, tool_response: '' } as never)
+  }
+  await run('deploy', 5000, 1000)
+  await run('build', 0, 2000)
+  const ui = await $.ui.mount(pane())
+  await ui.press({ key: 'station/shell' })
+  expect(await lineWith(ui, /in all/)).toMatch(/^ {6}3\.0s in all +$/)
+  expect((await linesOf(ui)).filter(line => /^ {6}\s*\d\.\ds {2}✓/.test(line)).map(line => line.trim().split(' ')[0])).toEqual(['2.0s', '1.0s'])
+  await ui.press({ key: 'station/shell' })
+  await ui.unmount()
+})
+
+test('an open station whose call ends in a tight pane stays, and the layout does not move', async ($, on) => {
+  const clock = mock.clock(on, { now: at(9, 0) })
+  quietTools(on as never)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  const events = $ as unknown as ToolEvents
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  for (const id of ['a', 'b']) {
+    await events.tool.check({ tool: 'Bash', input: { command: id }, tool_use_id: id } as never)
+    await clock.advance(1000)
+    await events.classic.PostToolUse({ tool_name: 'Bash', tool_input: { command: id }, tool_use_id: id, duration_ms: 1000, tool_response: '' } as never)
+  }
+  await events.tool.check({ tool: 'Bash', input: { command: 'npm run dev' }, tool_use_id: 'tu-dev' } as never)
+  const ui = await $.ui.mount(pane(WIDTH, 24))
+  await ui.press({ key: 'station/shell' })
+  const frames = async () => (await linesOf(ui)).filter(line => /^╭─/.test(line)).map(line => line.split(' ')[1])
+  const before = await frames()
+  expect(await lineWith(ui, /in all/)).toBeDefined()
+  await clock.advance(3000)
+  await events.classic.PostToolUse({ tool_name: 'Bash', tool_input: { command: 'npm run dev' }, tool_use_id: 'tu-dev', duration_ms: 3000, tool_response: '' } as never)
+  const lines = await linesOf(ui)
+  expect(lines.some(line => /^ · shell {3}Bash npm run dev/.test(line))).toBe(true)
+  expect(await lineWith(ui, /in all/)).toMatch(/5\.0s in all/)
+  expect(await frames()).toEqual(before)
+  expect(lines.length).toBeLessThanOrEqual(24)
+  await ui.press({ key: 'station/shell' })
+  await ui.unmount()
+})
+
+test('a pane too short for the open rows keeps the pressed call, and never draws past its height', async ($, on) => {
+  mock.clock(on, { now: at(9, 30) })
+  seed(on as never, { ...storedActivity([...SHELL_RUNS, SHELL_AT_WORK]), stations: SHELL_TOTALS })
+  const ui = await $.ui.mount(pane(WIDTH, 14))
+  await ui.press({ key: 'station/shell' })
+  await ui.press({ key: 'station/shell/auth' })
+  const lines = await linesOf(ui)
+  expect(lines.length).toBeLessThanOrEqual(14)
+  expect(lines.some(line => /41s {2}✓ Bash npm test -- auth/.test(line))).toBe(true)
+  await ui.press({ key: 'station/shell' })
+  await ui.unmount()
+})
+
+test('every Now row is as wide as the pane at 36 and 60 columns, a station open', async ($, on) => {
+  mock.clock(on, { now: at(9, 30) })
+  seed(on as never, { ...storedActivity([...SHELL_RUNS, SHELL_AT_WORK]), stations: SHELL_TOTALS })
+  for (const columns of [36, 60]) {
+    const ui = await $.ui.mount(pane(columns, 40))
+    await ui.press({ key: 'station/shell' })
+    const texts = (await ui.findAll({ type: 'Text' })).map(found => found.text ?? '')
+    expect([columns, texts.filter(text => cells(text) > columns)]).toEqual([columns, []])
+    const lines = await linesOf(ui, columns)
+    // packed over two lines where one does not hold it
+    const summary = columns === 36 ? [/^ {6}4 failed · 6m12s in all +$/, /^ {6}typical 3\.1s +$/] : [/^ {6}4 failed · 6m12s in all · typical 3\.1s +$/]
+    expect([columns, summary.map(pattern => lines.some(line => pattern.test(line)))]).toEqual([columns, summary.map(() => true)])
+    expect([columns, lines.some(line => /1m48s {2}✓ Bash npm/.test(line))]).toEqual([columns, true])
+    await ui.press({ key: 'station/shell' })
+    await ui.unmount()
+  }
+})
+
+// ── final review fixes ──────────────────────────────────────────────────────
+
+test('pure: a very long line is read in a moment', () => {
+  // contract bytecode: a 60 KB run of word characters, zeros all through it
+  const line = `Error: transaction={"data":"0x${'6080604052348015600f57'.repeat(2_800)}"}`
+  const startedAt = Date.now()
+  expect(errorKindOf(`Exit code 1\n${line}`)).toMatch(/^Error: transaction=\{"data":"#/)
+  expect(Date.now() - startedAt).toBeLessThan(200)
+})
+
+test("pure: a zero beside an exception's name is not a count", () => {
+  expect(errorKindOf('Traceback (most recent call last):\nAssertionError: 0 != 3\n\nFAILED (failures=1)')).toBe('AssertionError: # != #')
+  expect(errorKindOf('Traceback (most recent call last):\n  File "/srv/a.py", line 3, in f\nKeyError: 0')).toBe('KeyError: #')
+  expect(errorKindOf('ValueError: 0 is not in list')).toBe('ValueError: # is not in list')
+  expect(errorKindOf('Record 0 not found')).toBe('Record # not found')
+})
+
+test('a call asked about and failing before it ran is refused: no kind, no failure', async ($, on) => {
+  mock.clock(on, { now: 1_000_000 })
+  const stateOf = watchState(on as never)
+  quietTools(on as never, () => ({ decision: 'ask', reason: 'Bash needs approval' }))
+  const events = $ as unknown as ToolEvents
+  await events.tool.check({ tool: 'Bash', input: { command: 'rm x' }, tool_use_id: 'tu-rm', approver: 'person' } as never)
+  await events.classic.PostToolUseFailure({ tool_name: 'Bash', tool_input: { command: 'rm x' }, tool_use_id: 'tu-rm', error: 'The user said no' } as never)
+  const a = stateOf()
+  expect(a.tools[0]).toMatchObject({ status: 'deny' })
+  expect(a.tools[0]!.errorKind).toBeUndefined()
+  expect(a.stations.shell).toEqual({ calls: 1, failed: 0, ranMs: 0 })
+})
+
+test('an opened station with nothing else to say says its run in all', async ($, on) => {
+  mock.clock(on, { now: at(9, 30) })
+  const quickRead = { ...shellCall('quick', 'a.ts', 'ok', at(9, 1), 20), tool: 'Read' }
+  const refused = { ...shellCall('no', 'rm x', 'deny', at(9, 2), 0), ranAt: undefined, durationMs: 10 }
+  seed(on as never, { ...storedActivity([quickRead, refused]), stations: { files: { calls: 1, failed: 0, ranMs: 20 }, shell: { calls: 1, failed: 0, ranMs: 0 } } })
+  const ui = await $.ui.mount(pane())
+  for (const station of ['files', 'shell']) {
+    await ui.press({ key: `station/${station}` })
+    const lines = await linesOf(ui)
+    const row = lines.findIndex(line => new RegExp(`^ [·⊘] ${station} `).test(line))
+    expect([station, lines[row + 1]]).toEqual([station, expect.stringMatching(/^ {6}0\.0s in all +$/)])
+    await ui.press({ key: `station/${station}` })
+  }
+  await ui.unmount()
+})
+
+// ── spec 2 review fixes ─────────────────────────────────────────────────────
+
+test('pure: every terminal control sequence comes off, not only colours', () => {
+  expect(errorKindOf('\u001b[2K\u001b[1Gnpm error code ELIFECYCLE')).toBe('npm error code ELIFECYCLE')
+  expect(errorKindOf('\u001b[?25lerror: build failed\u001b[?25h')).toBe('error: build failed')
+})
+
+test('pure: an ISO timestamp is masked whole, so the hour makes no new kind', () => {
+  const kind = '# ERROR db timeout after #s'
+  expect(errorKindOf('2026-12-16T09:17:03.123Z ERROR db timeout after 30s')).toBe(kind)
+  expect(errorKindOf('2026-12-16T10:02:44Z ERROR db timeout after 30s')).toBe(kind)
+  expect(errorKindOf('2026-12-16T10:02:44 ERROR db timeout after 30s')).toBe(kind)
+  expect(errorKindOf('2026-12-16T10:02:44+01:00 ERROR db timeout after 30s')).toBe(kind)
 })
