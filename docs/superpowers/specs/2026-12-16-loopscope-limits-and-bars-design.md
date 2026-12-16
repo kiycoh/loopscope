@@ -1,7 +1,7 @@
 # loopscope: limit windows with their pace, bars in Turns, Files and Now
 
 Status: owner's decisions of 2026-12-16, taken in conversation on the samples of the
-[research](../../research/2026-12-16-kozmos-and-kilimcinin.md). Built, not released (see As built). First of three: then
+[research](../../research/2026-12-16-kozmos-and-kilimcinin.md). Released in 0.10.0 (see As built). First of three: then
 [failures by kind and stations](2026-12-16-loopscope-failures-and-stations-design.md), then
 [lanes](2026-12-16-loopscope-turn-lanes-design.md).
 
@@ -180,8 +180,7 @@ repository with an upstream, the curve after a compaction or with its mark alone
 
 ## As built
 
-2026-12-16, in a detached worktree at de42b01 (`../loopscope-limits-and-bars`), not committed and not yet copied
-here. `claude plugin test .`: 149 pass (111 before); `claude plugin validate . --profile directory` passes with no
+2026-12-16, in a detached worktree at de42b01 (`../loopscope-limits-and-bars`). `claude plugin test .`: 149 pass (111 before); `claude plugin validate . --profile directory` passes with no
 warning. The coordinator's answers (Q1–Q11) are built as given.
 
 - **Limits**: `hooks/limits.ts` (`limitWindow`, `limitBarCells`) and `limitsSection`. The layouts are tried in this

@@ -1,7 +1,7 @@
 # loopscope: a turn's agents as lanes, with what each spent
 
 Status: owner's decisions of 2026-12-16, taken in conversation on the samples of the
-[research](../../research/2026-12-16-kozmos-and-kilimcinin.md). Built, not released. Last of three, after
+[research](../../research/2026-12-16-kozmos-and-kilimcinin.md). Released in 0.10.0. Last of three, after
 [failures and stations](2026-12-16-loopscope-failures-and-stations-design.md).
 
 ## Decisions (owner, 2026-12-16)
@@ -120,7 +120,7 @@ So most lanes would be a sliver. The owner decided: a turn's lanes run to its la
 ## As built
 
 2026-12-16, in the worktree `../loopscope-limits-and-bars` on top of failures and stations and the review of specs 1
-and 2, not committed. `claude plugin test .`: 220 pass (191 before; 218 before the final review); `claude plugin validate . --profile
+and 2. `claude plugin test .`: 220 pass (191 before; 218 before the final review); `claude plugin validate . --profile
 directory`: passed, its output as before.
 
 **The record** (`hooks/lanes.ts`, pure, as `limits.ts` and `failures.ts` are):

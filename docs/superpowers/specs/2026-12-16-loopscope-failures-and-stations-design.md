@@ -1,7 +1,7 @@
 # loopscope: failures by kind, a station opened
 
 Status: owner's decisions of 2026-12-16, taken in conversation on the samples of the
-[research](../../research/2026-12-16-kozmos-and-kilimcinin.md). Not built. Second of three, after
+[research](../../research/2026-12-16-kozmos-and-kilimcinin.md). Released in 0.10.0. Second of three, after
 [limits and bars](2026-12-16-loopscope-limits-and-bars-design.md).
 
 ## Decisions (owner, 2026-12-16)
@@ -104,7 +104,7 @@ runs.
 
 ## As built
 
-2026-12-16, in the worktree `../loopscope-limits-and-bars` on top of limits and bars, not committed.
+2026-12-16, in the worktree `../loopscope-limits-and-bars` on top of limits and bars.
 `claude plugin test .`: 178 pass (149 before); 191 after the review of specs 1 and 2; `claude plugin validate . --profile directory`: passed.
 
 **The capture**, all on haiku, in a scratch clone, Claude Code 2.1.348:
