@@ -3,16 +3,18 @@ import type { EngineInterface, Register, SessionContextBreakdown, TurnStepChunk 
 
 import type {
   Activity, AgentRow, Billing, Branch, CacheState, Compaction, ContextState, FileRow, Friction, HookCost, LiveStep, LoopTotals, OpenedDiff, Permission,
-  Phase, RepositoryFiles, StationTotals, StepRow, ToolRow, Totals, TurnRow,
+  Phase, RepositoryFiles, StationTotals, StepRow, ToolRow, Totals, TurnLanes, TurnRow,
 } from '../types'
 import { branchOf, changedFilesOf, foldersWritten, hunksOf, MAX_CHANGED_FILES, printable, signaturesOf, trackFiles, type ChangedFile } from './files'
 import { errorKindOf, inputErrorOf } from './failures'
+import { FIRST_STEP_MS, laneCells, markFailure, paintSpan, scaleMarks, type LaneKind, type TurnBounds } from './lanes'
 import { limitBarCells, limitWindow, wholePercent, WINDOW_MS, type LimitWindow, type WindowState } from './limits'
 import { byUrgency, isActive, isRow, keysToDelete, PEER_PREFIX, projectOf, stateKind, type PeerRow } from './sessions'
 
 const PANE = 'loopscope'
 const DIFF_PANE = 'loopscope-diff'
-const MAX_LIVE = 6
+// Requests streaming at once that are kept: `main` and a turn's agents with a lane each paint theirs while they run.
+const MAX_LIVE = 16
 const MAX_STEPS = 40
 const MAX_TOOLS = 120
 const MAX_AGENTS = 30
@@ -41,6 +43,9 @@ const MAX_COMPACTIONS = 5
 // The curve in Context is of the latest this many moves of the fill.
 const MAX_CONTEXT_FILLS = 400
 const MAX_TURNS = 30
+// A turn's lanes: `main` and its first agents, for the latest turns.
+const MAX_LANE_AGENTS = 12
+const MAX_LANE_TURNS = 10
 // A call's arguments in short are kept to this length: every write of the state carries every row.
 const MAX_SUMMARY_CHARS = 1000
 // An open tool row shows its whole input over this many lines at most.
@@ -73,7 +78,7 @@ const EMPTY: Activity = {
   compactions: [], contextFills: [], hooks: [], files: [], turns: [],
 }
 // Change the tag when Activity's fields change: an old stored value is declined.
-const activity = atom({ plugin: 'loopscope', key: 'activity' } as const, EMPTY, { shape: 'activity-16' })
+const activity = atom({ plugin: 'loopscope', key: 'activity' } as const, EMPTY, { shape: 'activity-17' })
 const tick = atom({ plugin: 'loopscope', key: 'tick' } as const, 0)
 const peers = atom({ plugin: 'loopscope', key: 'peers' } as const, [] as PeerRow[])
 const openedDiff = atom({ plugin: 'loopscope', key: 'openedDiff' } as const, null as OpenedDiff | null)
@@ -331,12 +336,19 @@ function observe(live: LiveStep, chunk: TurnStepChunk): boolean {
 
 const PHASE_OF_CHUNK: Partial<Record<TurnStepChunk['kind'], Phase>> = { thinking: 'thinking', text: 'writing', tool: 'calling' }
 
-/** Ends the live step's phase at `at`: thinking counts as think, text and tool calls as write, the rest as the wait. */
-function closePhase(live: LiveStep, at: number): void {
+type PhaseSpan = { phase: Phase; from: number; to: number }
+
+/**
+ * Ends the live step's phase at `at`: thinking counts as think, text and tool calls as write, the rest as the wait.
+ * The phase as it went, for its lane.
+ */
+function closePhase(live: LiveStep, at: number): PhaseSpan {
+  const span = { phase: live.phase, from: live.phaseSince, to: at }
   const ms = Math.max(0, at - live.phaseSince)
   if (live.phase === 'thinking') live.thinkMs += ms
   else if (live.phase === 'writing' || live.phase === 'calling') live.writeMs += ms
   live.phaseSince = at
+  return span
 }
 
 function loopTotals(a: Activity, agentId?: string): Totals {
@@ -423,10 +435,61 @@ const changeTool = (a: Activity, id: string, change: (t: ToolRow) => ToolRow): A
   tools: a.tools.map(t => (t.id === id ? change(t) : t)),
 })
 
-// A person answered the ask: not the host, and not auto mode's classifier.
-const isPersonApproval = (t: ToolRow) =>
-  t.ranAt !== undefined && t.permission?.decision === 'ask' && t.permission.approver === 'person'
+// A person was asked: not the host, and not auto mode's classifier.
+const isPersonAsk = (t: ToolRow) =>
+  t.permission?.decision === 'ask' && t.permission.approver === 'person'
   && (t.permission.judge === undefined || t.permission.judge.decision === 'ask')
+// A person answered the ask, and the call ran.
+const isPersonApproval = (t: ToolRow) => t.ranAt !== undefined && isPersonAsk(t)
+
+// ── lanes ──
+
+const LANE_OF_PHASE: Record<Phase, LaneKind> = { waiting: 'w', thinking: 't', writing: 'o', calling: 'o' }
+
+/** The turn a loop's lane is in: main's in the given one, an agent's in the one it belongs to; none for an unknown agent. */
+const laneTurn = (a: Activity, agentId: string | undefined, turn: number): number | undefined =>
+  agentId === undefined ? turn : a.agents.find(row => row.agentId === agentId)?.turn
+
+/** A loop's row among a turn's lanes: `main`'s has no id. */
+const laneRow = (lanes: TurnLanes, agentId: string | undefined): number => lanes.rows.findIndex(row => row.agentId === agentId)
+
+/**
+ * `paint` on a loop's lane, `main`'s up to its turn's end, an agent's past it too: one in the background goes on. The
+ * activity as it was when the loop has no lane. It rides the update that counts a request or a call: a lane it cannot
+ * paint is left as it was, and the count stands.
+ */
+function onLane(a: Activity, agentId: string | undefined, turn: number, paint: (lanes: TurnLanes, row: number, bounds: TurnBounds) => TurnLanes): Activity {
+  try {
+    const inTurn = laneTurn(a, agentId, turn)
+    const t = a.turns.find(row => row.turn === inTurn)
+    if (t?.lanes === undefined) return a
+    const lanes = t.lanes
+    const row = laneRow(lanes, agentId)
+    if (row < 0) return a
+    const bounds = { startedAt: t.startedAt, endsAt: row > 0 || t.durationMs === undefined ? undefined : t.startedAt + t.durationMs }
+    return withTurn(a, t.turn, turnRow => ({ ...turnRow, lanes: paint(lanes, row, bounds) }))
+  } catch {
+    return a
+  }
+}
+
+/** A request's phases on its loop's lane: the wait, thinking, and writing or a call's input as write. */
+const paintRequest = (a: Activity, row: StepRow, spans: readonly PhaseSpan[]): Activity =>
+  onLane(a, row.agentId, row.turn, (lanes, i, bounds) =>
+    spans.reduce((painted, span) => paintSpan(painted, i, bounds, span.from, span.to, LANE_OF_PHASE[span.phase]), lanes))
+
+/** A call on its loop's lane: a person's ask until it ran (or ended), its run as calling, a failure at its end. */
+const paintCall = (a: Activity, t: ToolRow, endedAt: number): Activity =>
+  onLane(a, t.agentId, t.turn, (lanes, i, bounds) => {
+    const asked = isPersonAsk(t) ? paintSpan(lanes, i, bounds, t.startedAt, t.ranAt ?? endedAt, 'y') : lanes
+    const ran = t.ranAt === undefined ? asked : paintSpan(asked, i, bounds, t.ranAt, endedAt, 'c')
+    return t.status === 'err' ? markFailure(ran, i, bounds, endedAt) : ran
+  })
+
+/** A spawned agent's lane in its turn, among the first: one refused has none, one resumed in its own turn has its lane. */
+const withAgentLane = (lanes: TurnLanes, ag: AgentRow): TurnLanes =>
+  ag.agentId === undefined || laneRow(lanes, ag.agentId) >= 0 || lanes.rows.length >= 1 + MAX_LANE_AGENTS ? lanes
+    : { ...lanes, rows: [...lanes.rows, { agentId: ag.agentId, samples: '' }] }
 
 export function addFriction(f: Friction, t: ToolRow, durationMs: number): Friction {
   if (t.ranAt === undefined) return f
@@ -510,11 +573,11 @@ function endTool(a: Activity, id: string, now: number, end: ToolEnd): Activity {
   }
   // A station's failures, as `outcomes` counts them: whether or not the run's time is known.
   const counted = before.agentId === undefined && status === 'err' ? withStation(a, before.tool, s => ({ ...s, failed: s.failed + 1 })) : a
-  const ended = withLoop(
+  const ended = paintCall(withLoop(
     { ...changeTool(counted, id, () => done), friction: addFriction(a.friction, done, durationMs), outcomes: { ...a.outcomes, [status]: a.outcomes[status] + 1 } },
     before.agentId,
     t => ({ ...t, tools: t.tools + 1, toolErrors: t.toolErrors + (status === 'err' ? 1 : 0) }),
-  )
+  ), done, now)
   // The main thread's time split: a subagent's own calls count inside its Agent call.
   if (before.agentId !== undefined || ranAt === undefined) return ended
   const waitedMs = ranAt - before.startedAt
@@ -965,6 +1028,8 @@ type Row = {
   key?: string
   /** The path a press opens, when it is not the row's own key: an item shown in Turns. */
   target?: string
+  /** The path a press of the open row goes back to, when no row has its parent's: a turn's agent. */
+  closedTo?: string
   /** A press opens rows under it rather than details. */
   opens?: boolean
   line: Line
@@ -1898,24 +1963,22 @@ function callItem(v: View, t: ToolRow, key: string): Row {
   }
 }
 
-function agentItem(v: View, ag: AgentRow, key: string): Row {
+function agentItem(v: View, ag: AgentRow, key: string, line: Line, right: Line): Row {
   const spent = ag.agentId === undefined ? undefined : v.a.loops.find(l => l.agentId === ag.agentId)
   const prompt = spent ? promptOf(spent) : 0
   return {
     key,
-    line: [
-      seg(`${ITEM}${STATUS_ICON[ag.status === 'deny' ? 'deny' : ag.status]} `, { color: statusColor(ag.status) }),
-      seg(`${ag.type}  `),
-      seg(ag.description, { dim: ag.status !== 'run' }),
-    ],
-    right: [
-      ...(v.a.billing === 'plan' && ag.tokens !== undefined ? [dim(`${k(ag.tokens)} tokens  `)]
-        : ag.costUsd === undefined || !isBilledInDollars(v.a.billing) ? [] : [dim(`${usd(ag.costUsd)}  `)]),
-      seg(secs(ag.durationMs ?? v.now - ag.startedAt), { dim: ag.status !== 'run' }),
-    ],
+    // Closed, back to its turn: the turn's agents are no group of their own.
+    closedTo: parentPath(parentPath(key)),
+    line,
+    right,
     details: [
+      // Its task first: the lane leaves no room for it on the row.
+      detail('task', ag.description),
       detail('model', `${ag.model ? shortModel(ag.model) : '?'}${ag.isBackground ? ' · background' : ''}`),
       spent && detail('requests', `${spent.requests} · out ${k(spent.output)} · prompt ${k(prompt)} (${pct(spent.cacheRead, prompt)}% cached)`),
+      // The engine's own count, the one the agent limit reads.
+      ag.tokens !== undefined && detail('engine', `${k(ag.tokens)} tokens`),
       spent && spent.tools > 0 && detail('tools', `${spent.tools}${spent.toolErrors > 0 ? `, ${spent.toolErrors} failed` : ''}`),
       v.a.billing === 'plan' && ag.costUsd !== undefined && detail('cost', listPriceDetail(ag.costUsd)),
       ag.briefChars !== undefined && detail('handoff', `brief ${k(ag.briefChars)} chars${ag.reportChars === undefined ? '' : ` · report ${k(ag.reportChars)} chars`}`),
@@ -1978,7 +2041,121 @@ function timeRows(t: TurnRow, width: number): Line[] {
   return [bar, ...packedLines(names, width, '  ')]
 }
 
-/** An open turn's rows: its time as a bar, then a row per group, the open group's items under it. */
+// A lane's name field, from this many columns with the agents' figures beside the lanes; the name and lane alone below.
+const LANE_NAME_CELLS = 11
+const LANE_NAME_CELLS_NARROW = 9
+const MIN_COLUMNS_FOR_LANE_FIGURES = 56
+// An agent started by another is drawn this many levels in at most.
+const MAX_LANE_LEVELS = 3
+const LANE_STYLE: Record<string, Style> = Object.fromEntries(['w', 't', 'o', 'c', 'y'].map((kind, i) => [kind, TIME_PARTS[i]!.style]))
+
+/** A lane's cells drawn: `━` in the bar's colors, a failure `✗` in error. */
+function laneSegs(laneText: string): Line {
+  return (laneText.match(/(.)\1*/g) ?? []).map(run =>
+    run[0] === 'x' ? seg('✗'.repeat(run.length), { color: 'error' })
+    : run[0] === ' ' ? seg(run)
+    : seg('━'.repeat(run.length), LANE_STYLE[run[0]!]))
+}
+
+/** An agent's figure: the engine's dollars when billed in dollars, else all its requests' tokens; none unknown. */
+function agentFigure(v: View, ag: AgentRow): { value: number; text: string } | undefined {
+  if (isBilledInDollars(v.a.billing)) return ag.costUsd === undefined ? undefined : { value: ag.costUsd, text: usd(ag.costUsd) }
+  const loop = ag.agentId === undefined ? undefined : v.a.loops.find(l => l.agentId === ag.agentId)
+  return loop === undefined ? undefined : { value: tokensIn(loop) + loop.output, text: k(tokensIn(loop) + loop.output) }
+}
+
+/**
+ * A turn's agents in drawing order: each one started by another of the turn under it, a level further in. Siblings the
+ * costliest first once the turn and its agents have ended, those with no figure last; while any runs, by start, so rows
+ * keep their place: an agent in the background goes on after its turn.
+ */
+function turnAgents(v: View, t: TurnRow): { ag: AgentRow; level: number }[] {
+  const agents = v.a.agents.filter(ag => ag.turn === t.turn)
+  const ids = new Set(agents.flatMap(ag => (ag.agentId === undefined ? [] : [ag.agentId])))
+  const figures = new Map(agents.map(ag => [ag, agentFigure(v, ag)?.value ?? -1]))
+  const isSettled = t.durationMs !== undefined && !agents.some(ag => ag.status === 'run')
+  const order = (x: AgentRow, y: AgentRow) => (isSettled ? figures.get(y)! - figures.get(x)! : 0) || x.startedAt - y.startedAt
+  const under = (parent: string | undefined, level: number): { ag: AgentRow; level: number }[] => agents
+    .filter(ag => (parent === undefined ? ag.parentAgentId === undefined || !ids.has(ag.parentAgentId) : ag.parentAgentId === parent))
+    .sort(order)
+    .flatMap(ag => [{ ag, level }, ...(ag.agentId === undefined ? [] : under(ag.agentId, Math.min(MAX_LANE_LEVELS, level + 1)))])
+  return under(undefined, 0)
+}
+
+/**
+ * A turn's lanes with what has not ended painted to now: each request as the phase it is in, each call at work as
+ * calling, or as yours while it waits on your answer. A copy, drawn and never written. Once the turn has ended, only
+ * its agents still running are painted.
+ */
+function liveLanes(v: View, t: TurnRow): TurnLanes | undefined {
+  const { a, now } = v
+  if (t.lanes === undefined) return undefined
+  let lanes = t.lanes
+  const paint = (agentId: string | undefined, turn: number, from: number, kind: LaneKind) => {
+    if (laneTurn(a, agentId, turn) !== t.turn) return
+    const isAtWork = agentId === undefined ? t.durationMs === undefined : a.agents.some(ag => ag.agentId === agentId && ag.status === 'run')
+    if (!isAtWork) return
+    const row = laneRow(lanes, agentId)
+    if (row >= 0) lanes = paintSpan(lanes, row, { startedAt: t.startedAt }, from, now, kind)
+  }
+  for (const l of a.live) paint(l.agentId, l.turn, l.phaseSince, LANE_OF_PHASE[l.phase])
+  const asked = new Set(a.waiting === undefined ? [] : openAsks(a).map(c => c.id))
+  for (const c of a.tools.filter(c => c.status === 'run')) {
+    if (asked.has(c.id)) paint(c.agentId, c.turn, c.startedAt, 'y')
+    else paint(c.agentId, c.turn, c.ranAt ?? c.startedAt, 'c')
+  }
+  return lanes
+}
+
+/**
+ * A turn's agents as rows, each its name, its lane, then its figure and time; with lanes, a scale with `main`'s lane
+ * beneath it as one row, so the two are kept or cut together.
+ */
+function laneRows(v: View, t: TurnRow, lanes: TurnLanes | undefined): { head?: Row; agents: Row[] } {
+  const inner = v.width - (v.isFramed ? 4 : 2)
+  const hasFigures = v.width >= MIN_COLUMNS_FOR_LANE_FIGURES
+  const field = hasFigures ? LANE_NAME_CELLS : LANE_NAME_CELLS_NARROW
+  const ordered = turnAgents(v, t)
+  const timeOf = (ag: AgentRow) => secs(ag.durationMs ?? v.now - ag.startedAt)
+  // Widths over every agent of the turn, the rows not drawn too: opening one past eight moves no lane.
+  const figures = ordered.map(({ ag }) => agentFigure(v, ag)?.text ?? '')
+  const figureCells = Math.max(0, ...figures.map(cells))
+  const timeCells = Math.max(0, ...ordered.map(({ ag }) => cells(timeOf(ag))))
+  const figuresCells = hasFigures && ordered.length > 0 ? (figureCells > 0 ? figureCells + 2 : 0) + timeCells : 0
+  const laneWidth = Math.max(0, inner - cells(GROUP) - field - (figuresCells > 0 ? figuresCells + 2 : 0))
+  // To the last agent's end: one in the background goes on after the turn.
+  const endOf = (ag: AgentRow) => (ag.status === 'run' ? v.now : ag.startedAt + (ag.durationMs ?? 0))
+  const span = Math.max(1, t.durationMs ?? v.now - t.startedAt, ...ordered.map(({ ag }) => endOf(ag) - t.startedAt))
+  const laneOf = (samples: string | undefined) =>
+    laneSegs(lanes === undefined || samples === undefined ? ' '.repeat(laneWidth) : laneCells(samples, lanes.stepMs, span, laneWidth))
+  // The name cut to its field less one cell: the field's last cell stays blank, and no name touches its lane.
+  const nameField = (name: Line) => {
+    const cut = fit(name, field - 1)
+    return [...cut, seg(' '.repeat(field - lineCells(cut)))]
+  }
+  const rows = ordered.map(({ ag, level }, i): Row => {
+    const icon = ag.status === 'failed' || ag.status === 'stopped' || ag.status === 'deny'
+      ? [seg(`${STATUS_ICON[ag.status]} `, { color: statusColor(ag.status) })] : []
+    const name = [seg(level === 0 ? '' : `${'  '.repeat(level - 1)}└ `), ...icon, seg(ag.type)]
+    const line = [seg(GROUP), ...nameField(name), ...laneOf(ag.agentId === undefined ? undefined : lanes?.rows.find(row => row.agentId === ag.agentId)?.samples)]
+    const right = figuresCells === 0 ? [] : [
+      ...(figureCells > 0 ? [dim(`${figures[i]!.padStart(figureCells)}  `)] : []),
+      seg(timeOf(ag).padStart(timeCells), { dim: ag.status !== 'run' }),
+    ]
+    // By the agent: a workflow's share one tool call, a fork may have none. One refused has no id.
+    return agentItem(v, ag, `turn:${t.turn}/agents/${ag.agentId ?? ag.toolUseId}`, line, right)
+  })
+  const head = lanes === undefined ? undefined : {
+    line: [seg(GROUP + ' '.repeat(field)), dim(scaleMarks(span, laneWidth))],
+    notes: [[seg(GROUP), seg('main'.padEnd(field)), ...laneOf(lanes.rows[0]?.samples)]],
+  }
+  return { head, agents: groupItems(rows, v.open, t.agents) }
+}
+
+/**
+ * An open turn's rows: its time as a bar, then a row per group, the open group's items under it. With agents, a row
+ * each; with their lanes too, `main`'s lane stands in for the bar, and the bar's names follow the agents.
+ */
 function turnChildren(v: View, t: TurnRow): Row[] {
   const { a, open } = v
   const base = `turn:${t.turn}`
@@ -1990,11 +2167,13 @@ function turnChildren(v: View, t: TurnRow): Row[] {
       items: () => a.steps.filter(s => s.turn === t.turn).map(s => requestItem(v, s, `${base}/requests/${s.key}`)) },
     { name: 'calls', count: t.calls, label: `${t.calls}`,
       items: () => a.tools.filter(c => c.turn === t.turn).reverse().sort(failedFirst).map(c => callItem(v, c, `${base}/calls/${c.id}`)) },
-    { name: 'agents', count: t.agents, label: `${t.agents}`,
-      items: () => a.agents.filter(ag => ag.turn === t.turn).map(ag => agentItem(v, ag, `${base}/agents/${ag.toolUseId}`)) },
     { name: 'hooks', count: hooks.length, label: `${runs} runs · ${secs(hooks.reduce((n, hook) => n + hook.ms, 0))}`, items: () => hooks.map(hookItem) },
   ]
-  const rows: Row[] = timeRows(t, v.width - (v.isFramed ? 4 : 2) - cells(GROUP)).map(line => ({ line: [seg(GROUP), ...line] }))
+  const bar: Row[] = timeRows(t, v.width - (v.isFramed ? 4 : 2) - cells(GROUP)).map(line => ({ line: [seg(GROUP), ...line] }))
+  const lanes = t.agents === 0 ? undefined : laneRows(v, t, liveLanes(v, t))
+  const rows: Row[] = lanes === undefined ? bar
+    : lanes.head === undefined ? [...bar, ...lanes.agents]
+    : [lanes.head, ...lanes.agents, ...bar.slice(1)]
   // Only the latest requests are kept: the share is the turn's own counter's.
   const cached = t.tokensIn > 0 ? [dim(`  ${pct(t.cacheReadTokens, t.tokensIn)}% cached`)] : []
   for (const group of groups.filter(g => g.count > 0)) {
@@ -2631,8 +2810,11 @@ export const register: Register = (on, options) => {
           tokensIn: 0, tokensOut: 0, cacheReadTokens: 0, modelMs: 0, thinkMs: 0, writeMs: 0, toolsMs: 0, youMs: 0, requests: 0, calls: 0, agents: 0,
           // Hooks heard before the turn began (UserPromptSubmit) are its own.
           hooksMs: a.hooks.filter(hook => hook.turn === turn).reduce((ms, hook) => ms + hook.ms, 0),
+          lanes: { stepMs: FIRST_STEP_MS, rows: [{ samples: '' }] },
         }
-        return { ...a, turn, turns: [...a.turns, started].slice(-MAX_TURNS) }
+        // Only the latest turns keep their lanes.
+        const kept = a.turns.map(({ lanes, ...t }) => (lanes === undefined || t.turn <= turn - MAX_LANE_TURNS ? t : { ...t, lanes }))
+        return { ...a, turn, turns: [...kept, started].slice(-MAX_TURNS) }
       }))
       // Not awaited: the agent's first request waits for this hook.
       void quiet((async () => {
@@ -2735,6 +2917,8 @@ export const register: Register = (on, options) => {
       void quiet(priceLoop($, e.agentId))
     } catch {}
     const startedAt = live.startedAt
+    // The request's phases, for its lane.
+    const spans: PhaseSpan[] = []
 
     const stream = next(e)
     let isStreamDone = false
@@ -2748,7 +2932,7 @@ export const register: Register = (on, options) => {
         // Read before the piece is passed on, as the first token is: the clock once a phase.
         const entered = PHASE_OF_CHUNK[step.value.kind]
         if (entered !== undefined && entered !== live.phase) {
-          try { closePhase(live, await $.clock.now()) } catch {}
+          try { spans.push(closePhase(live, await $.clock.now())) } catch {}
         }
         yield step.value // untouched: this mod only watches
         try {
@@ -2767,7 +2951,7 @@ export const register: Register = (on, options) => {
       try {
         const usage = result.usage
         const endedAt = await $.clock.now()
-        closePhase(live, endedAt)
+        spans.push(closePhase(live, endedAt))
         const row: StepRow = {
           key, index: e.index, agentId: e.agentId, turn: live.turn, reqNo: live.reqNo,
           model: usage?.model ?? e.model, effort: live.effort,
@@ -2787,7 +2971,7 @@ export const register: Register = (on, options) => {
             durationMs: use.endedAt === undefined ? undefined : use.endedAt - use.startedAt,
           })),
         }
-        await update($, activity, a => recordStep(a, row, usage != null))
+        await update($, activity, a => paintRequest(recordStep(a, row, usage != null), row, spans))
         if (usage != null) void quiet(priceLoop($, e.agentId, key))
         if (e.agentId !== undefined) void quiet(refreshAgents($))
       } catch {}
@@ -2867,11 +3051,16 @@ export const register: Register = (on, options) => {
         status: spawned.deny !== undefined ? 'deny' : 'run',
       }
       // A resumed agent spawns again under its old id: its row starts over in place.
-      await update($, activity, a => withTurn({
-        ...a,
-        agents: [...a.agents.filter(ag => row.agentId === undefined || ag.agentId !== row.agentId), { ...row, turn: a.turn }]
-          .slice(-MAX_AGENTS),
-      }, a.turn, t => ({ ...t, agents: t.agents + 1 })))
+      await update($, activity, a => {
+        // One started by a background agent in a later turn is in its parent's turn, under it.
+        const parentTurn = laneTurn(a, e.parentAgentId, a.turn)
+        const turn = a.turns.some(t => t.turn === parentTurn) ? parentTurn! : a.turn
+        return withTurn({
+          ...a,
+          agents: [...a.agents.filter(ag => row.agentId === undefined || ag.agentId !== row.agentId), { ...row, turn }]
+            .slice(-MAX_AGENTS),
+        }, turn, t => ({ ...t, agents: t.agents + 1, ...(t.lanes === undefined ? {} : { lanes: withAgentLane(t.lanes, row) }) }))
+      })
     } catch {}
     return spawned
   }).catch(($, e, next) => next(e))
@@ -3065,7 +3254,7 @@ export const register: Register = (on, options) => {
         return
       }
       const path = row.target ?? row.key!
-      void update($, expanded, current => (current === path ? parentPath(path) : path))
+      void update($, expanded, current => (current === path ? row.closedTo ?? parentPath(path) : path))
       // The person's own press may move the transcript to the call's row. Where none scrolls, or the row is in
       // another view (a subagent's), the engine says no and nothing moves.
       if (isOpen) return

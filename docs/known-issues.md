@@ -41,11 +41,15 @@ From the owner's notes of 2026-12-09; the code has changed since (0.5, 0.6), so 
   windows in the footer alone); the short words in a pane wide enough for the long ones; Limits giving way in a full
   roomy pane; a branch behind its upstream, detached, or with none; the colors of Files' bar.
 
-- Failures and stations (2026-12-16): an input error drawn in the pane (the batch's text was captured live, its
-  handling seen in tests only); the conversation moving to a call pressed under a kind or among the slowest; an open
-  station in a pane under 30 rows as its call ends; a subagent's input error (the engine's types put `agent_id` on
-  every hook fired from within a subagent, `BaseHookInput`, so it is expected to be right); an MCP tool's failure in
-  the pane.
+- Failures and stations (2026-12-16): the conversation moving to a call pressed under a kind or among the slowest; an
+  open station in a pane under 30 rows as its call ends; an MCP tool's failure in the pane. Seen since, in the turn
+  lanes' live run: a subagent's Edit whose text was not found, in Permissions as `✗ Edit  String to replace not found
+  in fi… ×1`, its call `✗ general-purpose: Edit …/calc.py`, the subagent's.
+
+- Turn lanes (2026-12-16): a running turn's lanes, painted at each drawing (an ended turn's with an agent still at
+  work were seen); a turn's lanes at 36 columns while a subagent runs; `you` on a lane; a subagent of a subagent; more than 8 agents in
+  a turn; the rows in order of start in an ended turn while an agent runs; a short agent keeping its one cell in a
+  long turn.
 
 ## Not in Anthropic's plugin directory
 
@@ -57,6 +61,25 @@ What the directory's validation refuses (2026-12-14), once what the code could c
   since.
 - The `tool.check` hook reads the verdict before it returns it, unchanged; the check wants `return next(e)`, unread.
   Permissions says who decided each call from that verdict, and no other event carries the rule, hook or setting.
+
+## Accepted limits (turn lanes, 2026-12-16)
+
+- An agent's tokens are its whole life's: one that goes on into the next turn, or is resumed, shows more than it spent
+  in this turn.
+- Once the lanes cover 30 minutes, a cell at 60 columns is about a minute.
+- What a request did before its present phase shows only once it ends.
+- Only the first 12 agents of a turn, and the latest 10 turns, have lanes. A thirteenth agent has its row, with no
+  lane; an older turn has its bar again.
+- In a lane with other spans, what is shorter than a cell mostly does not show. A lane with nothing else shows it as
+  one cell.
+- A failure is placed to a sample's step: 1 s while the lanes cover under 2 minutes, 32 s when they cover an hour, the
+  turn or its agents' time past it.
+- A request stopped early (Esc, an error) is in neither the bar nor its lane.
+- A call you approved draws as calling from its start until it ends: no event says when you answered. While another
+  prompt waits, it draws as `you` from its start. Once it has ended, its wait for you is drawn as `you`.
+- A subagent in the background goes on after the turn that started it, and the lanes with it: `main`'s is then short,
+  one cell at least, and blank after the turn's end even while `main` works in a later turn.
+- A subagent that never reports its end stretches the scale to now, as it does its own time.
 
 ## Accepted limits (failures and stations, 2026-12-16)
 

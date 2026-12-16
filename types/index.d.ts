@@ -145,7 +145,7 @@ export type AgentRow = {
   description: string
   model?: string
   isBackground: boolean
-  /** The main turn that spawned it. */
+  /** The main turn that spawned it, or its parent's when a subagent did. */
   turn: number
   startedAt: number
   durationMs?: number
@@ -224,6 +224,12 @@ export type Friction = {
   approvals: Record<string, number>
 }
 
+/**
+ * A turn's lanes: what `main` (row 0) and each of its first agents were doing, a character a
+ * sample, sample `i` at the turn's start plus `i × stepMs`. At most 120 samples a lane: past them the step doubles.
+ */
+export type TurnLanes = { stepMs: number; rows: { agentId?: string; samples: string }[] }
+
 /** A main-thread turn: the live one has no duration yet. */
 export type TurnRow = {
   turn: number
@@ -257,6 +263,8 @@ export type TurnRow = {
   end?: 'answer' | 'aborted' | 'refusal' | 'error'
   /** The kind of API failure that ended it (`overloaded`, `rate_limit`). */
   error?: string
+  /** What `main` and its first agents were doing, sample by sample: kept for the latest turns. */
+  lanes?: TurnLanes
 }
 
 /** A file git lists as changed since the conversation began, as the last read found it. */

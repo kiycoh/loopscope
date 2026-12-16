@@ -12,7 +12,9 @@ Specs: [0.2](loopscope-0.2-design.md) · [0.4](superpowers/specs/2026-12-09-loop
 [0.8, agent row](superpowers/specs/2026-12-12-loopscope-agent-row-design.md) ·
 [0.9, Files by git](superpowers/specs/2026-12-14-loopscope-files-by-git-design.md) ·
 [0.9, boxes and curve](superpowers/specs/2026-12-14-loopscope-boxes-and-curve-design.md) ·
-[limits and bars](superpowers/specs/2026-12-16-loopscope-limits-and-bars-design.md). 0.6 has no spec: its decisions come from the owner's
+[limits and bars](superpowers/specs/2026-12-16-loopscope-limits-and-bars-design.md) ·
+[failures and stations](superpowers/specs/2026-12-16-loopscope-failures-and-stations-design.md) ·
+[turn lanes](superpowers/specs/2026-12-16-loopscope-turn-lanes-design.md). 0.6 has no spec: its decisions come from the owner's
 review of a mockup (2026-12-10) and are recorded here.
 
 ## Whole product
@@ -137,6 +139,24 @@ path, the lines added and removed.
 ## Turns
 
 Each main-thread turn, newest first, with its spend, its time split and its requests, calls, agents and hooks.
+- In a turn with subagents, a lane per agent inside the open turn: `main`'s lane stands in for the bar, the agents'
+  lanes for the `agents` group, the bar's names stay under them. A turn with no subagent has the bar. (2026-12-16,
+  turn lanes) Offered beside it: a pane of their own, as the diff's, with longer lanes and whole names, for one more
+  press (not built).
+  ~~Its agents as a group, each with spend, status and handoff (0.4).~~
+- Subagents the costliest first, each under the one that started it, with the tokens of all their requests (with a
+  key, the engine's dollars). (2026-12-16, turn lanes)
+- A name never touches its lane: the last cell of its field stays blank. A lane with anything painted shows at least
+  one cell. (2026-12-16, the owner's rulings on the plan)
+- The builder's calls the owner accepted: lanes kept for the latest 10 turns; while a turn runs its agents in order of
+  start, so rows do not trade places under a press; the scale's marks at 10 s, 30 s, 1 m, 2 m, 5 m, 10 m, 30 m, 1 h,
+  2 h and on, six cells between two. (2026-12-16)
+- The lanes run to the end of the turn's last agent, not cut at the turn's: most agents run in the background and
+  outlive their turn. (2026-12-16, the owner's decision on the review's figures) ~~Cut at the turn's end.~~
+- A subagent started by another is in that one's turn, under it, even when the next turn has begun. (2026-12-16, from
+  the review, by the owner's "under the one that started them")
+- The agents stay in order of start until the turn and all its agents have ended, since an agent in the background
+  goes on after its turn. (2026-12-16, the builder's change after the final review)
 - The time as a bar filling the row, its parts named beneath: wait, think, write, tools, you, hooks (from 5%), in
   place of its two lines of text. (2026-12-16) ~~Model, tools, you and hooks on one line, think and write on another
   (0.5, option a).~~

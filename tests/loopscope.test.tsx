@@ -1,12 +1,13 @@
-import type { AgentInfo, TurnUsage } from 'claude-code'
+import type { AgentInfo, TurnStepResult, TurnUsage } from 'claude-code'
 import { expect, mock, test, type TestBody } from 'claude-code/testing'
 
 import { addFriction, agentRowLabel, billingOf, overLimit, cells, contextSources, findChurn, findStalls, hashCall, hashText, listPriceDetail, parentPath, requestsUntilCompaction, secs, sessionState, spendText, splitCells, stationOf, suggestRule, turnTitle, wrap } from '../hooks/register'
 import { branchOf, changedFilesOf, foldersWritten, hunksOf, signaturesOf, trackFiles, type ChangedFile } from '../hooks/files'
 import { limitBarCells, limitWindow } from '../hooks/limits'
 import { errorKindOf } from '../hooks/failures'
+import { FIRST_STEP_MS, laneCells, markFailure, paintSpan, scaleMarks, type LaneKind, type TurnBounds } from '../hooks/lanes'
 import { byUrgency, isActive, keysToDelete, projectOf, stateKind, type PeerRow } from '../hooks/sessions'
-import type { Activity } from '../types'
+import type { Activity, TurnLanes } from '../types'
 
 // The README's samples are printed by its sample test: the kit passes console output through.
 declare const console: { log: (text: string) => void }
@@ -51,11 +52,15 @@ type StateOn = (event: 'state.set', hook: (_: unknown, e: { key: string; value: 
 // What the mod keeps, as its last write left it: the atom's value under its shape tag.
 const watchState = (on: StateOn) => {
   let last: Activity | undefined
+  let writes = 0
   on('state.set', (_, e, next) => {
-    if (e.key === 'activity') last = (e.value as { value: Activity }).value
+    if (e.key === 'activity') {
+      last = (e.value as { value: Activity }).value
+      writes += 1
+    }
     return next(e)
   })
-  return () => last!
+  return Object.assign(() => last!, { writes: () => writes })
 }
 
 test('turn rows carry a title, a time split and tokens; requests are numbered per agent across turns', async ($, on) => {
@@ -454,15 +459,16 @@ test('agents spawned in a turn are listed in its details with their cost, status
   await $.session.measure({ changed: ['cost'], context: { window: 200_000 }, rateLimits: [], cost: { usd: 0.3 } } as never)
   const ui = await $.ui.mount(pane())
   await ui.press({ key: 'turn:1' })
-  await ui.press({ key: 'turn:1/agents' })
-  expect(await lineWith(ui, /find auth/)).toMatch(/ ✓ Explore {2}find auth +~\$0\.21 {2}\d/)
-  expect(await lineWith(ui, /read docs/)).toMatch(/ ⟳ Explore {2}read docs/)
+  // each agent a row of its own in the open turn, the one it started under it
+  expect(await lineWith(ui, /^ {3}Explore /)).toMatch(/^ {3}Explore .*~\$0\.21 {2}\d/)
+  expect(await lineWith(ui, /^ {3}└ Explore /)).toBeDefined()
   await ui.press({ key: 'turn:1/requests' })
   expect(await lineWith(ui, /^ +Explore req 1/)).toMatch(/^ +Explore req 1 sonnet-5-5 /)
   expect(await lineWith(ui, /main req 1/)).toBeDefined()
 
-  await ui.press({ key: 'turn:1/agents' })
-  await ui.press({ key: 'turn:1/agents/tu-find auth' })
+  await ui.press({ key: 'turn:1/agents/agent-aaaa' })
+  // its task first: the lane leaves no room for it on the row
+  expect((await linesOf(ui)).find(line => /├ /.test(line))).toMatch(/├ task {5}find auth/)
   expect(await lineWith(ui, /├ requests/)).toMatch(/├ requests 1 · out 300 · prompt 21k \(0% cached\)/)
   // what went in is the task as given, what came back is the report as the hooks beneath left it
   expect(await lineWith(ui, /handoff/)).toMatch(/├ handoff {2}brief 9 chars · report 4 chars/)
@@ -607,8 +613,10 @@ const storedActivity = (tools: unknown[], turns: unknown[] = []) => ({
   friction: { waitedOnPersonMs: 24_000, ranMs: 6000, approvals: { 'Bash(npm test:*)': 3, 'Bash(ls)': 1 } },
 })
 type SeedOn = (event: 'state.get', hook: (_: unknown, e: { key: string }, next: (e: unknown) => unknown) => unknown) => void
-const seed = (on: SeedOn, stored: unknown) =>
-  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-16', value: stored }, version: 1 } } : next(e)))
+// What the mod reads at each read: `stored()` as it is then.
+const seedFrom = (on: SeedOn, stored: () => unknown) =>
+  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-17', value: stored() }, version: 1 } } : next(e)))
+const seed = (on: SeedOn, stored: unknown) => seedFrom(on, () => stored)
 
 test("permission counts are the session's, past the calls kept", async ($, on) => {
   mock.clock(on)
@@ -1358,11 +1366,12 @@ test('an agent row on mobile gets the same plain label', async ($, on) => {
   const row = await $.ui.mount(agentRow('mobile'))
   expect(labelOf()).toBe('map the auth flow · Bash npm test')
   await row.unmount()
-  // on a plan the turn's agents group gives the engine's token count, not dollars
+  // on a plan the agent's details give the engine's token count; with no loop kept its row has no figure
   const ui = await $.ui.mount(pane())
   await ui.press({ key: 'turn:1' })
-  await ui.press({ key: 'turn:1/agents' })
-  expect(await lineWith(ui, /Explore {2}map the auth/)).toMatch(/ 34k tokens {2}\d/)
+  await ui.press({ key: 'turn:1/agents/a1' })
+  expect(await lineWith(ui, /engine/)).toMatch(/├ engine {3}34k tokens/)
+  expect(await lineWith(ui, /^ {3}Explore /)).toMatch(/^ {3}Explore +\S+ {2}$/)
   await ui.unmount()
 })
 
@@ -1603,8 +1612,7 @@ test('pressing a stuck subagent opens its transcript, and a refusal is shown', a
   expect(viewed).toHaveLength(1)
   // the agent's row in its turn opens the same transcript
   await ui.press({ key: 'turn:1' })
-  await ui.press({ key: 'turn:1/agents' })
-  await ui.press({ key: 'turn:1/agents/tu-a1' })
+  await ui.press({ key: 'turn:1/agents/a1' })
   expect(viewed).toEqual([{ agentId: 'a1' }, { agentId: 'a1' }])
   await ui.unmount()
 })
@@ -1619,8 +1627,7 @@ test('an agent Claude Code draws no row for has no transcript to open', async ($
   seed(on as never, agentSeed('api', false))
   const ui = await $.ui.mount(pane())
   await ui.press({ key: 'turn:1' })
-  await ui.press({ key: 'turn:1/agents' })
-  await ui.press({ key: 'turn:1/agents/tu-a1' })
+  await ui.press({ key: 'turn:1/agents/a1' })
   expect(viewed).toEqual([])
   // the row still opens its details
   expect(await lineWith(ui, /├ model/)).toBeDefined()
@@ -4048,7 +4055,7 @@ test('a window not yet full never reads 100%: in Limits and in Turns\' header', 
   mock.clock(on, { now: NOW_LIMITS })
   const stored = { ...storedActivity([], [turnSeed(1)]), billing: 'plan' }
   let rateLimits: unknown[] = [{ kind: 'five_hour', percentUsed: 99.6, resetsAt: NOW_LIMITS + 2 * HOUR }]
-  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-16', value: { ...stored, rateLimits } }, version: 1 } } : next(e)))
+  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-17', value: { ...stored, rateLimits } }, version: 1 } } : next(e)))
   const roomy = await $.ui.mount(pane(WIDTH, 40))
   expect(await lineWith(roomy, /^ {2}5h /)).toMatch(/ 99% {2}full in <1m /)
   await roomy.unmount()
@@ -4127,14 +4134,16 @@ test('under title rules Limits goes where Turns would keep under three rows, and
 
 // Every press path opened in a pane tall enough for each row, then the pane drawn at every height from 14 rows: never taller than its
 // height, the row pressed last still drawn.
-const sweepHeights = async ($: Body[0]) => {
+const sweepHeights = async ($: Body[0], paths = PRESS_PATHS) => {
   const wrong: string[] = []
-  for (const [presses, pressed, fromRows] of PRESS_PATHS) {
+  for (const [presses, pressed, fromRows] of paths) {
     const tall = await $.ui.mount(pane(WIDTH, 80))
     for (const key of presses) await tall.press({ key })
     await tall.unmount()
+    // Every height at 60 columns; at 36 and 56, every other height between them: each height at one narrow width too.
     for (const columns of [36, 56, 60]) {
       for (let rows = fromRows; rows <= 40; rows += 1) {
+        if ((columns === 36 && rows % 2 === 1) || (columns === 56 && rows % 2 === 0)) continue
         const ui = await $.ui.mount(pane(columns, rows))
         const height = await heightOf(ui as never)
         const lines = await linesOf(ui, columns)
@@ -4187,7 +4196,7 @@ test("colors: Limits' bar by state, the color past its mark only while it fills"
     { kind: 'seven_day', percentUsed: 34, resetsAt: NOW_LIMITS + 50 * HOUR },
   ]
   const stored = { ...storedActivity([], [turnSeed(1)]), billing: 'plan' }
-  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-16', value: { ...stored, rateLimits } }, version: 1 } } : next(e)))
+  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-17', value: { ...stored, rateLimits } }, version: 1 } } : next(e)))
   const first = await $.ui.mount(pane(WIDTH, 40))
   expect(barColors(await runsOf(first, /^ {2}5h /))).toEqual({ before: ['warning'], after: ['warning'] })
   expect(barColors(await runsOf(first, /^ {2}7d /))).toEqual({ before: ['success'], after: [] })
@@ -4242,4 +4251,763 @@ test("colors: the curve's mark of the compaction", async ($, on) => {
   const ui = await $.ui.mount(pane(WIDTH, 40))
   expect((await runsOf(ui, /⇣334k ┤/)).find(run => run.text.includes('⇣'))?.color).toBe('suggestion')
   await ui.unmount()
+})
+
+// ── lanes: the record, pure ─────────────────────────────────────────────────
+
+const T: TurnBounds = { startedAt: 0 }
+const ONE_LANE: TurnLanes = { stepMs: FIRST_STEP_MS, rows: [{ samples: '' }] }
+const samplesOf = (lanes: TurnLanes, row = 0) => lanes.rows[row]!.samples
+type Paint = [from: number, to: number, kind: LaneKind]
+const painted = (lanes: TurnLanes, spans: Paint[], row = 0, turn = T) =>
+  spans.reduce((l, [from, to, kind]) => paintSpan(l, row, turn, from, to, kind), lanes)
+
+test('pure: a span paints the samples whose instant falls in it; on a blank lane, the sample it falls in', () => {
+  const held: TurnLanes = { stepMs: FIRST_STEP_MS, rows: [{ samples: 'w' }] }
+  expect(samplesOf(paintSpan(held, 0, T, 999, 1000, 'c'))).toBe('w')
+  expect(samplesOf(paintSpan(held, 0, T, 1000, 1001, 'c'))).toBe('wc')
+  expect(samplesOf(paintSpan(held, 0, T, 1001, 2000, 'c'))).toBe('w ')
+  expect(samplesOf(paintSpan(held, 0, T, 1001, 2001, 'c'))).toBe('w c')
+  // the owner's ruling: a lane painted shows, so a span with no instant in it keeps the sample it falls in
+  expect(samplesOf(paintSpan(ONE_LANE, 0, T, 999, 1000, 'c'))).toBe('c')
+  expect(samplesOf(paintSpan(ONE_LANE, 0, T, 1001, 2000, 'c'))).toBe(' c')
+  expect(samplesOf(markFailure(ONE_LANE, 0, T, 999))).toBe('x')
+  expect(samplesOf(markFailure(ONE_LANE, 0, T, 1000))).toBe(' x')
+})
+
+test("pure: a wait that begins in the turn's first second counts from its start, a call does not", () => {
+  expect(samplesOf(paintSpan(ONE_LANE, 0, T, 270, 2500, 'w'))).toBe('www')
+  expect(samplesOf(paintSpan(ONE_LANE, 0, T, 270, 2500, 'c'))).toBe(' cc')
+  expect(samplesOf(paintSpan(ONE_LANE, 0, T, 1000, 2500, 'w'))).toBe(' ww')
+})
+
+test('pure: where spans overlap the stronger stays, and a failure is marked on top', () => {
+  const spans: Paint[] = [[0, 5000, 'c'], [2000, 4000, 'o'], [1000, 3000, 'y']]
+  expect(samplesOf(painted(ONE_LANE, spans))).toBe('cyycc')
+  expect(samplesOf(painted(ONE_LANE, [...spans].reverse()))).toBe('cyycc')
+  expect(samplesOf(markFailure(painted(ONE_LANE, [[0, 5000, 'c'], [2000, 8000, 'c']]), 0, T, 5000))).toBe('cccccCcc')
+})
+
+test('pure: past 120 samples the step doubles, and a failure moves to the sample kept before it', () => {
+  let lanes: TurnLanes = { stepMs: FIRST_STEP_MS, rows: [{ samples: '' }, { agentId: 'a1', samples: '' }] }
+  lanes = markFailure(paintSpan(lanes, 1, T, 0, 10_000, 'c'), 1, T, 7500)
+  const seen: [number, string, number][] = []
+  for (const end of [120_000, 121_000, 241_000, 481_000]) {
+    lanes = paintSpan(lanes, 0, T, end - 1000, end, 'o')
+    seen.push([lanes.stepMs, samplesOf(lanes, 1), samplesOf(lanes, 0).length])
+    expect(samplesOf(lanes, 1).search(/[A-Z]/)).toBe(Math.floor(7500 / lanes.stepMs))
+  }
+  expect(seen).toEqual([[1000, 'cccccccCcc', 120], [2000, 'cccCc', 61], [4000, 'cCc', 61], [8000, 'Cc', 61]])
+})
+
+test('pure: a short agent in a long turn keeps one sample, whether painted before the step doubles or after', () => {
+  const two = (agent: string, stepMs = FIRST_STEP_MS): TurnLanes => ({ stepMs, rows: [{ samples: '' }, { agentId: 'a1', samples: agent }] })
+  // painted at 1 s, then the turn grows to 20 minutes: the step goes to 16 s and every sample of it would be dropped
+  const grown = paintSpan(paintSpan(two(''), 1, T, 100_000, 109_000, 'c'), 0, T, 0, 1_200_000, 'w')
+  expect(grown.stepMs).toBe(16_000)
+  expect(samplesOf(grown, 1)).toBe('      c')
+  expect(laneCells(samplesOf(grown, 1), grown.stepMs, 1_200_000, 30).trim()).toBe('c')
+  // painted once the step is 16 s: no sample's instant falls in it
+  expect(samplesOf(paintSpan(two('', 16_000), 1, T, 100_000, 109_000, 'c'), 1)).toBe('      c')
+  // a lane with something else keeps the sampling: what falls between instants does not show
+  expect(samplesOf(paintSpan(two('w', 16_000), 1, T, 100_000, 109_000, 'c'), 1)).toBe('w      ')
+})
+
+test('pure: painting after a halving lands where painting before it would', () => {
+  const before: Paint[] = [[0, 30_500, 'w'], [30_500, 61_000, 't'], [61_000, 119_000, 'o']]
+  const late = paintSpan(markFailure(painted(ONE_LANE, before), 0, T, 45_300), 0, T, 119_000, 200_000, 'c')
+  const early = markFailure(painted(paintSpan(ONE_LANE, 0, T, 119_000, 200_000, 'c'), before), 0, T, 45_300)
+  expect(late.stepMs).toBe(2000)
+  expect(late).toEqual(early)
+})
+
+test("pure: what goes on after the turn's end is cut", () => {
+  const ended: TurnBounds = { startedAt: 0, endsAt: 1500 }
+  let lanes: TurnLanes = { stepMs: FIRST_STEP_MS, rows: [{ samples: 'w' }, { agentId: 'agent-bg', samples: '' }] }
+  lanes = painted(lanes, [[0, 1500, 'w'], [1500, 3500, 't']], 1, ended)
+  lanes = markFailure(lanes, 1, ended, 4000)
+  expect(lanes).toEqual({ stepMs: 1000, rows: [{ samples: 'w' }, { agentId: 'agent-bg', samples: 'ww' }] })
+})
+
+test('pure: a cell is the sample at its start, and a failure shows once with no hole', () => {
+  expect(laneCells('cccccCcccc', 1000, 10_000, 30)).toBe(`${'c'.repeat(15)}x${'c'.repeat(14)}`)
+  expect(laneCells(`${' '.repeat(13)}${'c'.repeat(8)}Cc`, 4000, 252_000, 30)).toBe(`${' '.repeat(7)}cccx${' '.repeat(19)}`)
+})
+
+test('pure: a lane with something painted shows at least one cell', () => {
+  expect(laneCells(`${' '.repeat(19)}c`, 4000, 252_000, 21)).toBe(`${' '.repeat(6)}c${' '.repeat(14)}`)
+  expect(laneCells(`${' '.repeat(19)}c`, 4000, 252_000, 30)).toBe(`${' '.repeat(9)}c${' '.repeat(20)}`)
+  expect(laneCells(`${' '.repeat(18)}cc`, 4000, 252_000, 21)).toBe(`${' '.repeat(6)}c${' '.repeat(14)}`)
+  expect(laneCells('', 4000, 252_000, 21)).toBe(' '.repeat(21))
+  expect(laneCells('   ', 4000, 252_000, 21)).toBe(' '.repeat(21))
+})
+
+test("pure: the scale's marks", () => {
+  expect(scaleMarks(252_000, 30)).toBe('0      1m     2m     3m     4m')
+  expect(scaleMarks(252_000, 21)).toBe('0         2m         ')
+  expect(scaleMarks(252_000, 23)).toBe('0         2m         4m')
+  expect(scaleMarks(128_000, 30)).toBe('0      30s    1m     1m30s  2m')
+  expect(scaleMarks(43_000, 30)).toBe(`0${' '.repeat(19)}30s${' '.repeat(7)}`)
+  expect(scaleMarks(5_000, 30)).toBe(`0${' '.repeat(29)}`)
+  expect(scaleMarks(0, 30)).toBe(`0${' '.repeat(29)}`)
+  expect(scaleMarks(32_400_000, 30)).toBe('0            4h           8h  ')
+})
+
+test('pure: an hour of thirteen lanes stays small', () => {
+  let lanes: TurnLanes = { stepMs: FIRST_STEP_MS, rows: [{ samples: '' }, ...Array.from({ length: 12 }, (_, i) => ({ agentId: `a${String(i).padStart(16, '0')}`, samples: '' }))] }
+  for (let minute = 0; minute < 60; minute += 1) {
+    const at = minute * 60_000
+    for (let row = 0; row < 13; row += 1) {
+      lanes = painted(lanes, [[at, at + 20_000, 'w'], [at + 20_000, at + 35_000, 't'], [at + 35_000, at + 60_000, 'c']], row)
+      if ((minute + row) % 7 === 0) lanes = markFailure(lanes, row, T, at + 59_000)
+    }
+  }
+  expect(lanes.stepMs).toBe(32_000)
+  expect(Math.max(...lanes.rows.map(row => row.samples.length))).toBeLessThanOrEqual(120)
+  expect(JSON.stringify(lanes).length).toBeLessThanOrEqual(2_300)
+})
+
+// ── lanes: the record, fed from what is heard ───────────────────────────────
+
+const SPAWN = { prompt: 'look', subagentType: 'Explore', parentModel: 'claude-opus-5-5', background: true, fork: false }
+const finished = (e: { turnId: string; index: number }): TurnStepResult =>
+  ({ turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: usage(10, 5, 0, 900) })
+const NOW_LANES = 10_000_000
+const runStep = async ($: Parameters<TestBody>[0], index: number, agentId?: string) => {
+  const stream = $.turn.step({ turnId: agentId === undefined ? 't1' : `${agentId}-t`, index, model: 'claude-opus-5-5', messageCount: 1, agentId } as never)
+  while (!(await stream.next()).done) {}
+}
+
+test("a turn's lane is painted from what is heard: phases, your approval, the run, a failure", { timeoutMs: 20_000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const stateOf = watchState(on as never)
+  quietTools(on as never, (_: unknown, e: { tool_use_id?: string; input?: { command?: string } }) => (e.input?.command === 'rm -rf build' ? { decision: 'ask', reason: 'needs approval' } : { decision: 'allow' }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: 'ok' }))
+  // The model answers late, as the test moves the clock.
+  on('turn.step', async function* (_, e) {
+    if (e.index === 0) {
+      await clock.sleep(1500)
+      yield { kind: 'thinking', index: 0, text: 'hmm' }
+      await clock.sleep(2000)
+      yield { kind: 'text', index: 1, text: 'ok' }
+      await clock.sleep(1000)
+    } else {
+      await clock.sleep(1000)
+      yield { kind: 'text', index: 0, text: 'done' }
+      await clock.sleep(1000)
+    }
+    return finished(e)
+  })
+  const timedStep = async (index: number, ms: number) => {
+    const done = runStep($, index)
+    await clock.advance(ms)
+    await done
+  }
+  await $.turn.start({ text: 'clean and test', turnId: 't1' })
+  await timedStep(0, 4500)
+  await $.tool.check({ tool: 'Bash', input: { command: 'rm -rf build' }, tool_use_id: 'tu-rm', approver: 'person' } as never)
+  await clock.advance(5000)
+  await $.classic.PostToolUse({ tool_name: 'Bash', tool_input: { command: 'rm -rf build' }, tool_use_id: 'tu-rm', duration_ms: 2000, tool_response: '' } as never)
+  await $.tool.check({ tool: 'Bash', input: { command: 'npm test' }, tool_use_id: 'tu-test' } as never)
+  await clock.advance(1200)
+  await $.classic.PostToolUseFailure({ tool_name: 'Bash', tool_input: { command: 'npm test' }, tool_use_id: 'tu-test', duration_ms: 1200, error: 'Exit code 1' } as never)
+  await timedStep(1, 2000)
+  await $.turn.complete({ turnId: 't1', answer: 'ok', durationMs: 1, reason: 'answer' } as never)
+  const a = stateOf()
+  // a person's ask, as the event said it
+  expect(a.tools.find(t => t.id === 'tu-rm')!.permission).toMatchObject({ decision: 'ask', approver: 'person' })
+  expect(a.turns[0]!.lanes).toEqual({ stepMs: 1000, rows: [{ samples: 'wwttoyyyccCwo' }] })
+  // no new write: the lane rides the request's and the call's own
+  expect(stateOf.writes()).toBe(20) // as many as before lanes, measured
+})
+
+test("a subagent's lane is in the turn that started it, and goes on past that turn's end", { timeoutMs: 20_000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const stateOf = watchState(on as never)
+  quietTools(on as never)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: 'ok' }))
+  on('agent.spawn', () => ({ model: 'claude-haiku-5-5', agentId: 'agent-bg' }))
+  on('turn.step', async function* (_, e) {
+    // its later request: a wait alone
+    if (e.index === 1) {
+      await clock.sleep(1000)
+      return finished(e)
+    }
+    await clock.sleep(1500)
+    yield { kind: 'thinking', index: 0, text: 'hmm' }
+    await clock.sleep(1000)
+    yield { kind: 'text', index: 1, text: 'ok' }
+    await clock.sleep(1000)
+    return finished(e)
+  })
+  await $.turn.start({ text: 'look around', turnId: 't1' })
+  await $.agent.spawn({ ...SPAWN, tool_use_id: 'tu-bg', description: 'look around' } as never)
+  await $.tool.check({ tool: 'Bash', input: { command: 'npm test' }, tool_use_id: 'tu-agent-test', agentId: 'agent-bg' } as never)
+  await clock.advance(1200)
+  await $.classic.PostToolUseFailure({ tool_name: 'Bash', tool_input: { command: 'npm test' }, tool_use_id: 'tu-agent-test', agent_id: 'agent-bg', duration_ms: 1200, error: 'Exit code 1' } as never)
+  const request = $.turn.step({ turnId: 'agent-bg-t', index: 0, model: 'claude-haiku-5-5', messageCount: 1, agentId: 'agent-bg' } as never)
+  const waited = request.next()
+  await clock.advance(1500) // its wait
+  await waited
+  await $.turn.complete({ turnId: 't1', answer: 'ok', durationMs: 1, reason: 'answer' } as never)
+  const rest = (async () => { while (!(await request.next()).done) {} })()
+  await clock.advance(2000)
+  await rest
+  await $.turn.start({ text: 'and then', turnId: 't2' })
+  const later = runStep($, 1, 'agent-bg')
+  await clock.advance(1000)
+  await later
+  const [first, second] = stateOf().turns
+  expect(first!.durationMs).toBe(2700)
+  // the call over 0 s and 1 s, its failure at 1.2 s, the wait at 2 s; past the turn's end the think, the write, and the
+  // wait of a request begun in the next turn
+  expect(first!.lanes!.rows).toEqual([{ samples: '' }, { agentId: 'agent-bg', samples: 'cCwtow' }])
+  expect(second!.lanes!.rows).toEqual([{ samples: '' }])
+})
+
+test('the first twelve agents of a turn have a lane, and only the latest ten turns keep theirs', async ($, on) => {
+  mock.clock(on, { now: 1_000_000 })
+  const stateOf = watchState(on as never)
+  quietTools(on as never)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('agent.spawn', (_, e) => (e.description === 'refused' ? ({ deny: 'not now' } as never) : { model: 'claude-haiku-5-5', agentId: `agent-${e.description}` }))
+  await $.turn.start({ text: 'fan out', turnId: 't1' })
+  // a fork started with no tool call is one of them
+  await $.agent.spawn({ ...SPAWN, tool_use_id: '', description: 'fork', fork: true } as never)
+  for (let i = 1; i <= 14; i += 1) await $.agent.spawn({ ...SPAWN, tool_use_id: `tu-${i}`, description: `look ${i}` } as never)
+  await $.agent.spawn({ ...SPAWN, tool_use_id: 'tu-refused', description: 'refused' } as never)
+  const rows = stateOf().turns[0]!.lanes!.rows
+  expect(rows.map(row => row.agentId)).toEqual([undefined, 'agent-fork', ...Array.from({ length: 11 }, (_, i) => `agent-look ${i + 1}`)])
+  for (let turn = 2; turn <= 11; turn += 1) await $.turn.start({ text: 'again', turnId: `t${turn}` })
+  const turns = stateOf().turns
+  expect(turns.length).toBe(11)
+  expect(turns[0]!.lanes).toBeUndefined()
+  expect(turns.slice(1).map(t => t.lanes)).toEqual(Array.from({ length: 10 }, () => ({ stepMs: 1000, rows: [{ samples: '' }] })))
+})
+
+test('a lane that cannot be painted costs no count: the call ends, the request is counted', { timeoutMs: 20_000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: NOW_LANES })
+  // Every write keeps a record no write could have made, a lane row with no samples, as the store would hand it back.
+  let last: Activity | undefined
+  ;(on as unknown as StateOn)('state.set', (_, e, next) => {
+    if (e.key !== 'activity') return next(e)
+    const kept = e.value as { shape: string; value: Activity }
+    const broken = { ...kept.value, turns: kept.value.turns.map(t => (t.lanes === undefined ? t : { ...t, lanes: { stepMs: 1000, rows: [{}] } })) }
+    last = broken as Activity
+    return next({ ...e, value: { ...kept, value: broken } })
+  })
+  quietTools(on as never)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.step', async function* (_, e) {
+    await clock.advance(1000)
+    yield { kind: 'text', index: 0, text: 'ok' }
+    return finished(e)
+  })
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await $.tool.check({ tool: 'Bash', input: { command: 'ls' }, tool_use_id: 'tu-ls' } as never)
+  await clock.advance(500)
+  await $.classic.PostToolUse({ tool_name: 'Bash', tool_input: { command: 'ls' }, tool_use_id: 'tu-ls', duration_ms: 500, tool_response: '' } as never)
+  await runStep($, 0)
+  expect(last!.turns[0]!.lanes).toEqual({ stepMs: 1000, rows: [{}] })
+  expect(last!.tools[0]!.status).toBe('ok')
+  expect(last!.outcomes.ok).toBe(1)
+  expect(last!.turns[0]!.toolsMs).toBe(500)
+  expect(last!.turns[0]!.requests).toBe(1)
+})
+
+// ── lanes: drawn ────────────────────────────────────────────────────────────
+
+const SAMPLE_START = NOW_LANES - 252_000
+const laneLoop = (agentId: string, input: number) =>
+  ({ agentId, requests: 1, input, output: 0, cacheRead: 0, cacheWrite: 0, tools: 0, toolErrors: 0, lastPromptTokens: 0, lastOutputTokens: 0, thinkMs: 0, writeMs: 0, toolsMs: 0 })
+const laneAgent = (toolUseId: string, agentId: string, type: string, fromS: number, forS: number | undefined, more: Record<string, unknown> = {}) => ({
+  toolUseId, agentId, type, description: `${type} ${agentId}`, isBackground: false, turn: 1, startedAt: SAMPLE_START + fromS * 1000,
+  durationMs: forS === undefined ? undefined : forS * 1000, status: forS === undefined ? 'run' : 'completed', ...more,
+})
+const SAMPLE_LANES = {
+  stepMs: 4000,
+  rows: [
+    { samples: `www${'t'.repeat(10)}${'o'.repeat(8)}${'c'.repeat(41)}o` },
+    { agentId: 'a-rev', samples: `${' '.repeat(13)}${'o'.repeat(20)}` },
+    { agentId: 'a-exc', samples: `${' '.repeat(18)}cc` },
+    { agentId: 'a-exp', samples: `${' '.repeat(13)}${'c'.repeat(8)}Cc` },
+  ],
+}
+const SAMPLE_AGENTS = [
+  laneAgent('tu-rev', 'a-rev', 'reviewer', 50, 80),
+  laneAgent('tu-exc', 'a-exc', 'Explore', 70, 9, { parentAgentId: 'a-rev' }),
+  laneAgent('tu-exp', 'a-exp', 'Explore', 50, 42),
+]
+const SAMPLE_LOOPS = [laneLoop('a-rev', 210_000), laneLoop('a-exc', 38_000), laneLoop('a-exp', 96_000)]
+// The spec's sample turn: 4m12s, three agents, one under another, one with a failed call.
+const sampleLanes = (turn: Record<string, unknown> = {}, agents: unknown[] = SAMPLE_AGENTS, loops: unknown[] = SAMPLE_LOOPS) => ({
+  ...storedActivity([], [timedTurn(1, { wait: 14, think: 52, write: 32, tools: 101, you: 48 }, {
+    startedAt: SAMPLE_START, durationMs: 252_000, requests: 9, calls: 14, agents: agents.length,
+    tokensIn: 412_000, tokensOut: 3_100, cacheReadTokens: 375_000, lanes: SAMPLE_LANES, ...turn,
+  })]),
+  billing: 'plan', agents, loops,
+})
+// The open turn's lines after its own row, whose title a narrow pane cuts.
+const turnLines = async (ui: Mounted, columns: number) => {
+  const lines = await linesOf(ui, columns)
+  const at = lines.findIndex(line => /^ *[▶ ] ?1 {2}\S/.test(line))
+  expect(at).toBeGreaterThanOrEqual(0)
+  return lines.slice(at + 1)
+}
+// The turn opened by a press, which outlives the mount: a later mount in the same test finds it open.
+const openSample = async ($: Body[0], columns: number, rows: number) => {
+  const ui = await $.ui.mount(pane(columns, rows))
+  await ui.press({ key: 'turn:1' })
+  return ui
+}
+// A lane line's runs of `━` and `✗`, by color.
+const laneRuns = (runs: Run[]) => runs.filter(run => /^[━✗]+$/.test(run.text)).map(run => [cells(run.text), run.color ?? (run.isDim ? 'dim' : 'plain')])
+
+test('a turn with subagents draws a lane per agent, as the spec draws it', async ($, on) => {
+  mock.clock(on, { now: NOW_LANES })
+  seed(on as never, sampleLanes())
+  const wide = await openSample($, 60, 40)
+  expect((await turnLines(wide, 60)).slice(0, 5)).toEqual([
+    '               0      1m     2m     3m     4m               ',
+    '    main       ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━               ',
+    '   reviewer          ━━━━━━━━━                210k  1m20s  ',
+    '   └ Explore           ━                       38k   9.0s  ',
+    '   Explore           ━━━✗                      96k    42s  ',
+  ])
+  const after = (await turnLines(wide, 60)).slice(5, 8)
+  expect(after[0]).toMatch(/^ {4}wait 14s {2}think 52s {2}write 32s {2}tools 1m41s {2}you 48s +$/)
+  expect(after[1]).toMatch(/^ {3}requests \(9\) {2}91% cached +$/)
+  expect(after[2]).toMatch(/^ {3}calls \(14\) +$/)
+  expect(await lineWith(wide, /agents \(/)).toBeUndefined()
+  expect(await lineWith(wide, /━{54}/)).toBeUndefined()
+  // the bar's colors, run by run
+  expect(laneRuns(await runsOf(wide, /^ {4}main /))).toEqual([[2, 'dim'], [5, 'claude'], [3, 'success'], [20, 'suggestion']])
+  expect(laneRuns(await runsOf(wide, /^ {3}Explore +━/))).toEqual([[3, 'suggestion'], [1, 'error']])
+  await wide.unmount()
+
+  // narrower: the name in 9, the lane alone; 4m does not fit whole. The 9 s agent shows by sampling alone.
+  const narrow = await $.ui.mount(pane(36, 40))
+  expect((await turnLines(narrow, 36)).slice(0, 5)).toEqual([
+    '             0         2m           ',
+    '    main     ━━━━━━━━━━━━━━━━━━━━━  ',
+    '   reviewer      ━━━━━━            ',
+    '   └ Explo…       ━                ',
+    '   Explore       ━━✗               ',
+  ])
+  await narrow.unmount()
+
+  // no frames: a lane of 23
+  const unframed = await $.ui.mount(pane(36, 16))
+  expect((await turnLines(unframed, 36)).slice(0, 5)).toEqual([
+    '            0         2m         4m ',
+    '   main     ━━━━━━━━━━━━━━━━━━━━━━━ ',
+    '  reviewer      ━━━━━━━━           ',
+    '  └ Explo…        ━                ',
+    '  Explore       ━━✗━               ',
+  ])
+  await unframed.unmount()
+})
+
+test('a lane with something painted shows at least one cell', async ($, on) => {
+  mock.clock(on, { now: NOW_LANES })
+  const lanes = { ...SAMPLE_LANES, rows: SAMPLE_LANES.rows.map(row => (row.agentId === 'a-exc' ? { ...row, samples: `${' '.repeat(19)}c` } : row)) }
+  const agents = SAMPLE_AGENTS.map(ag => (ag.toolUseId === 'tu-exc' ? { ...ag, startedAt: SAMPLE_START + 76_000, durationMs: 4000 } : ag))
+  seed(on as never, sampleLanes({ lanes }, agents))
+  const wide = await openSample($, 60, 40)
+  expect(await lineWith(wide, /└ Explore/)).toBe('   └ Explore           ━                       38k   4.0s  ')
+  await wide.unmount()
+  const narrow = await $.ui.mount(pane(36, 40))
+  expect(await lineWith(narrow, /└ Explo/, 36)).toBe('   └ Explo…       ━                ')
+  await narrow.unmount()
+})
+
+test("a subagent's own follow it, two cells further in each level, three at most", async ($, on) => {
+  mock.clock(on, { now: NOW_LANES })
+  let status = 'completed'
+  const chain = () => ['a', 'b', 'c', 'd', 'e'].map((id, i) =>
+    laneAgent(`tu-${id}`, `a-${id}`, 'Explore', 10 + i, 5, { ...(i === 0 ? {} : { parentAgentId: `a-${'abcde'[i - 1]}` }), ...(id === 'b' ? { status } : {}) }))
+  seedFrom(on as never, () => sampleLanes({}, chain(), []))
+  let isOpen = false
+  const fields = async (columns: number) => {
+    const ui = isOpen ? await $.ui.mount(pane(columns, 40)) : await openSample($, columns, 40)
+    isOpen = true
+    const field = columns >= 56 ? 11 : 9
+    const names = (await turnLines(ui, columns)).filter(line => /Exp|E…/.test(line)).map(line => line.slice(3, 3 + field))
+    await ui.unmount()
+    return names
+  }
+  expect(await fields(60)).toEqual(['Explore    ', '└ Explore  ', '  └ Explo… ', '    └ Exp… ', '    └ Exp… '])
+  expect(await fields(36)).toEqual(['Explore  ', '└ Explo… ', '  └ Exp… ', '    └ E… ', '    └ E… '])
+  status = 'failed'
+  expect((await fields(60))[1]).toBe('└ ✗ Explo… ')
+  expect((await fields(36))[1]).toBe('└ ✗ Exp… ')
+  status = 'stopped'
+  expect((await fields(60))[1]).toBe('└ ■ Explo… ')
+  expect((await fields(36))[1]).toBe('└ ■ Exp… ')
+})
+
+// The order of the agents named first, second and third in the sample turn, opened by the first call's press.
+const agentOrder = ($: Body[0]) => {
+  let isOpen = false
+  return async () => {
+    const ui = isOpen ? await $.ui.mount(pane(60, 40)) : await openSample($, 60, 40)
+    isOpen = true
+    const names = (await turnLines(ui, 60)).flatMap(line => /^ {3}(first|second|third) /.exec(line)?.[1] ?? [])
+    await ui.unmount()
+    return names
+  }
+}
+
+test('the costliest first once the turn has ended, by start while it runs', async ($, on) => {
+  mock.clock(on, { now: NOW_LANES })
+  let durationMs: number | undefined = 252_000
+  const agents = [laneAgent('tu-a', 'a-a', 'first', 10, 20), laneAgent('tu-b', 'a-b', 'second', 20, 20), laneAgent('tu-c', 'a-c', 'third', 30, 20)]
+  const loops = [laneLoop('a-a', 10_000), laneLoop('a-b', 90_000)]
+  seedFrom(on as never, () => sampleLanes({ durationMs }, agents, loops))
+  const order = agentOrder($)
+  expect(await order()).toEqual(['second', 'first', 'third'])
+  durationMs = undefined
+  expect(await order()).toEqual(['first', 'second', 'third'])
+})
+
+test('an ended turn whose agents still run keeps them by start, so their rows do not trade places', async ($, on) => {
+  mock.clock(on, { now: NOW_LANES })
+  let isRunning = true
+  const agents = () => [laneAgent('tu-a', 'a-a', 'first', 10, isRunning ? undefined : 20), laneAgent('tu-b', 'a-b', 'second', 20, 20), laneAgent('tu-c', 'a-c', 'third', 30, 20)]
+  seedFrom(on as never, () => sampleLanes({}, agents(), [laneLoop('a-a', 10_000), laneLoop('a-b', 90_000)]))
+  const order = agentOrder($)
+  expect(await order()).toEqual(['first', 'second', 'third'])
+  isRunning = false
+  expect(await order()).toEqual(['second', 'first', 'third'])
+})
+
+test('more than eight agents: eight rows, how many more, how many not kept', async ($, on) => {
+  mock.clock(on, { now: NOW_LANES })
+  const agents = Array.from({ length: 10 }, (_, i) => laneAgent(`tu-${i}`, `a-${i}`, `agent${i}`, 10 + i, 20))
+  seed(on as never, sampleLanes({ agents: 12 }, agents, []))
+  const ui = await openSample($, 60, 40)
+  const lines = await turnLines(ui, 60)
+  expect(lines.filter(line => /^ {3}agent\d /.test(line))).toHaveLength(8)
+  expect(lines.filter(line => /^ {6}… 2 more +$/.test(line))).toHaveLength(1)
+  expect(lines.filter(line => /^ {6}… 2 not kept +$/.test(line))).toHaveLength(1)
+  await ui.unmount()
+})
+
+test('a turn without its lanes has the bar, its names, then its agents', async ($, on) => {
+  mock.clock(on, { now: NOW_LANES })
+  seed(on as never, sampleLanes({ lanes: undefined }))
+  const ui = await openSample($, 60, 40)
+  const lines = await turnLines(ui, 60)
+  expect(lines[0]).toMatch(/^ {4}━{54} {2}$/)
+  expect(lines[1]).toMatch(/^ {4}wait 14s /)
+  expect(lines.slice(2, 5)).toEqual([
+    `   reviewer   ${' '.repeat(30)}  210k  1m20s  `,
+    `   └ Explore  ${' '.repeat(30)}   38k   9.0s  `,
+    `   Explore    ${' '.repeat(30)}   96k    42s  `,
+  ])
+  expect(lines.some(line => /^ +0 {6}1m/.test(line))).toBe(false)
+  await ui.unmount()
+})
+
+test('pressing an open agent row closes it and leaves its turn open; the next press on the turn closes the turn', async ($, on) => {
+  mock.clock(on, { now: NOW_LANES })
+  seed(on as never, sampleLanes())
+  const ui = await openSample($, 60, 40)
+  await ui.press({ key: 'turn:1/agents/a-rev' })
+  expect(await lineWith(ui, /├ task {5}reviewer a-rev/)).toBeDefined()
+  await ui.press({ key: 'turn:1/agents/a-rev' })
+  expect(await lineWith(ui, /├ task/)).toBeUndefined()
+  expect(await lineWith(ui, /^ {4}main /)).toBeDefined()
+  await ui.press({ key: 'turn:1' })
+  expect(await lineWith(ui, /^ {4}main /)).toBeUndefined()
+  await ui.unmount()
+})
+
+// The tallest pane in which `calls (14)` is cut, found by a first run: there the open path fits whole.
+const TIGHT_ROWS = 16
+test('in a tight pane the open agent row stays', async ($, on) => {
+  mock.clock(on, { now: NOW_LANES })
+  seed(on as never, sampleLanes())
+  // pressed where it is drawn; the press outlives the mount
+  const roomy = await openSample($, 60, 40)
+  await roomy.press({ key: 'turn:1/agents/a-exc' })
+  await roomy.unmount()
+  const ui = await $.ui.mount(pane(60, TIGHT_ROWS))
+  const lines = await turnLines(ui, 60)
+  expect(await lineWith(ui, /calls \(14\)/)).toBeUndefined()
+  expect(await lineWith(ui, /requests \(9\)/)).toBeUndefined()
+  for (const label of ['├ task', '├ model', '├ requests', '└ status']) expect(lines.some(line => line.includes(label))).toBe(true)
+  const scale = lines.findIndex(line => /^ +0 {6}1m/.test(line))
+  expect(lines[scale + 1]).toMatch(/^ +main {7}━/)
+  const names = lines.findIndex(line => /^ +wait 14s/.test(line))
+  expect(lines[names + 1]).toMatch(/^ +… +$/)
+  expect(await heightOf(ui)).toBeLessThanOrEqual(TIGHT_ROWS)
+  await ui.unmount()
+})
+
+test('every lane row is as wide as the pane', { timeoutMs: 30_000 }, async ($, on) => {
+  mock.clock(on, { now: NOW_LANES })
+  const agents = [
+    ...SAMPLE_AGENTS,
+    laneAgent('tu-mid', 'a-mid', 'Plan', 72, 5, { parentAgentId: 'a-exc' }),
+    laneAgent('tu-wide', 'a-wide', '世界の検査員', 73, 3, { parentAgentId: 'a-mid' }),
+  ]
+  const lanes = { ...SAMPLE_LANES, rows: [...SAMPLE_LANES.rows, { agentId: 'a-mid', samples: `${' '.repeat(18)}c` }, { agentId: 'a-wide', samples: `${' '.repeat(18)}o` }] }
+  seed(on as never, sampleLanes({ lanes }, agents, [...SAMPLE_LOOPS, laneLoop('a-wide', 5_000)]))
+  // the cell at `at`, by cells: a wide character covers two
+  const cellAt = (line: string, at: number) => {
+    let used = 0
+    for (const ch of line) {
+      used += cells(ch)
+      if (used > at) return ch
+    }
+    return ''
+  }
+  const first = await openSample($, 36, 40)
+  await first.press({ key: 'turn:1/agents/a-wide' })
+  await first.unmount()
+  for (const columns of [36, 50, 56, 60]) {
+    for (const rows of [40, 16]) {
+      const ui = await $.ui.mount(pane(columns, rows))
+      expect(await lineWith(ui, /└ status/, columns)).toBeDefined()
+      const texts = (await ui.findAll({ type: 'Text' })).map(found => found.text ?? '')
+      expect(texts.filter(text => cells(text) > columns)).toEqual([])
+      const margin = rows >= 20 ? 2 : 1
+      const field = columns >= 56 ? 11 : 9
+      // whole lines start with their margin; a lane's own runs start with `━`
+      const laneLines = texts.filter(text => text.includes('━') && text.startsWith(' '))
+      // in the short pane the row below the pressed one is cut, as any row off the open path
+      expect(laneLines).toHaveLength(rows === 40 ? 6 : 5)
+      for (const line of laneLines) {
+        expect([columns, columns - 1]).toContain(cells(line))
+        const isMain = /^ *main /.test(line)
+        expect(cellAt(line, (isMain ? margin : margin - 1) + 2 + field - 1)).toBe(' ')
+      }
+      expect(await heightOf(ui)).toBeLessThanOrEqual(rows)
+      await ui.unmount()
+    }
+  }
+})
+
+// ── lanes: while the turn runs ──────────────────────────────────────────────
+
+// A turn 10 s in: main waited 2 s, then started an agent that thinks since 5 s in.
+const runningLanes = (more: Record<string, unknown> = {}, turn: Record<string, unknown> = {}) => ({
+  ...storedActivity(
+    [{ id: 'tu-a', tool: 'Agent', summary: 'look', callHash: 'h-a', turn: 1, startedAt: NOW_LANES - 8000, ranAt: NOW_LANES - 8000, status: 'run' }],
+    [{ ...turnSeed(1), startedAt: NOW_LANES - 10_000, durationMs: undefined, agents: 1, lanes: { stepMs: 1000, rows: [{ samples: 'ww' }, { agentId: 'a1', samples: '' }] }, ...turn }],
+  ),
+  billing: 'plan',
+  agents: [{ toolUseId: 'tu-a', agentId: 'a1', type: 'Explore', description: 'look', isBackground: false, turn: 1, startedAt: NOW_LANES - 8000, status: 'run' }],
+  live: [{ key: 'a1:t:0', index: 0, agentId: 'a1', model: 'claude-haiku-5-5', startedAt: NOW_LANES - 6000, turn: 1, reqNo: 1, phase: 'thinking', thinkingChars: 3, textChars: 0, inputChars: 0, phaseSince: NOW_LANES - 5000, thinkMs: 0, writeMs: 0 }],
+  ...more,
+})
+
+test('a running turn draws what has not ended, from its start to now', async ($, on) => {
+  mock.clock(on, { now: NOW_LANES })
+  const stateOf = watchState(on as never)
+  seed(on as never, runningLanes())
+  const wide = await openSample($, 60, 40)
+  expect((await turnLines(wide, 60)).slice(0, 3)).toEqual([
+    `               0${' '.repeat(44)}`,
+    `    main       ${'━'.repeat(37)}${' '.repeat(8)}`,
+    `   Explore${' '.repeat(23)}${'━'.repeat(18)}  8.0s  `,
+  ])
+  await wide.unmount()
+  const narrow = await $.ui.mount(pane(36, 40))
+  expect((await turnLines(narrow, 36)).slice(0, 3)).toEqual([
+    `             0${' '.repeat(22)}`,
+    `    main     ${'━'.repeat(21)}  `,
+    `   Explore${' '.repeat(13)}${'━'.repeat(10)}  `,
+  ])
+  await narrow.unmount()
+  // drawn, never written: no write of the state across two mounts
+  expect(stateOf.writes()).toBe(0)
+})
+
+test("an ended turn's lanes run to its last agent's end, to now while one runs", async ($, on) => {
+  mock.clock(on, { now: NOW_LANES })
+  const stateOf = watchState(on as never)
+  // the turn ended 4 s in; its agent went on, thinking since 5 s in
+  const running = runningLanes({ tools: [] }, { durationMs: 4000 })
+  let stored: unknown = running
+  seedFrom(on as never, () => stored)
+  const live = await openSample($, 60, 40)
+  expect((await turnLines(live, 60)).slice(0, 3)).toEqual([
+    `               0${' '.repeat(44)}`,
+    `    main       ${'━'.repeat(8)}${' '.repeat(37)}`,
+    `   Explore${' '.repeat(23)}${'━'.repeat(18)}  8.0s  `,
+  ])
+  await live.unmount()
+  // the agent ended 2 s ago, its lane painted: the scale stops there. A call it left unended paints nothing.
+  stored = {
+    ...running, live: [],
+    tools: [{ id: 'tu-left', tool: 'Bash', summary: 'npm test', callHash: 'h', turn: 1, startedAt: NOW_LANES - 7000, ranAt: NOW_LANES - 7000, status: 'run', agentId: 'a1' }],
+    agents: [{ ...running.agents[0], status: 'completed', durationMs: 6000 }],
+    turns: [{ ...(running.turns[0] as object), lanes: { stepMs: 1000, rows: [{ samples: 'ww' }, { agentId: 'a1', samples: '    tttt' }] } }],
+  }
+  const ended = await $.ui.mount(pane(60, 40))
+  expect((await turnLines(ended, 60)).slice(1, 3)).toEqual([
+    `    main       ${'━'.repeat(10)}${' '.repeat(35)}`,
+    `   Explore${' '.repeat(23)}${'━'.repeat(18)}  6.0s  `,
+  ])
+  await ended.unmount()
+  expect(stateOf.writes()).toBe(0)
+})
+
+test('a call waiting on your answer is yours on its lane until you answer', async ($, on) => {
+  mock.clock(on, { now: NOW_LANES })
+  const tools = [
+    { id: 'tu-a', tool: 'Agent', summary: 'look', callHash: 'h-a', turn: 1, startedAt: NOW_LANES - 8000, ranAt: NOW_LANES - 8000, status: 'run' },
+    { id: 'tu-ask', tool: 'Bash', summary: 'rm -rf build', callHash: 'h-ask', turn: 1, startedAt: NOW_LANES - 3000, status: 'run', agentId: 'a1', permission: { decision: 'ask', approver: 'person' } },
+  ]
+  seed(on as never, runningLanes({ tools, waiting: { since: NOW_LANES - 3000 } }))
+  const ui = await openSample($, 60, 40)
+  expect(laneRuns(await runsOf(ui, /^ {4}main /))).toEqual([[8, 'dim'], [29, 'suggestion']])
+  expect(laneRuns(await runsOf(ui, /^ {3}Explore /))).toEqual([[7, 'claude'], [11, 'warning']])
+  await ui.unmount()
+})
+
+test('thirteen requests streaming at once each paint their lane', { timeoutMs: 20_000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: NOW_LANES })
+  const stateOf = watchState(on as never)
+  quietTools(on as never)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('agent.spawn', (_, e) => ({ model: 'claude-haiku-5-5', agentId: `a-${e.description}` }))
+  let release!: () => void
+  const released = new Promise<void>(resolve => { release = resolve })
+  on('turn.step', async function* (_, e) {
+    yield { kind: 'thinking', index: 0, text: 'hmm' }
+    await released
+    return finished(e)
+  })
+  await $.turn.start({ text: 'fan out', turnId: 't1' })
+  const ids = Array.from({ length: 12 }, (_, i) => `${i + 1}`)
+  for (const id of ids) await $.agent.spawn({ ...SPAWN, tool_use_id: `tu-${id}`, description: id } as never)
+  const streams = [undefined, ...ids.map(id => `a-${id}`)].map(agentId =>
+    $.turn.step({ turnId: 't1', index: 0, model: 'claude-haiku-5-5', messageCount: 1, agentId } as never))
+  for (const stream of streams) await stream.next()
+  await clock.advance(2000)
+  await settle()
+  expect(stateOf().live).toHaveLength(13)
+  const ui = await openSample($, 60, 40)
+  const lines = await turnLines(ui, 60)
+  // the lane's last cell, the one just left of the time
+  expect(lines.find(line => /^ {4}main /.test(line))).toMatch(/━ {8}$/)
+  expect(lines.filter(line => /^ {3}Explore +.*━ {2}2\.0s {2}$/.test(line))).toHaveLength(8)
+  await ui.unmount()
+  release()
+  for (const stream of streams) while (!(await stream.next()).done) {}
+})
+
+test('a turn just begun draws its scale and blank lanes', async ($, on) => {
+  mock.clock(on, { now: NOW_LANES })
+  seed(on as never, runningLanes({ tools: [], live: [] }, { startedAt: NOW_LANES, lanes: { stepMs: 1000, rows: [{ samples: '' }, { agentId: 'a1', samples: '' }] } }))
+  const ui = await openSample($, 60, 40)
+  const lines = (await turnLines(ui, 60)).slice(0, 3)
+  expect(lines[0]).toMatch(/^ {15}0 +$/)
+  expect(lines[1]).toMatch(/^ {4}main +$/)
+  expect(lines[2]).toMatch(/^ {3}Explore +-?\d/)
+  expect(lines.some(line => line.includes('━'))).toBe(false)
+  await ui.unmount()
+})
+
+test("the pane is never taller than its height from 14 to 40 rows with a turn's lanes open, an agent pressed", { timeoutMs: 120_000 }, async ($, on) => {
+  mock.clock(on, { now: NOW_LANES })
+  const rateLimits = [{ kind: 'five_hour', percentUsed: 78, resetsAt: NOW_LANES + 113 * MINUTE }, { kind: 'seven_day', percentUsed: 34, resetsAt: NOW_LANES + 50 * HOUR }]
+  seed(on as never, { ...sampleLanes(), rateLimits })
+  expect(await sweepHeights($, [[['turn:1'], /^ +main /, 14], [['turn:1', 'turn:1/agents/a-exc'], /└ status/, 14]])).toEqual([])
+})
+
+// ── lanes: from the independent review ──────────────────────────────────────
+
+test('a child a background agent starts during the next turn stays under its parent, in its turn', { timeoutMs: 20_000 }, async ($, on) => {
+  mock.clock(on, { now: 1_000_000 })
+  const stateOf = watchState(on as never)
+  quietTools(on as never)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: 'ok' }))
+  on('agent.spawn', (_, e) => ({ model: 'claude-haiku-5-5', agentId: e.tool_use_id === 'tu-parent' ? 'agent-parent' : 'agent-child' }))
+  await $.turn.start({ text: 'start a helper', turnId: 't1' })
+  await $.agent.spawn({ ...SPAWN, tool_use_id: 'tu-parent', description: 'parent' } as never)
+  await $.turn.complete({ turnId: 't1', answer: 'ok', durationMs: 1, reason: 'answer' } as never)
+  await $.turn.start({ text: 'something else', turnId: 't2' })
+  // the parent, still at work in the background, starts a child
+  await $.agent.spawn({ ...SPAWN, tool_use_id: 'tu-child', description: 'child', parentAgentId: 'agent-parent' } as never)
+  const { agents, turns } = stateOf()
+  expect(agents.map(ag => ag.turn)).toEqual([1, 1])
+  expect(turns.map(t => [t.agents, t.lanes!.rows.map(row => row.agentId)])).toEqual([[2, [undefined, 'agent-parent', 'agent-child']], [0, [undefined]]])
+})
+
+test('two forks in one turn are two rows, each pressed on its own', async ($, on) => {
+  mock.clock(on, { now: NOW_LANES })
+  const forks = [laneAgent('', 'a-f1', 'fork', 50, 30), laneAgent('', 'a-f2', 'fork', 60, 20)]
+  seed(on as never, sampleLanes({}, [...SAMPLE_AGENTS, ...forks], [...SAMPLE_LOOPS, laneLoop('a-f1', 50_000), laneLoop('a-f2', 40_000)]))
+  const ui = await openSample($, 60, 50)
+  await ui.press({ key: 'turn:1/agents/a-f1' })
+  expect((await turnLines(ui, 60)).filter(line => /├ task/.test(line))).toHaveLength(1)
+  await ui.unmount()
+})
+
+test('agents of one workflow run, sharing its call id, each keep their own lane', { timeoutMs: 20_000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const stateOf = watchState(on as never)
+  quietTools(on as never)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  let spawned = 0
+  on('agent.spawn', () => ({ model: 'claude-haiku-5-5', agentId: `wf-${(spawned += 1)}` }))
+  await $.turn.start({ text: 'run the workflow', turnId: 't1' })
+  // a workflow run's agents share its Workflow call's id (AgentSpawnInput.tool_use_id)
+  await $.agent.spawn({ ...SPAWN, tool_use_id: 'tu-wf', description: 'step one' } as never)
+  await $.agent.spawn({ ...SPAWN, tool_use_id: 'tu-wf', description: 'step two' } as never)
+  // only the second agent works: a 3 s call from 2 s in
+  await clock.advance(2000)
+  await $.tool.check({ tool: 'Bash', input: { command: 'make' }, tool_use_id: 'tu-make', agentId: 'wf-2' } as never)
+  await clock.advance(3000)
+  await $.classic.PostToolUse({ tool_name: 'Bash', tool_input: { command: 'make' }, tool_use_id: 'tu-make', agent_id: 'wf-2', duration_ms: 3000, tool_response: '' } as never)
+  // the first agent did nothing: its lane stays blank
+  expect(stateOf().turns[0]!.lanes!.rows).toEqual([{ samples: '' }, { agentId: 'wf-1', samples: '' }, { agentId: 'wf-2', samples: '  ccc' }])
+})
+
+test("a main request heard after its turn's end, before the next turn, does not paint main past the end", async ($, on) => {
+  mock.clock(on, { now: NOW_LANES })
+  const running = runningLanes({ tools: [] }, { durationMs: 4000 })
+  const mainLive = { key: 'main:t:9', index: 0, model: 'claude-opus-5-5', startedAt: NOW_LANES - 3000, turn: 1, reqNo: 2, phase: 'waiting', thinkingChars: 0, textChars: 0, inputChars: 0, phaseSince: NOW_LANES - 3000, thinkMs: 0, writeMs: 0 }
+  let stored: unknown = running
+  seedFrom(on as never, () => stored)
+  const without = await openSample($, 60, 40)
+  const before = (await turnLines(without, 60))[1]
+  await without.unmount()
+  stored = { ...running, live: [...(running.live as unknown[]), mainLive] }
+  const withLive = await $.ui.mount(pane(60, 40))
+  const after = (await turnLines(withLive, 60))[1]
+  await withLive.unmount()
+  expect(after).toBe(before)
+})
+
+test("main's request still streaming at its turn's end paints main only to the end", { timeoutMs: 20_000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const stateOf = watchState(on as never)
+  quietTools(on as never)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: 'ok' }))
+  on('turn.step', async function* (_, e) {
+    await clock.sleep(500)
+    yield { kind: 'text', index: 0, text: 'ok' }
+    await clock.sleep(4000)
+    return finished(e)
+  })
+  await $.turn.start({ text: 'hi', turnId: 't1' })
+  const request = $.turn.step({ turnId: 't1', index: 0, model: 'claude-opus-5-5', messageCount: 1 } as never)
+  const first = request.next()
+  await clock.advance(1000)
+  await first
+  await $.turn.complete({ turnId: 't1', answer: 'ok', durationMs: 1, reason: 'answer' } as never)
+  const rest = (async () => { while (!(await request.next()).done) {} })()
+  await clock.advance(4000)
+  await rest
+  const t = stateOf().turns[0]!
+  expect(t.lanes!.rows[0]!.samples.length).toBeLessThanOrEqual(Math.ceil(t.durationMs! / t.lanes!.stepMs))
 })
