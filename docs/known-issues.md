@@ -37,9 +37,8 @@ From the owner's notes of 2026-12-09; the code has changed since (0.5, 0.6), so 
 
 - Agent row (0.8): `limits` with an API key; `compactAt` with auto-compaction off.
 
-- Limits and bars (2026-12-16): a window `reached`; the footer on with no window filling early (Limits gone, the
-  windows in the footer alone); the short words in a pane wide enough for the long ones; Limits giving way in a full
-  roomy pane; a branch behind its upstream, detached, or with none; the colors of Files' bar.
+- Session tokens in Now (2026-12-17): after a compaction; a subagent's, as `agents`; the colors of all ten kinds; a narrow pane, or one too full for the idle stations.
+- Limits and bars (2026-12-16): a window used up, or past its reset, in the footer; a branch behind its upstream, detached, or with none; the colors of Files' bar.
 
 - Failures and stations (2026-12-16): the conversation moving to a call pressed under a kind or among the slowest; an
   open station in a pane under 30 rows as its call ends; an MCP tool's failure in the pane. Seen since, in the turn
@@ -101,18 +100,21 @@ What the directory's validation refuses (2026-12-14), once what the code could c
 
 ## Accepted limits (limits and bars, 2026-12-16)
 
-- A burst after an idle stretch reads as `resets first` until the window's average catches up.
+- A burst after an idle stretch has no forecast until the window's average catches up.
 - A session's limit figures are as old as its last response; another session may have used more since.
 - A window's start is taken as its reset less 5 h or 7 days: the engine gives no start.
 - The branch is as of the last read: a push or a commit made outside the session shows at the next one.
 - `--branch` makes git count the commits ahead and behind, which a plain porcelain status does not: in a very large,
   far-diverged repository the read is slower and may meet its 5 s timeout. From reading git's behaviour, not measured.
 - A station's last calls are in the order they began: two of one station run side by side show in that order.
-- A window of another kind than 5 h or 7 days has no row in Limits; the engine names no other on a plan.
-- Framed, under 32 columns, a Limits row's words may still be cut with an ellipsis. From 32 columns (unframed, from 30,
-  the narrowest pane) the bars give up cells, down to 4, so the short words fit.
-- Limits' header and a row can differ by a minute: each time is rounded down by itself (`full in ~48m`, `resets 2h7m`,
-  `fills 1h18m before its reset`).
+- A window of another kind than 5 h or 7 days has no forecast; the engine names no other on a plan.
+- With the footer off nothing says when a window will be full: Turns' header has its use alone.
+
+## Accepted limits (session tokens, 2026-12-17)
+
+- The split is an estimate: the engine gives a request's tokens, never whose they are. The total is exact.
+- What a resumed session carried before loopscope heard it is `base`.
+- Old tool results the engine drops from the prompt are taken from every kind by its share, not from their own.
 
 ## Accepted limits (0.8, agent row)
 

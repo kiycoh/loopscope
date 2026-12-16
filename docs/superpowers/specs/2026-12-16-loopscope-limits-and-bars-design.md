@@ -238,3 +238,15 @@ it fills, a turn's bar part by part, `▪` `✗` `⊘`, Files' added and removed
 with its color swapped (eleven mutants, one at a time, in a scratch copy), and the test of where Limits goes with the
 layout without it removed, and with Limits always gone under title rules. Not fixed, in known-issues: the header and a
 row can differ by a minute. `claude plugin test .` with both specs: 191 pass.
+
+## Changed in 0.10.1 (owner, 2026-12-16 and 17)
+
+- **Limits leaves the pane.** What it said that the footer did not, when a window will be full, is in the footer's
+  window, only where that comes before its reset: `5h ━━━━┃━╌╌ 78% used · full in ~48m · resets 2h7m`. The bar keeps
+  `┃` on the time gone by (2026-12-17). `resets first` is said nowhere. With the footer off, Turns' header has the windows' use, as in 0.9.1.
+- **`tt · ttu · ot` leaves the footer** for the session's time, `session 1h12m`, from `$.session.usage().startedAt`.
+  Nothing new is kept; the main thread's three totals are no longer (`activity-18`).
+- An idle footer is redrawn once a minute, in place of the idle pane.
+- **Now begins with the session's tokens by kind of work** (owner, 2026-12-17): a bar with the total over all requests,
+  the rows beneath as its legend. Each request is split among what its prompt carries (`hooks/spend.ts`), so the kinds add up
+  to the total. In every framed pane; the idle stations give way before it.

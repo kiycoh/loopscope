@@ -43,9 +43,8 @@ The pane opens by itself when a session starts, if the terminal is wide enough. 
 The pane has these sections, from top to bottom. A section with nothing to show is left out. Where a row has details, click it or press Enter on it to open them.
 
 - **State line:** what the session is doing right now. `THINKING`, `WRITING` and `CALLING ×2` (two tool calls running) say what Claude is at. `WAITING ON YOU` means a permission, a question or a dialog needs your answer, and `STUCK ×3` that the same call or the same error came three times in a row. The rest are `WAITING` (for the model), `AGENTS ×2` (the turn is over, two subagents still work) and `IDLE`. The right side shows the last turn and how long it took.
-- **Now:** one row for each kind of work (`model`, `files`, `shell`, `browser`, `web`, `mcp`, `agents`, `skills`, `other`, `hooks`) with the call running or the last one, and a `you` row while a permission waits on your answer. From 50 columns a row also marks its last five calls (`▪` fine, `✗` failed, `⊘` refused), and the `model` row its last requests' output speed and, beside the model's name, its effort. Press a station to open it: its failures and time in all, its typical call and its slowest ones. Problems appear under the row they belong to: a stuck loop, a subagent over the limit you set in [Options](#options), a slow or failed request, a slow hook, a file read again for nothing.
+- **Now:** at the top, in a pane of 20 rows or more with room for it, the tokens the whole session has consumed, as a bar split by kind of work; the rows beneath are its legend, each name in its segment's color, with its tokens from 56 columns. What a file read or a command leaves in the conversation is sent again with every request after it, and counts each time; `base` is what every request carries anyway (the system prompt, tools, memory files, your messages). Then one row for each kind of work (`model`, `files`, `shell`, `browser`, `web`, `mcp`, `agents`, `skills`, `other`, `hooks`) with the call running or the last one, and a `you` row while a permission waits on your answer. From 50 columns a row also marks its last five calls (`▪` fine, `✗` failed, `⊘` refused), and the `model` row its last requests' output speed and, beside the model's name, its effort. Press a station to open it: its failures and time in all, its typical call and its slowest ones. Problems appear under the row they belong to: a stuck loop, a subagent over the limit you set in [Options](#options), a slow or failed request, a slow hook, a file read again for nothing.
 - **Sessions:** your Claude Code sessions on this machine, this one included, once there is more than one. They are grouped by folder, the ones waiting on you first. Open a folder to see each session by the name you gave it.
-- **Limits:** on a subscription, how much of each limit window (5 hours, 7 days) is used, how much of its time has gone by (`┃`), and whether it fills before it resets, at its average so far. It is always there in a tall pane with the footer off; otherwise only while a window would fill early or is full. When it is not drawn, the windows are in the footer, or in the Turns header with the footer off.
 - **Context:** a curve of how full the context has been since the session began, each drop a compaction and `⇣` on the row where the next one comes, then the tool results that added the most and the past compactions. Click the curve to see what every request carries before the conversation itself.
 - **Permissions:** every call, grouped by outcome (success, failed, refused, waiting), the failed ones by kind of error with how many and when the last was, with who decided each and why: `your rule`, `auto`, `hook`, `you` or `host` (the program Claude Code runs in). Once you have approved three calls that a single allow rule would cover, it shows you the rule; adding it is up to you.
 - **Turns:** how long each turn took and what it spent, in tokens on a subscription and in estimated dollars with an API key. Open a turn to see where its time went, as a bar (the wait for the model, thinking, writing, tools, you, hooks), how much of its prompts came from cache, and every request, call, agent and hook in it. In a turn with subagents, the bar becomes lanes: one for the main thread and one for each subagent, in the same colors, with what each was doing, up to the end of the last subagent even when it goes on after the turn, a failed call marked `✗`. The subagents come costliest first once they have all ended, each under the one that started it.
@@ -55,7 +54,7 @@ Outside the pane:
 
 - **Subagent rows:** Claude Code's own row for each subagent also shows the call it is running, whether it is stuck or over its limit and, with an API key, what it has spent.
 - **Alerts:** a row above the prompt while a loop is stuck, and a desktop notification when a loop gets stuck or a subagent passes its limit.
-- **Footer:** the model, context, plan limits (or spend, with an API key), cache, and think, tool and write time, under the prompt. It is off by default.
+- **Footer:** the model, context, plan limits (or spend, with an API key), cache, and the session's time, under the prompt. It is off by default.
 
 <details>
 <summary>The pane as text</summary>
@@ -63,9 +62,10 @@ Outside the pane:
 ```text
   STUCK ×3                                    turn 3 · 3.9s
 ╭─ Now ────────────────────────────────────────── 6 calls ──
-  · model   opus-5-5  900 out              ████   4   1.5s
- · files   Read auth/session.ts              ▪   1   0.8s
- ✗ shell   Bash npm test -- auth         ⊘⊘✗✗✗   5   0.8s
+  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  base 260k of 264k
+  · model   opus-5-5  900 out       ████   4   3.6k   1.5s
+ · files   Read auth/session.ts       ▪   1          0.8s
+ ✗ shell   Bash npm test -- auth  ⊘⊘✗✗✗   5          0.8s
    ▲ stuck  main  Bash npm test -- auth          ×3  2.4s
 ╰───────────────────────────────────────────────────────────
 ╭─ Context ─────────────────────────── 124k of 200k · 62% ──
@@ -89,7 +89,7 @@ Outside the pane:
 ╰───────────────────────────────────────────────────────────
 ```
 
-In Now, the number on a row counts that kind of work over the session: five shell commands here, two refused and then three times the same failing test, as the marks before the number show.
+In Now, the number on a row counts that kind of work over the session: five shell commands here, two refused and then three times the same failing test, as the marks before the number show. `shell` has no tokens yet: no request has carried what those commands returned.
 
 </details>
 
@@ -99,7 +99,7 @@ Set these in `/config` or in your settings file:
 
 | Option | Default | What it does |
 | --- | --- | --- |
-| `footer` | `false` | Show the model, context, plan limits, cache and times under the prompt. |
+| `footer` | `false` | Show the model, context, plan limits (with when a window will be full, if that comes before its reset), cache and the session's time under the prompt. |
 | `notify` | `true` | Send a desktop notification when a loop gets stuck or a subagent passes its limit. |
 | `agentLimitUsd` | `0` (off) | With an API key: mark a subagent whose estimated cost passes this many dollars. |
 | `agentLimitTokens` | `0` (off) | On a subscription: mark a subagent that passes this many tokens, as Claude Code's own row counts them (its latest request's input and all its output). |

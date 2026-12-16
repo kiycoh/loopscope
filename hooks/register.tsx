@@ -3,12 +3,13 @@ import type { EngineInterface, Register, SessionContextBreakdown, TurnStepChunk 
 
 import type {
   Activity, AgentRow, Billing, Branch, CacheState, Compaction, ContextState, FileRow, Friction, HookCost, LiveStep, LoopTotals, OpenedDiff, Permission,
-  Phase, RepositoryFiles, StationTotals, StepRow, ToolRow, Totals, TurnLanes, TurnRow,
+  Phase, RateLimitState, RepositoryFiles, Spend, StationTotals, StepRow, ToolRow, Totals, TurnLanes, TurnRow,
 } from '../types'
 import { branchOf, changedFilesOf, foldersWritten, hunksOf, MAX_CHANGED_FILES, printable, signaturesOf, trackFiles, type ChangedFile } from './files'
 import { errorKindOf, inputErrorOf } from './failures'
 import { FIRST_STEP_MS, laneCells, markFailure, paintSpan, scaleMarks, type LaneKind, type TurnBounds } from './lanes'
-import { limitBarCells, limitWindow, wholePercent, WINDOW_MS, type LimitWindow, type WindowState } from './limits'
+import { fullInMs, limitBarCells, wholePercent } from './limits'
+import { spendAgentRequest, spendRequest } from './spend'
 import { byUrgency, isActive, isRow, keysToDelete, PEER_PREFIX, projectOf, stateKind, type PeerRow } from './sessions'
 
 const PANE = 'loopscope'
@@ -27,7 +28,7 @@ const CACHE_MISS_SHARE = 0.5
 // cache countdown while idle.
 const AGENT_REFRESH_TICKS = 5
 const IDLE_REDRAW_TICKS = 15
-const LIMITS_REDRAW_TICKS = 60
+const FOOTER_REDRAW_TICKS = 60
 // A loop that makes the same call, or meets the same error, this many times in a row looks stuck.
 const STALL_REPEATS = 3
 // Tool results that added fewer prompt tokens than this get no row under Context; this many is a big one.
@@ -70,15 +71,15 @@ const WARM_CACHE_SHOWN_MS = 300_000
 
 const NO_TOTALS: Totals = {
   requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, tools: 0, toolErrors: 0,
-  lastPromptTokens: 0, lastOutputTokens: 0, thinkMs: 0, writeMs: 0, toolsMs: 0,
+  lastPromptTokens: 0, lastOutputTokens: 0,
 }
 const NO_FRICTION: Friction = { waitedOnPersonMs: 0, ranMs: 0, approvals: {} }
 const EMPTY: Activity = {
-  turn: 0, billing: 'unknown', notified: [], reqCounts: {}, live: [], steps: [], tools: [], stations: {}, outcomes: { ok: 0, err: 0, deny: 0 }, agents: [], main: NO_TOTALS, loops: [], rateLimits: [], friction: NO_FRICTION,
+  turn: 0, billing: 'unknown', notified: [], reqCounts: {}, live: [], steps: [], tools: [], stations: {}, spend: { spent: {}, carried: {} }, outcomes: { ok: 0, err: 0, deny: 0 }, agents: [], main: NO_TOTALS, loops: [], rateLimits: [], friction: NO_FRICTION,
   compactions: [], contextFills: [], hooks: [], files: [], turns: [],
 }
 // Change the tag when Activity's fields change: an old stored value is declined.
-const activity = atom({ plugin: 'loopscope', key: 'activity' } as const, EMPTY, { shape: 'activity-17' })
+const activity = atom({ plugin: 'loopscope', key: 'activity' } as const, EMPTY, { shape: 'activity-18' })
 const tick = atom({ plugin: 'loopscope', key: 'tick' } as const, 0)
 const peers = atom({ plugin: 'loopscope', key: 'peers' } as const, [] as PeerRow[])
 const openedDiff = atom({ plugin: 'loopscope', key: 'openedDiff' } as const, null as OpenedDiff | null)
@@ -92,9 +93,9 @@ const runningTools = new Set<string>()
 const isBusy = () => liveSteps.size + runningTools.size > 0
 // The main conversation's cache expiry, so the idle timer knows whether a countdown is on screen.
 let cacheExpiresAt: number | undefined
-// The last reset still to come among the windows Limits draws, so the idle timer knows their times move. Each drawing
-// sets it anew; the timer clears it at each minute's redraw, so with the pane closed it rests after one write.
-let limitsLastResetAt: number | undefined
+// The footer was drawn, so the idle timer knows its times move. Each drawing sets it anew; the timer clears it at each
+// minute's redraw, so with no footer it rests after one write.
+let isFooterDrawn = false
 
 // Bookkeeping never breaks the session: its failures are dropped.
 const quiet = (work: Promise<unknown>) => work.catch(() => undefined)
@@ -381,11 +382,7 @@ function attributeGrowth(a: Activity, row: StepRow, before: Totals): ToolRow[] {
 
 // A request is counted in the turn it began in: its tokens, and for the main thread its time.
 function recordStep(a: Activity, row: StepRow, hasUsage: boolean): Activity {
-  // With usage or not, as the turn counts it: the footer's totals are the turns' sum.
-  const timed = withLoop(recordRequest(a, row, hasUsage), row.agentId, t => ({
-    ...t, thinkMs: t.thinkMs + (row.thinkMs ?? 0), writeMs: t.writeMs + (row.writeMs ?? 0),
-  }))
-  return withTurn(timed, row.turn, t => ({
+  return withTurn(recordRequest(a, row, hasUsage), row.turn, t => ({
     ...t,
     requests: t.requests + 1,
     tokensIn: t.tokensIn + (hasUsage ? row.input + row.cacheRead + row.cacheWrite : 0),
@@ -398,6 +395,19 @@ function recordStep(a: Activity, row: StepRow, hasUsage: boolean): Activity {
 }
 
 // A request with usage counts toward its loop; one cut short (no usage) is listed but adds nothing.
+/** The session's tokens by kind of work with this request's, `tools` being the calls as it found them. */
+function spendOf(a: Activity, row: StepRow, before: Totals, tools: readonly ToolRow[]): Spend {
+  const prompt = row.input + row.cacheRead + row.cacheWrite
+  if (row.agentId !== undefined) return spendAgentRequest(a.spend, prompt + row.output)
+  const grown: Record<string, number> = {}
+  tools.forEach((t, i) => {
+    if (t === a.tools[i] || t.addedTokens === undefined) return
+    const station = stationOf(t.tool)
+    grown[station] = (grown[station] ?? 0) + t.addedTokens
+  })
+  return spendRequest(a.spend, prompt, row.output, before.requests === 0 ? undefined : { prompt: before.lastPromptTokens, output: before.lastOutputTokens }, grown)
+}
+
 function recordRequest(a: Activity, row: StepRow, hasUsage: boolean): Activity {
   if (!hasUsage) return { ...a, steps: [...a.steps, row].slice(-MAX_STEPS) }
   const before = loopTotals(a, row.agentId)
@@ -417,7 +427,8 @@ function recordRequest(a: Activity, row: StepRow, hasUsage: boolean): Activity {
     ...(isSlowStart ? { typicalTtftMs: typical } : {}),
   }
   const tools = attributeGrowth(a, row, before)
-  return withLoop({ ...a, tools, steps: [...a.steps, done].slice(-MAX_STEPS) }, row.agentId, t => ({
+  const spend = spendOf(a, row, before, tools)
+  return withLoop({ ...a, tools, spend, steps: [...a.steps, done].slice(-MAX_STEPS) }, row.agentId, t => ({
     ...t,
     requests: t.requests + 1,
     input: t.input + row.input,
@@ -583,7 +594,7 @@ function endTool(a: Activity, id: string, now: number, end: ToolEnd): Activity {
   const waitedMs = ranAt - before.startedAt
   const ranMs = Math.max(0, durationMs - waitedMs)
   const ran = withStation(ended, before.tool, s => ({ ...s, ranMs: s.ranMs + ranMs }))
-  return withTurn(withLoop(ran, undefined, t => ({ ...t, toolsMs: t.toolsMs + ranMs })), before.turn, t => ({
+  return withTurn(ran, before.turn, t => ({
     ...t,
     toolsMs: t.toolsMs + ranMs,
     youMs: t.youMs + (isPersonApproval(done) && !done.isWaitCounted ? waitedMs : 0),
@@ -1120,11 +1131,8 @@ type View = {
   width: number
   isFramed: boolean
   isRoomy: boolean
-  /**
-   * When Limits is drawn: whatever its windows say (the roomiest layout, with the footer off), while a window fills
-   * early or is reached, or not at all (the last layout, where it does not fit).
-   */
-  limitsWhen: 'always' | 'filling' | 'never'
+  /** Now begins with the session's tokens by kind of work: in a framed pane, where Turns keeps its three rows beside it. */
+  hasSpend: boolean
   who: (agentId?: string) => string
   agentById: Map<string, AgentRow>
   stalls: Stall[]
@@ -1432,20 +1440,26 @@ function nowSection(v: View, itemRoom = Infinity): Section | undefined {
   for (const { station, row } of events.slice(0, cap)) putUnder(station, row)
 
   const rows: Row[] = []
+  const named = new Set<string>()
   const hasCount = v.width >= MIN_COLUMNS_FOR_COUNT
   // The right part: the station's last calls, its count and its time; padded to keep their columns. Without the count
   // the time stands flush right alone.
-  const rightOf = (strip: Line, count: number | undefined, time: string, isAtWork: boolean): Line => hasCount
-    ? [seg(' '.repeat(STRIP_CELLS - lineCells(strip))), ...strip, dim((count === undefined ? '' : String(count)).padStart(4)), isAtWork ? seg(time.padStart(7)) : dim(time.padStart(7))]
+  // The session's tokens, when their bar is drawn: each row names its segment, in its color and with its figure.
+  const spent = v.hasSpend ? a.spend.spent : {}
+  const hasTokens = v.width >= MIN_COLUMNS_FOR_TOKENS && Object.keys(spent).length > 0
+  const tokensOf = (name: string) => (hasTokens ? [dim((spent[name] ? k(spent[name]) : '').padStart(7))] : [])
+  const rightOf = (name: string, strip: Line, count: number | undefined, time: string, isAtWork: boolean): Line => hasCount
+    ? [seg(' '.repeat(STRIP_CELLS - lineCells(strip))), ...strip, dim((count === undefined ? '' : String(count)).padStart(4)), ...tokensOf(name), isAtWork ? seg(time.padStart(7)) : dim(time.padStart(7))]
     : [isAtWork ? seg(time) : dim(time)]
   const stationRow = (glyph: Seg, name: string, text: Line, strip: Line, count: number | undefined, time: string, isAtWork: boolean): Row => ({
-    line: [glyph, seg(` ${name.padEnd(NAME_CELLS)}`), ...text],
-    right: rightOf(strip, count, time, isAtWork),
+    line: [glyph, seg(` ${name.padEnd(NAME_CELLS)}`, spent[name] ? SPEND_PARTS.find(part => part.name === name)?.style : undefined), ...text],
+    right: rightOf(name, strip, count, time, isAtWork),
   })
   // What sits under a station is indented, so it reads as that station's; an open station's rows come first.
   const add = (station: string, row: Row, isAtWork: boolean, isUsed: boolean, opened: Row[] = []) => {
     const beneath = under.get(station) ?? []
     if (!isAtWork && beneath.length === 0 && !(v.isRoomy && isUsed) && station !== v.stationKept) return
+    named.add(station)
     rows.push(row, ...opened, ...beneath.map(r => ({ ...r, line: [seg('  '), ...r.line] })))
   }
 
@@ -1462,7 +1476,7 @@ function nowSection(v: View, itemRoom = Infinity): Section | undefined {
   const speeds = rates.length === 0 ? [] : [seg(rates.map(rate => EIGHTHS[Math.max(1, Math.round((rate / Math.max(...rates)) * 8))]).join(''), { color: 'success' })]
   // Where the row would be cut, the effort goes first, then the name: the phase says more.
   const modelText = (drawn: LiveStep | StepRow, phase: Seg, time: string, isAtWork: boolean): Line => {
-    const room = v.width - (v.isFramed ? 4 : 2) - lineCells(rightOf(speeds, requests, time, isAtWork)) - 1 - (2 + NAME_CELLS)
+    const room = v.width - (v.isFramed ? 4 : 2) - lineCells(rightOf('model', speeds, requests, time, isAtWork)) - 1 - (2 + NAME_CELLS)
     const name = modelName(drawn.model)
     const withEffort = name.length > 0 && drawn.effort !== undefined && hasCount ? [dim(`${shortModel(drawn.model)} ${drawn.effort}  `)] : name
     return [withEffort, name].map(first => [...first, phase]).find(line => lineCells(line) <= room) ?? [phase]
@@ -1505,10 +1519,38 @@ function nowSection(v: View, itemRoom = Infinity): Section | undefined {
   const hookRuns = a.hooks.reduce((n, hook) => n + hook.runs, 0)
   add('hooks', stationRow(dim('·'), 'hooks', lastHook === undefined ? [] : [dim(lastHook.event)], [], hookRuns > 0 ? hookRuns : undefined, '', false), false, hookRuns > 0)
 
+  if (v.hasSpend) rows.unshift(...spendRows(v, named))
   if (rows.length === 0) return undefined
   const calls = Object.values(a.stations).reduce((n, totals) => n + totals.calls, 0)
   const head = calls === 0 ? [] : [dim(`${calls} call${calls === 1 ? '' : 's'}`)]
   return { title: 'Now', topRight: head, ruleRight: head, rows }
+}
+
+// The kinds of work in the order of Now's rows, after what every request resends; none in the colors of an alarm.
+const SPEND_PARTS: readonly { name: string; style: Style }[] = [
+  { name: 'base', style: { dim: true } }, { name: 'model', style: { color: 'claude' } }, { name: 'files', style: { color: 'success' } },
+  { name: 'shell', style: { color: 'suggestion' } }, { name: 'browser', style: { color: 'planMode' } }, { name: 'web', style: { color: 'ide' } },
+  { name: 'mcp', style: { color: 'bashBorder' } }, { name: 'agents', style: { color: 'merged' } }, { name: 'skills', style: {} }, { name: 'other', style: { color: 'subtle' } },
+]
+
+const MIN_COLUMNS_FOR_TOKENS = 56
+
+/**
+ * The session's tokens by kind of work, over all its requests: a bar with the total and `base`, which has no row of its
+ * own. The rows under it name the other kinds; beneath the bar, only those with no row drawn.
+ */
+function spendRows(v: View, named: ReadonlySet<string>): Row[] {
+  const parts = SPEND_PARTS.map(part => v.a.spend.spent[part.name] ?? 0)
+  const total = parts.reduce((n, part) => n + part, 0)
+  if (total === 0) return []
+  const inner = v.width - (v.isFramed ? 4 : 2)
+  const isWide = v.width >= MIN_COLUMNS_FOR_TOKENS
+  const right = [...(isWide ? [dim(`base ${k(parts[0]!)} of `)] : []), seg(k(total))]
+  const shares = splitCells(parts, inner - lineCells(right) - 2)
+  const names = SPEND_PARTS.flatMap((part, i): Line[] => (
+    parts[i]! > 0 && !named.has(part.name) && !(isWide && i === 0) ? [[seg(part.name, part.style), dim(` ${k(parts[i]!)}`)]] : []
+  ))
+  return [{ line: SPEND_PARTS.map((part, i) => seg('━'.repeat(shares[i]!), part.style)), right, notes: packedLines(names, inner, '  ') }]
 }
 
 const MIN_RUNS_FOR_TYPICAL = 3
@@ -1554,76 +1596,6 @@ function stationItems(v: View, station: string, key: string, itemRoom: number): 
   const items = [...summary, ...slowest]
   // As an open turn's rows: a pressed call is never cut from under the press, and the cut is marked.
   return fitRows(items, itemRoom, v.open, [0, items.length])
-}
-
-const LIMIT_BAR_CELLS = 20
-const LIMIT_BAR_CELLS_NARROW = 10
-const MIN_LIMIT_BAR_CELLS = 4
-// Narrower than this, a window's bar has 10 cells and its words are short.
-const MIN_COLUMNS_FOR_LONG_LIMITS = 56
-const LIMIT_COLOR: Record<WindowState, string | undefined> = {
-  past: undefined, reached: 'error', unknown: 'success', measuring: 'success', fills: 'warning', 'resets first': 'success',
-}
-
-/** The windows Limits draws, 5h first; none on a plan with no reading, and none where the layout leaves them to Turns. */
-function limitsShown(v: View): LimitWindow[] {
-  if (v.a.billing !== 'plan') return []
-  const windows = v.a.rateLimits.flatMap(limit => limitWindow(limit, v.now) ?? []).sort((x, y) => WINDOW_MS[x.kind] - WINDOW_MS[y.kind])
-  return v.limitsWhen === 'always' || (v.limitsWhen === 'filling' && windows.some(w => w.state === 'fills' || w.state === 'reached')) ? windows : []
-}
-
-function limitWords(w: LimitWindow, isShort: boolean): Line {
-  switch (w.state) {
-    case 'past': return [dim(isShort ? 'passed' : 'reset passed')]
-    case 'reached': return [seg(isShort ? 'full' : 'reached', { color: 'error' })]
-    case 'unknown': return []
-    case 'measuring': return [dim(isShort ? '…' : 'measuring')]
-    case 'fills': {
-      // `<1m` is already a bound: no tilde before it.
-      const fullIn = span(w.fullInMs!)
-      return [seg(`${isShort ? '' : 'full in '}${fullIn.startsWith('<') ? '' : '~'}${fullIn}`, { color: 'warning' })]
-    }
-    case 'resets first': return [dim(isShort ? 'ok' : 'resets first')]
-  }
-}
-
-/** A window's row: its bar, its use, where it is going; when it resets at the right. */
-function limitRow(w: LimitWindow, barCells: number, isShort: boolean): { line: Line; right: Line } {
-  const { filled, mark } = limitBarCells(w, barCells)
-  const style: Style = w.state === 'past' ? { dim: true } : { color: LIMIT_COLOR[w.state] }
-  // The cells from `from` to `to`: those filled, then those empty.
-  const cellsOf = (from: number, to: number): Line => {
-    const full = Math.max(0, Math.min(filled, to) - from)
-    return [seg('━'.repeat(full), style), dim('╌'.repeat(to - from - full))]
-  }
-  const bar = mark === undefined ? cellsOf(0, barCells) : [...cellsOf(0, mark), seg('┃', { bold: true }), ...cellsOf(mark + 1, barCells)]
-  const words = limitWords(w, isShort)
-  const resetsIn = w.state === 'past' ? undefined : w.resetsInMs
-  return {
-    line: [seg(`${RATE_LIMIT_NAMES[w.kind]} `), ...bar, seg(` ${String(wholePercent(w.usedShare * 100)).padStart(3)}%`), ...(words.length > 0 ? [seg('  '), ...words] : [])],
-    right: resetsIn === undefined ? [] : [dim(isShort ? span(resetsIn) : `resets ${span(resetsIn)}`)],
-  }
-}
-
-/** Each limit window: how much is used, how much of its time is gone, whether it fills before it resets. */
-function limitsSection(v: View): Section | undefined {
-  const windows = limitsShown(v)
-  if (windows.length === 0) return undefined
-  const inner = v.width - (v.isFramed ? 4 : 2)
-  const isNarrow = v.width < MIN_COLUMNS_FOR_LONG_LIMITS
-  const barCells = isNarrow ? LIMIT_BAR_CELLS_NARROW : LIMIT_BAR_CELLS
-  const rowCells = (row: { line: Line; right: Line }) => lineCells(row.line) + (row.right.length > 0 ? 1 + lineCells(row.right) : 0)
-  // The long words only where every row has them whole beside its reset: none is cut with an ellipsis.
-  const long = windows.map(w => limitRow(w, barCells, false))
-  const isShort = isNarrow || long.some(row => rowCells(row) > inner)
-  const short = isShort ? windows.map(w => limitRow(w, barCells, true)) : long
-  // Where the short words do not fit either (a 7d window in its last day, at 36 columns), both bars give up the cells.
-  const missing = Math.max(...short.map(row => rowCells(row) - inner))
-  const rows = missing > 0 ? windows.map(w => limitRow(w, Math.max(MIN_LIMIT_BAR_CELLS, barCells - missing), true)) : short
-  const filling = windows.filter(w => w.state === 'fills').sort((x, y) => x.fullInMs! - y.fullInMs!)[0]
-  const head = filling === undefined ? []
-    : [seg(`${RATE_LIMIT_NAMES[filling.kind]} fills ${span(filling.resetsInMs! - filling.fullInMs!)} before its reset`, { color: 'warning' })]
-  return { title: 'Limits', topRight: head, ruleRight: head, rows }
 }
 
 /** How many more main-thread requests fit before auto-compaction, at the prompt's recent growth per request. */
@@ -2280,8 +2252,8 @@ function turnsSection(v: View, room: number): Section {
   if (rows.length === 0) rows.push({ line: [dim('no turns yet')] })
   const windows = a.rateLimits.filter(limit => limit.kind !== 'spend_limit')
     .map(limit => `${RATE_LIMIT_NAMES[limit.kind] ?? limit.kind} ${wholePercent(limit.percentUsed)}%`).join(' · ')
-  // One home per fact: the windows are the footer's, or Limits', or else this header's.
-  const head = v.isFooterOn || limitsShown(v).length > 0 ? [seg(`${a.turn} ${a.turn === 1 ? 'turn' : 'turns'}`)]
+  // One home per fact: the windows are the footer's, or else this header's.
+  const head = v.isFooterOn ? [seg(`${a.turn} ${a.turn === 1 ? 'turn' : 'turns'}`)]
     : a.billing === 'plan' ? (windows === '' ? [] : [seg(windows)])
     : isBilledInDollars(a.billing) && a.sessionCostUsd !== undefined ? [dim('session '), seg(usd(a.sessionCostUsd))]
     : []
@@ -2674,8 +2646,20 @@ async function readRepository($: EngineInterface, root: string): Promise<void> {
   })
 }
 
-/** The footer's instruments: model, ctx, the windows each with its reset, spend, cache, the main thread's time, then a stuck loop. */
-function footerBoxes(a: Activity, now: number, who: (agentId?: string) => string): Line[] {
+const LIMIT_BAR_CELLS = 8
+
+/** A window's bar, `┃` where its use would be if it were even over its time. */
+function limitBar(limit: RateLimitState, now: number): Line {
+  const { filled, mark } = limitBarCells(limit, now, LIMIT_BAR_CELLS)
+  const cellsOf = (from: number, to: number): Line => {
+    const full = Math.max(0, Math.min(filled, to) - from)
+    return [seg('━'.repeat(full), { color: heat(limit.percentUsed) }), dim('╌'.repeat(to - from - full))]
+  }
+  return mark === undefined ? cellsOf(0, LIMIT_BAR_CELLS) : [...cellsOf(0, mark), seg('┃', { bold: true }), ...cellsOf(mark + 1, LIMIT_BAR_CELLS)]
+}
+
+/** The footer's instruments: model, ctx, the windows each with when it is full and its reset, spend, cache, the session's time, then a stuck loop. */
+function footerBoxes(a: Activity, now: number, startedAt: number | undefined, who: (agentId?: string) => string): Line[] {
   // Last, so the steady boxes keep their places when it comes and goes.
   const stuck: Line[] = activeStalls(a).slice(0, 1).map(stall => [
     seg(`▲ stuck ${stall.agentId === undefined ? '' : `${who(stall.agentId)} `}${stall.tool} ×${stall.count}`, { color: 'warning' }),
@@ -2689,13 +2673,19 @@ function footerBoxes(a: Activity, now: number, who: (agentId?: string) => string
   const lastModel = [...a.live, ...a.steps].filter(s => s.agentId === undefined).map(s => s.model).pop()
   const context = a.context
   const nameOf = (kind: string) => RATE_LIMIT_NAMES[kind] ?? kind
-  // Used, not left: the glossary's reading of a window; its reset beside it, when it has one.
-  const windows: Line[] = a.rateLimits.map(limit => [
-    dim(`${nameOf(limit.kind)} `), ...gaugeSegs(limit.percentUsed / 100, 8, heat(limit.percentUsed)), seg(` ${wholePercent(limit.percentUsed)}% used`),
-    ...(limit.resetsAt === undefined ? [] : [dim(` · ${span(limit.resetsAt - now)}`)]),
-  ])
-  // The main thread's since the session began: a subagent's time is inside its Agent call.
-  const time = a.main
+  // Used, not left: the glossary's reading of a window; its reset beside it, when it has one, and before it when the
+  // window will be full, only where that comes first.
+  const windows: Line[] = a.rateLimits.map(limit => {
+    const fullIn = fullInMs(limit, now)
+    const full = fullIn === undefined ? undefined : span(fullIn)
+    return [
+      dim(`${nameOf(limit.kind)} `), ...limitBar(limit, now), seg(` ${wholePercent(limit.percentUsed)}% used`),
+      // `<1m` is already a bound: no tilde before it.
+      ...(full === undefined ? [] : [dim(' · '), seg(`full in ${full.startsWith('<') ? '' : '~'}${full}`, { color: 'warning' })]),
+      ...(limit.resetsAt === undefined ? []
+        : [dim(limit.resetsAt <= now ? ' · reset passed' : ` · ${full === undefined ? '' : 'resets '}${span(limit.resetsAt - now)}`)]),
+    ]
+  })
   return [
     ...(lastModel ? [[dim(shortModel(lastModel))]] : []),
     ...(context?.percent === undefined ? [] : [[
@@ -2705,9 +2695,7 @@ function footerBoxes(a: Activity, now: number, who: (agentId?: string) => string
     ...windows,
     ...(a.sessionCostUsd === undefined || !isBilledInDollars(a.billing) ? [] : [[seg(usd(a.sessionCostUsd))]]),
     ...(cacheBox ? [cacheBox] : []),
-    ...(time.thinkMs + time.toolsMs + time.writeMs === 0 ? [] : [[
-      dim('tt '), seg(secs(time.thinkMs)), dim(' · ttu '), seg(secs(time.toolsMs)), dim(' · ot '), seg(secs(time.writeMs)),
-    ]]),
+    ...(startedAt === undefined ? [] : [[dim('session '), seg(span(now - startedAt))]]),
     ...stuck,
   ]
 }
@@ -2780,13 +2768,13 @@ export const register: Register = (on, options) => {
         return
       }
       const isCacheDue = cacheExpiresAt !== undefined && ticks % IDLE_REDRAW_TICKS === 0
-      const isLimitsDue = limitsLastResetAt !== undefined && ticks % LIMITS_REDRAW_TICKS === 0
-      if (!isCacheDue && !isLimitsDue) return
+      const isFooterDue = isFooterDrawn && ticks % FOOTER_REDRAW_TICKS === 0
+      if (!isCacheDue && !isFooterDue) return
       void quiet((async () => {
-        // One last redraw after expiry shows the cache cold, or a window's reset passed; then the idle timer rests.
+        // One last redraw after expiry shows the cache cold.
         const now = await $.clock.now()
         if (isCacheDue && cacheExpiresAt !== undefined && now > cacheExpiresAt) cacheExpiresAt = undefined
-        if (isLimitsDue) limitsLastResetAt = undefined
+        if (isFooterDue) isFooterDrawn = false
         await update($, tick, n => n + 1)
       })())
     })
@@ -3094,7 +3082,11 @@ export const register: Register = (on, options) => {
           at: await $.clock.now(), trigger: e.trigger, agentId: e.agentId,
           tokensBefore: compacted.tokensBefore, tokensAfter: compacted.tokensAfter,
         }
-        await update($, activity, a => ({ ...a, compactions: [...a.compactions, row].slice(-MAX_COMPACTIONS) }))
+        await update($, activity, a => ({
+          ...a, compactions: [...a.compactions, row].slice(-MAX_COMPACTIONS),
+          // What the main conversation's calls had left in its prompt is now a summary: base, like the rest.
+          spend: e.agentId === undefined ? { ...a.spend, carried: {} } : a.spend,
+        }))
       } catch {}
     }
     return compacted
@@ -3156,7 +3148,10 @@ export const register: Register = (on, options) => {
       const a = await read($, activity)
       await read($, tick)
       const now = await $.clock.now()
-      const boxes = footerBoxes(a, now, whoIn(a).who)
+      // The engine's own start: a resumed session's first launch, or the last /clear.
+      const usage = await $.session.usage().catch(() => undefined)
+      isFooterDrawn = true
+      const boxes = footerBoxes(a, now, usage?.startedAt, whoIn(a).who)
       // shortcut: on a narrow terminal the wrapped boxes can need more rows than maxRows; measure and drop boxes if that shows up live.
       const instruments = (
         <Box flexWrap="wrap" columnGap={3}>
@@ -3203,19 +3198,15 @@ export const register: Register = (on, options) => {
       .filter(c => !stalls.some(stall => stall.agentId === c.agentId && stall.summary === c.summary))
 
     // The roomiest layout that leaves the Tools frame three rows: a full pane steps down, to title rules at last.
-    // Limits goes first: a roomy pane is tried without it before the layout steps down, and title rules are tried
-    // without it last.
     const isRoomyPossible = canFrame && height >= ROOMY_ROWS
-    const layouts: { isFramed: boolean; isRoomy: boolean; limitsWhen: View['limitsWhen'] }[] = [
-      ...(isRoomyPossible && options.footer !== true ? [{ isFramed: true, isRoomy: true, limitsWhen: 'always' as const }] : []),
-      ...(isRoomyPossible ? [{ isFramed: true, isRoomy: true, limitsWhen: 'filling' as const }] : []),
-      ...(canFrame ? [{ isFramed: true, isRoomy: false, limitsWhen: 'filling' as const }] : []),
-      { isFramed: false, isRoomy: false, limitsWhen: 'filling' },
-      { isFramed: false, isRoomy: false, limitsWhen: 'never' },
+    // The idle stations give way before the session's tokens: a full roomy pane steps down with them.
+    const layouts: { isFramed: boolean; isRoomy: boolean; hasSpend: boolean }[] = [
+      ...(isRoomyPossible ? [{ isFramed: true, isRoomy: true, hasSpend: true }] : []),
+      ...(canFrame ? [{ isFramed: true, isRoomy: false, hasSpend: true }, { isFramed: true, isRoomy: false, hasSpend: false }] : []),
+      { isFramed: false, isRoomy: false, hasSpend: false },
     ]
     let isFramed = false
     let sections: Section[] = []
-    let windowsDrawn: LimitWindow[] = []
     for (const layout of layouts) {
       const stationKept = open.startsWith('station/') ? open.split('/')[1] : undefined
       const v: View = { a, now, width, ...layout, who, agentById, stalls, churn, open, stationKept, chatRefusal: refusal, isFooterOn: options.footer === true, limits: notifySettings.limits, sessions, ownSessionId: own?.sessionId }
@@ -3224,7 +3215,7 @@ export const register: Register = (on, options) => {
       const present = (list: (Section | undefined)[]) => list.filter((section): section is Section => section !== undefined)
       const rowsOf = (list: Section[], openKey: string) => list.reduce((n, section) => n + sectionRows(section, isFramed, openKey), 0)
       const sectionsOf = (view: View, itemRoom?: number) => present([
-        nowSection(view, itemRoom), sessionsSection(view, itemRoom), limitsSection(view), contextSection(view), permissionsSection(view, isStuckOrWaiting, itemRoom),
+        nowSection(view, itemRoom), sessionsSection(view, itemRoom), contextSection(view), permissionsSection(view, isStuckOrWaiting, itemRoom),
       ])
       // The layout is chosen with every row closed, a folder of Sessions and a Permissions group too: a row opened
       // must not change the layout under the press and take the row away with it.
@@ -3237,11 +3228,8 @@ export const register: Register = (on, options) => {
       // What an open group lists takes the room Turns can spare.
       const above = sectionsOf(v, Math.max(1, spare - 3))
       sections = [...above, turnsSection(v, room - rowsOf([...above, ...files], open)), ...files]
-      windowsDrawn = limitsShown(v)
       if (fits) break
     }
-    const resets = windowsDrawn.flatMap(w => (w.resetsInMs !== undefined && w.resetsInMs > 0 ? [now + w.resetsInMs] : []))
-    limitsLastResetAt = resets.length === 0 ? undefined : Math.max(...resets)
 
     const lineElement = (line: Line, key: number) => (
       <Text key={`line${key}`}>{line.map((s, i) => <Text key={`seg${i}`} color={s.color} dimColor={s.dim} bold={s.bold} inverse={s.inverse}>{s.text}</Text>)}</Text>

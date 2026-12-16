@@ -75,19 +75,23 @@ The interactive sessions on this machine by folder, their state, the ones waitin
 - The row also carries the context's fill and the limit windows, for a reader with no pane (an agent coordinating
   sessions reads the store's file); not drawn. ([agent row](superpowers/specs/2026-12-12-loopscope-agent-row-design.md), 0.8)
 
-## Limits
+## Limits (gone)
 
-On a plan, each window's use, the time gone by in it, and whether it fills before it resets.
-- A box of its own; the average so far for both windows, not the last minutes' pace. (2026-12-16)
-- After Sessions, before Context. Footer off, a roomy pane: always, and the first thing to go when it does not fit,
-  the same roomy pane tried without it before the layout steps down; a tighter pane, or the footer on: only while a
-  window fills early or is reached. (2026-12-16, the coordinator's answer) Under title rules it goes too where Turns
-  would keep fewer than three rows: the pane is not taller for it. (2026-12-16, the review)
-- One home per fact: while it is drawn Turns' header counts the turns (`1 turn`), else it has the windows. (2026-12-16)
-- Short words for every row when any long one does not fit; an idle pane redrawn once a minute while a reset is to
-  come, once after the last. (2026-12-16, the coordinator's answers) Where the short ones do not fit either, both
-  bars give up cells, down to 4; a window not yet full never reads `100%`, here, in Turns' header or in the footer.
-  (2026-12-16, the review)
+~~A box of its own in the pane with each window's use, the time gone by in it and whether it fills before it resets
+(0.10).~~ The owner had it out of the pane the same day: when a window fills is the footer's. (2026-12-16) A window not
+yet full never reads `100%`, in the footer or in Turns' header. (0.10)
+
+## Session tokens, in Now
+
+The whole session's tokens by kind of work, as a bar at the top of Now. (2026-12-17, asked for by the owner: to see at
+once what the session consumes, where Turns says it turn by turn)
+- Counted as consumed, not as added: what a call left in the prompt counts again at each request that carries it, so
+  the kinds add up to the session's total. The builder's reading of "in total"; counting each result once was the other.
+- `base` for what every request carries anyway; `agents` for subagents' requests, whole.
+- In a framed pane. The idle stations give way before it: in a busy session it is drawn from 30 rows, where it would
+  else need 39. No kind has the color of an alarm.
+- The rows are the bar's legend, a name in its segment's color with its tokens; no line of names beneath, but for the
+  kinds with no row drawn. (2026-12-17, the owner: it saves a line and keeps the list)
 
 ## Context
 
@@ -175,10 +179,13 @@ One row above the prompt, only while a running loop is stuck, with a button to t
 
 ## Footer
 
-Off by default (`footer = true`). Model, ctx, 5h, 7d, `~$` with a key, cache, tt · ttu · ot, a stuck loop last.
+Off by default (`footer = true`). Model, ctx, 5h, 7d, `~$` with a key, cache, the session's time, a stuck loop last.
+- `┃` on a window's bar, where its use would be if it were even over its time. (2026-12-17, from Limits)
+- When a window will be full, in its box, only where that comes before its reset. (2026-12-16, in place of Limits)
+- The session's time, whole, from the engine's own start. (2026-12-16)
+  ~~tt · ttu · ot: main thread's think, tool and output time since the session began (0.5).~~
 - Each reset beside its window. (0.7) ~~Both resets in one box (0.4.1).~~
 - The first four are always model, ctx, 5h, 7d; the stuck alert last. (0.4.2; 0.4.1's alerts-first rejected)
-- tt · ttu · ot: main thread's think, tool and output time since the session began, footer only. (0.5)
 
 ## Notifications
 

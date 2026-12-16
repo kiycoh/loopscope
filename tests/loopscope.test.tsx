@@ -3,7 +3,8 @@ import { expect, mock, test, type TestBody } from 'claude-code/testing'
 
 import { addFriction, agentRowLabel, billingOf, overLimit, cells, contextSources, findChurn, findStalls, hashCall, hashText, listPriceDetail, parentPath, requestsUntilCompaction, secs, sessionState, spendText, splitCells, stationOf, suggestRule, turnTitle, wrap } from '../hooks/register'
 import { branchOf, changedFilesOf, foldersWritten, hunksOf, signaturesOf, trackFiles, type ChangedFile } from '../hooks/files'
-import { limitBarCells, limitWindow } from '../hooks/limits'
+import { fullInMs, limitBarCells } from '../hooks/limits'
+import { spendAgentRequest, spendRequest } from '../hooks/spend'
 import { errorKindOf } from '../hooks/failures'
 import { FIRST_STEP_MS, laneCells, markFailure, paintSpan, scaleMarks, type LaneKind, type TurnBounds } from '../hooks/lanes'
 import { byUrgency, isActive, keysToDelete, projectOf, stateKind, type PeerRow } from '../hooks/sessions'
@@ -608,14 +609,15 @@ test('a loop repeating one identical call is flagged, a command that sleeps to p
 
 const storedActivity = (tools: unknown[], turns: unknown[] = []) => ({
   turn: turns.length, billing: 'unknown', notified: [], reqCounts: {}, live: [], steps: [], agents: [], loops: [], rateLimits: [], compactions: [], contextFills: [], hooks: [], files: [], turns,
-  main: { requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, tools: 3, toolErrors: 0, lastPromptTokens: 0, lastOutputTokens: 0, thinkMs: 0, writeMs: 0, toolsMs: 0 },
+  main: { requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, tools: 3, toolErrors: 0, lastPromptTokens: 0, lastOutputTokens: 0 },
   tools, stations: { shell: { calls: tools.length, failed: 0, ranMs: 0 } }, outcomes: { ok: 0, err: 0, deny: 0 },
+  spend: { spent: {}, carried: {} },
   friction: { waitedOnPersonMs: 24_000, ranMs: 6000, approvals: { 'Bash(npm test:*)': 3, 'Bash(ls)': 1 } },
 })
 type SeedOn = (event: 'state.get', hook: (_: unknown, e: { key: string }, next: (e: unknown) => unknown) => unknown) => void
 // What the mod reads at each read: `stored()` as it is then.
 const seedFrom = (on: SeedOn, stored: () => unknown) =>
-  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-17', value: stored() }, version: 1 } } : next(e)))
+  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-18', value: stored() }, version: 1 } } : next(e)))
 const seed = (on: SeedOn, stored: unknown) => seedFrom(on, () => stored)
 
 test("permission counts are the session's, past the calls kept", async ($, on) => {
@@ -1216,8 +1218,8 @@ test('a plan session never draws ~$ in the pane or the footer, and turns read in
     props: { text: null, isManaged: false, isWorking: false, maxRows: 5, columns: 234 },
   } as never)
   const texts = (await footer.findAll({ type: 'Text' })).map(found => found.text ?? '')
-  expect(texts).toContain('5h ━━━╌╌╌╌╌ 34% used · 2h10m')
-  expect(texts).toContain('7d ━━━━━╌╌╌ 61% used · 2d')
+  expect(texts).toContain('5h ━━━╌┃╌╌╌ 34% used · 2h10m')
+  expect(texts).toContain('7d ━━━━━┃╌╌ 61% used · 2d')
   for (const text of texts) expect(text).not.toMatch(/~\$/)
   await footer.unmount()
 })
@@ -1248,67 +1250,30 @@ test('on a plan the footer reads model, ctx, 5h, 7d, each with its reset, cache,
     props: { text: null, isManaged: false, isWorking: false, maxRows: 5, columns: 234 },
   } as never)
   const texts = (await footer.findAll({ type: 'Text' })).map(found => found.text ?? '')
-  const boxes = ['opus-5-5', 'ctx ━━━━━━━╌╌╌╌╌ 62% 124k', '5h ━━━╌╌╌╌╌ 34% used · 2h10m', '7d ━━━━━╌╌╌ 61% used · 2d', 'cache ● 38m', '▲ stuck Bash ×3']
+  const boxes = ['opus-5-5', 'ctx ━━━━━━━╌╌╌╌╌ 62% 124k', '5h ━━━╌┃╌╌╌ 34% used · 2h10m', '7d ━━━━━┃╌╌ 61% used · 2d', 'cache ● 38m', '▲ stuck Bash ×3']
   // a one-segment box is found twice, as the box and as its segment
   expect([...new Set(texts.filter(text => boxes.includes(text)))]).toEqual(boxes)
   await footer.unmount()
 })
 
-test("the footer totals the main thread's think, tool and write time, without its agents", { options: { footer: true }, timeoutMs: 40_000 }, async ($, on) => {
-  const clock = mock.clock(on, { now: 1_000_000 })
-  on('turn.start', (_, e) => ({ turnId: e.turnId }))
-  on('turn.complete', () => ({ text: 'ok' }))
-  on('tool.call', async () => {
-    await clock.advance(4000)
-    return { result: {} }
-  })
-  on('classic.PostToolUse', () => ({}))
-  on('classic.PostToolUseFailure', () => ({}))
+test("the footer's last steady box is the session's time, from its start as the engine keeps it", { options: { footer: true } }, async ($, on) => {
+  const NOW = Date.parse('2026-12-08T10:00:00Z')
+  mock.clock(on, { now: NOW })
   on('session.measure', () => ({ changed: ['promptCache'] }))
-  // think 2 s, write 3 s: a tool call written, then text
-  on('turn.step', async function* (_, e) {
-    await clock.advance(1000)
-    yield { kind: 'thinking', index: 0, text: 'hmm' }
-    await clock.advance(2000)
-    yield { kind: 'tool', index: 1, name: 'Bash', id: `tu-${e.agentId ?? 'main'}-${e.turnId}` }
-    await clock.advance(1000)
-    yield { kind: 'text', index: 2, text: 'ok' }
-    await clock.advance(2000)
-    return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: usage(10, 5, 0, 900) }
-  })
-  const step = async (turnId: string, agentId?: string) => {
-    const stream = $.turn.step({ turnId, index: 0, model: 'claude-opus-5-5', messageCount: 1, agentId })
-    while (!(await stream.next()).done) {}
-  }
-  for (const turnId of ['t1', 't2']) {
-    await $.turn.start({ text: 'go', turnId })
-    await step(turnId)
-    await callTool($, { tool: 'Bash', command: 'npm test' }, { ms: 4000 })
-    // a subagent's thinking and writing are inside the main thread's Agent call already
-    if (turnId === 't1') await step(turnId, 'agent-aaaa')
-    await $.turn.complete({ turnId, answer: 'ok', durationMs: 1, reason: 'answer' } as never)
-  }
-  // the clock moved 6 s a request and 4 s a call: three requests and two calls
-  const now = 1_000_000 + 3 * 6000 + 2 * 4000
+  on('session.usage', () => ({ value: { startedAt: NOW - 72 * 60_000, rateLimits: [], context: { window: 200_000 } } as never }))
   await $.session.measure({
     changed: ['promptCache'], context: { window: 200_000 }, rateLimits: [],
-    promptCache: { isWarm: true, expiresAt: now + 38 * 60_000, ttl: '1h' },
+    promptCache: { isWarm: true, expiresAt: NOW + 38 * 60_000, ttl: '1h' },
   } as never)
-  const footer = await $.ui.mount({
-    plugin: 'loopscope', component: 'StatusLine', requestId: 'status', surface: 'terminal',
-    props: { text: null, isManaged: false, isWorking: false, maxRows: 5, columns: 234 },
-  } as never)
-  const texts = (await footer.findAll({ type: 'Text' })).map(found => found.text ?? '')
-  expect(texts).toContain('tt 4.0s · ttu 8.0s · ot 6.0s')
+  const texts = await footerTexts($)
   expect(texts.indexOf('cache ● 38m')).toBeGreaterThan(-1)
-  expect(texts.indexOf('cache ● 38m')).toBeLessThan(texts.indexOf('tt 4.0s · ttu 8.0s · ot 6.0s'))
-  await footer.unmount()
+  expect(texts.indexOf('session 1h12m')).toBeGreaterThan(texts.indexOf('cache ● 38m'))
+  expect(texts.some(text => /ttu|\bot /.test(text))).toBe(false)
 })
 
-test('on a plan with the footer off, a tighter pane has the windows in Turns\' header, and earlier is in tokens', async ($, on) => {
+test('on a plan with the footer off the windows are in Turns\' header, and earlier is in tokens', async ($, on) => {
   await planSession($, on, true)
-  // a roomy pane has them in Limits
-  const ui = await $.ui.mount(pane(WIDTH, 24))
+  const ui = await $.ui.mount(pane())
   expect(await lineWith(ui, /^╭─ Turns/)).toMatch(/ 5h 34% · 7d 61% ──$/)
   expect(await lineWith(ui, /earlier/)).toMatch(/earlier +412k in · 3\.1k out {2}$/)
   for (const line of await linesOf(ui)) expect(line).not.toMatch(/~\$/)
@@ -2880,53 +2845,38 @@ test("a press on a file opens its diff in a pane of its own, read from that file
 const HOUR = 3_600_000
 const MINUTE = 60_000
 
-test("pure helpers: a limit window's state, on both sides of each border", () => {
+test('pure: when a window is full at its average so far, on both sides of each border', () => {
   const now = Date.parse('2026-12-16T10:00:00Z')
-  const fiveHour = (percentUsed: number, resetsInMs?: number) =>
-    limitWindow({ kind: 'five_hour', percentUsed, resetsAt: resetsInMs === undefined ? undefined : now + resetsInMs }, now)
-  const sevenDay = (percentUsed: number, resetsInMs: number) => limitWindow({ kind: 'seven_day', percentUsed, resetsAt: now + resetsInMs }, now)
-  // the time left to its reset once this much of the window is gone
-  const gone5h = (ms: number) => 5 * HOUR - ms
-  const gone7d = (ms: number) => 7 * 24 * HOUR - ms
-  expect(fiveHour(40, 0)?.state).toBe('past')
-  expect(fiveHour(40, 1)?.state).not.toBe('past')
-  expect(fiveHour(100, HOUR)?.state).toBe('reached')
-  expect(fiveHour(99.9, gone5h(4 * HOUR))?.state).toBe('fills')
-  expect(fiveHour(50)?.state).toBe('unknown')
-  expect(fiveHour(50, gone5h(15 * MINUTE - 1))?.state).toBe('measuring')
-  expect(fiveHour(50, gone5h(15 * MINUTE))?.state).toBe('fills')
-  expect(sevenDay(1, gone7d(24 * HOUR - 1))?.state).toBe('measuring')
-  expect(sevenDay(1, gone7d(24 * HOUR))?.state).toBe('resets first')
-  expect(fiveHour(40, gone5h(2 * HOUR))?.state).toBe('resets first')
-  expect(fiveHour(40.1, gone5h(2 * HOUR))?.state).toBe('fills')
-  const empty = fiveHour(0, gone5h(2 * HOUR))!
-  expect(empty.state).toBe('resets first')
-  expect(limitBarCells(empty, 20)).toEqual({ filled: 0, mark: 8 })
-  expect(limitWindow({ kind: 'spend_limit', percentUsed: 10 }, now)).toBeUndefined()
-  // the spec's sample: full in 48 minutes, 1h18m before the reset in 2h7m
-  const sample = fiveHour(78, 2 * HOUR + 7 * MINUTE)!
-  expect(sample.state).toBe('fills')
-  expect(Math.floor(sample.fullInMs! / MINUTE)).toBe(48)
-  expect(Math.floor((sample.resetsInMs! - sample.fullInMs!) / MINUTE)).toBe(78)
+  const fiveHour = (percentUsed: number, goneMs: number) => fullInMs({ kind: 'five_hour', percentUsed, resetsAt: now + 5 * HOUR - goneMs }, now)
+  const sevenDay = (percentUsed: number, goneMs: number) => fullInMs({ kind: 'seven_day', percentUsed, resetsAt: now + 7 * 24 * HOUR - goneMs }, now)
+  // its reset gone by, used up, too young to tell, no faster than its time
+  expect(fiveHour(40, 5 * HOUR)).toBeUndefined()
+  expect(fiveHour(100, 4 * HOUR)).toBeUndefined()
+  expect(fiveHour(50, 15 * MINUTE - 1)).toBeUndefined()
+  expect(fiveHour(50, 15 * MINUTE)).toBe(15 * MINUTE)
+  expect(sevenDay(50, 24 * HOUR - 1)).toBeUndefined()
+  expect(sevenDay(50, 24 * HOUR)).toBe(24 * HOUR)
+  expect(fiveHour(40, 2 * HOUR)).toBeUndefined()
+  expect(fiveHour(40.1, 2 * HOUR)).toBeGreaterThan(0)
+  expect(fiveHour(0, 2 * HOUR)).toBeUndefined()
+  expect(fullInMs({ kind: 'five_hour', percentUsed: 50 }, now)).toBeUndefined()
+  expect(fullInMs({ kind: 'spend_limit', percentUsed: 90, resetsAt: now + HOUR }, now)).toBeUndefined()
+  expect(Math.floor(fiveHour(78, 2 * HOUR + 53 * MINUTE)! / MINUTE)).toBe(48)
 })
 
-test('pure helpers: the limit bar is coloured past its mark only when the window fills', () => {
+test("pure: a window's bar passes the mark of its time gone by exactly when its use is ahead of it", () => {
+  const now = Date.parse('2026-12-16T10:00:00Z')
   const wrong: string[] = []
-  for (const width of [20, 10]) {
-    for (let used = 0; used <= 99; used += 1) {
-      for (let gone = 1; gone <= 99; gone += 1) {
-        const state = used > gone ? 'fills' : 'resets first'
-        const { filled, mark } = limitBarCells({ state, usedShare: used / 100, goneShare: gone / 100 }, width)
-        const isColouredPast = mark !== undefined && filled > mark + 1
-        if (mark === undefined || mark < 0 || mark > width - 2 || filled > width || isColouredPast !== (state === 'fills')) {
-          wrong.push(`${width} ${used}% used ${gone}% gone: ${filled} filled, mark ${mark}`)
-        }
-      }
+  for (let used = 0; used <= 99; used += 1) {
+    for (let gone = 1; gone <= 99; gone += 1) {
+      const { filled, mark } = limitBarCells({ kind: 'five_hour', percentUsed: used, resetsAt: now + (100 - gone) * 3 * MINUTE }, now, 8)
+      if (mark === undefined || mark > 6 || filled > 8 || filled > mark !== used > gone) wrong.push(`${used}% used ${gone}% gone: ${filled} filled, mark ${mark}`)
     }
   }
   expect(wrong).toEqual([])
-  for (const state of ['past', 'reached', 'unknown', 'measuring'] as const) {
-    expect(limitBarCells({ state, usedShare: 0.5, goneShare: 0.3 }, 20).mark).toBeUndefined()
+  // used up, past its reset, no reset known, another kind: no mark
+  for (const limit of [{ kind: 'five_hour', percentUsed: 100, resetsAt: now + HOUR }, { kind: 'five_hour', percentUsed: 50, resetsAt: now }, { kind: 'five_hour', percentUsed: 50 }, { kind: 'spend_limit', percentUsed: 50, resetsAt: now + HOUR }]) {
+    expect(limitBarCells(limit, now, 8).mark).toBeUndefined()
   }
 })
 
@@ -2935,124 +2885,44 @@ const SAMPLE_WINDOWS = [
   { kind: 'seven_day', percentUsed: 34, resetsAt: '2026-12-12T10:00:00Z' },
 ]
 
-test('Limits: each window with its pace, as the spec draws it', async ($, on) => {
+const footerProps = {
+  plugin: 'loopscope', component: 'StatusLine', requestId: 'status', surface: 'terminal',
+  props: { text: null, isManaged: false, isWorking: false, maxRows: 5, columns: 234 },
+}
+const footerTexts = async ($: Body[0]) => {
+  const footer = await $.ui.mount(footerProps as never)
+  const texts = (await footer.findAll({ type: 'Text' })).map(found => found.text ?? '')
+  await footer.unmount()
+  return texts
+}
+
+test('the footer says when a window will be full, only where it fills before its reset; the pane has no Limits', { options: { footer: true } }, async ($, on) => {
   await planSession($, on, false, SAMPLE_WINDOWS)
-  const wide = await $.ui.mount(pane())
-  const lines = await linesOf(wide)
-  expect(lines.find(line => line.startsWith('╭─ Limits'))).toBe('╭─ Limits ─────────────── 5h fills 1h18m before its reset ──')
-  expect(lines).toContain('  5h ━━━━━━━━━━━┃━━━━╌╌╌╌  78%  full in ~48m   resets 2h7m  ')
-  expect(lines).toContain('  7d ━━━━━━━╌┃╌╌╌╌╌╌╌╌╌╌╌  34%  resets first     resets 4d  ')
-  const at = (start: string) => lines.findIndex(line => line.startsWith(start))
-  expect(at('╭─ Limits')).toBeGreaterThan(at('╭─ Now'))
-  expect(at('╭─ Limits')).toBeLessThan(at('╭─ Context'))
-  await wide.unmount()
-  const narrow = await $.ui.mount(pane(36))
-  const short = await linesOf(narrow, 36)
-  expect(short).toContain('  5h ━━━━━┃━━╌╌  78%  ~48m    2h7m  ')
-  expect(short).toContain('  7d ━━━╌┃╌╌╌╌╌  34%  ok        4d  ')
-  await narrow.unmount()
-})
-
-const turnsHead = async (ui: Mounted) => (await lineWith(ui, /^╭─ Turns/)) ?? (await lineWith(ui, /^─ Turns/))
-const hasLimits = async (ui: Mounted) => (await linesOf(ui)).some(line => /^(╭─|─) Limits/.test(line))
-
-test("Limits: the windows are in Limits or in Turns' header, never both, never neither", async ($, on) => {
-  await planSession($, on)
-  const roomy = await $.ui.mount(pane(WIDTH, 40))
-  expect(await hasLimits(roomy)).toBe(true)
-  expect(await turnsHead(roomy)).toMatch(/ 2 turns ──$/)
-  await roomy.unmount()
-  // both windows reset before they fill: a tighter pane leaves them to Turns' header
-  const tight = await $.ui.mount(pane(WIDTH, 24))
-  expect(await hasLimits(tight)).toBe(false)
-  expect(await turnsHead(tight)).toMatch(/ 5h 34% · 7d 61% ──$/)
-  await tight.unmount()
-})
-
-test('Limits: a window that fills early is drawn in a tighter pane too, and the header counts turns', async ($, on) => {
-  await planSession($, on, false, SAMPLE_WINDOWS)
-  const tight = await $.ui.mount(pane(WIDTH, 24))
-  expect(await hasLimits(tight)).toBe(true)
-  expect(await turnsHead(tight)).toMatch(/ 2 turns ──$/)
-  await tight.unmount()
-})
-
-test('Limits: with the footer on, the windows are only in Limits while one fills, never in Turns\' header', { options: { footer: true } }, async ($, on) => {
-  await planSession($, on)
+  const footer = await $.ui.mount(footerProps as never)
+  const texts = (await footer.findAll({ type: 'Text' })).map(found => found.text ?? '')
+  expect(texts).toContain('5h ━━━━┃━╌╌ 78% used · full in ~48m · resets 2h7m')
+  expect(texts).toContain('7d ━━━┃╌╌╌╌ 34% used · 4d')
+  expect((await runsOf(footer, /^5h /)).find(run => run.text.includes('full in'))?.color).toBe('warning')
+  await footer.unmount()
   const ui = await $.ui.mount(pane(WIDTH, 40))
-  expect(await hasLimits(ui)).toBe(false)
+  expect((await linesOf(ui)).some(line => /Limits|^ {2}5h /.test(line))).toBe(false)
   expect(await turnsHead(ui)).toMatch(/ 2 turns ──$/)
   await ui.unmount()
 })
 
-test('Limits: with the footer on, a window that fills early is drawn', { options: { footer: true } }, async ($, on) => {
-  await planSession($, on, false, SAMPLE_WINDOWS)
-  const ui = await $.ui.mount(pane(WIDTH, 40))
-  expect(await hasLimits(ui)).toBe(true)
-  expect(await turnsHead(ui)).toMatch(/ 2 turns ──$/)
-  await ui.unmount()
-})
-
-const NOW_LIMITS = Date.parse('2026-12-08T10:00:00Z')
-const turnSeed = (turn: number) => ({
-  turn, title: `turn ${turn}`, startedAt: NOW_LIMITS - HOUR, durationMs: 1000, tokensIn: 0, tokensOut: 0, cacheReadTokens: 0, modelMs: 0, thinkMs: 0,
-  writeMs: 0, toolsMs: 0, youMs: 0, hooksMs: 0, requests: 0, calls: 0, agents: 0,
-})
-
-test('Limits: with a key there is no box and no window in Turns\' header; one turn is a turn', async ($, on) => {
+test("the footer's words for a window about to fill, used up, and past its reset", { options: { footer: true } }, async ($, on) => {
   mock.clock(on, { now: NOW_LIMITS })
-  seed(on as never, { ...storedActivity([], [turnSeed(1)]), billing: 'api', sessionCostUsd: 1 })
-  const key = await $.ui.mount(pane(WIDTH, 40))
-  expect(await hasLimits(key)).toBe(false)
-  expect(await turnsHead(key)).toMatch(/ session ~\$1\.00 ──$/)
-  await key.unmount()
+  let rateLimits: unknown[] = [{ kind: 'five_hour', percentUsed: 99.9, resetsAt: NOW_LIMITS + HOUR }, { kind: 'seven_day', percentUsed: 100, resetsAt: NOW_LIMITS + 48 * HOUR }]
+  seedFrom(on as never, () => ({ ...storedActivity([]), billing: 'plan', rateLimits }))
+  const texts = await footerTexts($)
+  // `<1m` is a bound already: no tilde before it
+  expect(texts).toContain('5h ━━━━━━┃━ 99% used · full in <1m · resets 1h0m')
+  expect(texts).toContain('7d ━━━━━━━━ 100% used · 2d')
+  rateLimits = [{ kind: 'five_hour', percentUsed: 60, resetsAt: NOW_LIMITS - MINUTE }]
+  expect(await footerTexts($)).toContain('5h ━━━━━╌╌╌ 60% used · reset passed')
 })
 
-test('Limits: one turn on a plan is said in the singular', async ($, on) => {
-  mock.clock(on, { now: NOW_LIMITS })
-  seed(on as never, { ...storedActivity([], [turnSeed(1)]), billing: 'plan', rateLimits: [{ kind: 'five_hour', percentUsed: 34, resetsAt: NOW_LIMITS + 2 * HOUR }] })
-  const ui = await $.ui.mount(pane(WIDTH, 40))
-  expect(await turnsHead(ui)).toMatch(/ 1 turn ──$/)
-  await ui.unmount()
-})
-
-test("Limits: a roomy pane where Limits does not fit stays roomy, the windows in Turns' header", async ($, on) => {
-  mock.clock(on, { now: NOW_LIMITS })
-  const compactions = Array.from({ length: 5 }, (_, i) => ({ at: NOW_LIMITS - (5 - i) * MINUTE, trigger: 'auto', tokensBefore: 168_000, tokensAfter: 41_000 }))
-  const files = [repository(Array.from({ length: 6 }, (_, i) => fileRow(`f${i}.ts`, 'M', 1, 1, 60 - i)))]
-  const stored = {
-    ...storedActivity([], [turnSeed(1), turnSeed(2)]), billing: 'plan', compactions, files,
-    rateLimits: [{ kind: 'five_hour', percentUsed: 34, resetsAt: NOW_LIMITS + 2 * HOUR }, { kind: 'seven_day', percentUsed: 61, resetsAt: NOW_LIMITS + 48 * HOUR }],
-    context: { tokens: 124_000, window: 200_000, percent: 62 }, contextFills: Array.from({ length: 20 }, (_, i) => 40_000 + i * 4_000),
-  }
-  seed(on as never, stored)
-  // roomy with Limits needs 37 rows; without, 32
-  const fits = await $.ui.mount(pane(WIDTH, 37))
-  expect(await hasLimits(fits)).toBe(true)
-  await fits.unmount()
-  const ui = await $.ui.mount(pane(WIDTH, 34))
-  const lines = await linesOf(ui)
-  expect(await hasLimits(ui)).toBe(false)
-  // still roomy: every compaction is listed, where a tighter pane lists one
-  expect(lines.filter(line => /compacted/.test(line))).toHaveLength(5)
-  expect(await turnsHead(ui)).toMatch(/ 5h 34% · 7d 61% ──$/)
-  await ui.unmount()
-})
-
-test('Limits: the worst times stay whole, in short words', async ($, on) => {
-  // a quarter of an hour gone and 5.1% used: full in 4h39m, beside a reset in 4h45m
-  await planSession($, on, false, [{ kind: 'five_hour', percentUsed: 5.1, resetsAt: '2026-12-08T14:45:00Z' }])
-  for (const columns of [56, 57, 60]) {
-    const ui = await $.ui.mount(pane(columns, 40))
-    const row = await lineWith(ui, /^ {2}5h /, columns)
-    expect(row).toBeDefined()
-    expect(row).not.toMatch(/…/)
-    expect(row).toMatch(/ {2}~4h39m +4h45m {2}$/)
-    await ui.unmount()
-  }
-})
-
-test('while idle, Limits is redrawn each minute until its last reset, then rests', { timeoutMs: 30_000 }, async ($, on) => {
+test('while idle the footer is redrawn each minute; with none drawn the timer rests after one more tick', { options: { footer: true }, timeoutMs: 30_000 }, async ($, on) => {
   const clock = mock.clock(on, { now: NOW_LIMITS })
   let tickWrites = 0
   ;(on as unknown as StateOn)('state.set', (_, e, next) => {
@@ -3062,23 +2932,25 @@ test('while idle, Limits is redrawn each minute until its last reset, then rests
   on('command.register', () => ({ value: { command: 'loopscope' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.measure', () => ({ changed: ['rateLimits'] }))
+  on('session.usage', () => ({ value: { startedAt: NOW_LIMITS, rateLimits: [], context: { window: 200_000 } } as never }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  await $.session.measure({
-    changed: ['rateLimits'], context: { window: 200_000 },
-    rateLimits: [{ kind: 'five_hour', percentUsed: 34, resetsAt: new Date(NOW_LIMITS + 3 * MINUTE).toISOString() }],
-  } as never)
-  const ui = await $.ui.mount(pane())
-  expect(await lineWith(ui, /^ {2}5h /)).toMatch(/resets 3m {2}$/)
-  await clock.advance(60_000)
-  expect(await lineWith(ui, /^ {2}5h /)).toMatch(/resets 2m {2}$/)
-  await clock.advance(3 * 60_000)
-  // a reset gone by has no time at the right
-  expect(await lineWith(ui, /^ {2}5h /)).toMatch(/ 34% {2}reset passed +$/)
-  const afterReset = tickWrites
+  const footer = await $.ui.mount(footerProps as never)
+  const time = async () => (await footer.findAll({ type: 'Text' })).map(found => found.text ?? '').find(text => /^session ./.test(text))
+  expect(await time()).toBe('session <1m')
+  await clock.advance(2 * 60_000)
+  expect(await time()).toBe('session 2m')
+  await footer.unmount()
+  const closedAt = tickWrites
   await clock.advance(5 * 60_000)
-  expect(tickWrites).toBe(afterReset)
-  await ui.unmount()
+  expect(tickWrites - closedAt).toBeLessThanOrEqual(1)
+})
+
+const turnsHead = async (ui: Mounted) => (await lineWith(ui, /^╭─ Turns/)) ?? (await lineWith(ui, /^─ Turns/))
+
+const NOW_LIMITS = Date.parse('2026-12-08T10:00:00Z')
+const turnSeed = (turn: number) => ({
+  turn, title: `turn ${turn}`, startedAt: NOW_LIMITS - HOUR, durationMs: 1000, tokensIn: 0, tokensOut: 0, cacheReadTokens: 0, modelMs: 0, thinkMs: 0,
+  writeMs: 0, toolsMs: 0, youMs: 0, hooksMs: 0, requests: 0, calls: 0, agents: 0,
 })
 
 // ── a turn's time ───────────────────────────────────────────────────────────
@@ -3371,6 +3243,14 @@ test('a branch of wide characters is cut by cells, its arrows kept', async ($, o
   await ui.unmount()
 })
 
+test("with the footer off, a window not yet full never reads 100% in Turns' header", async ($, on) => {
+  mock.clock(on, { now: NOW_LIMITS })
+  seed(on as never, { ...storedActivity([], [turnSeed(1)]), billing: 'plan', rateLimits: [{ kind: 'five_hour', percentUsed: 99.6 }] })
+  const ui = await $.ui.mount(pane())
+  expect(await turnsHead(ui)).toMatch(/ 5h 99% ──$/)
+  await ui.unmount()
+})
+
 test('every new row is as wide as the pane at 36, 50, 56 and 60 columns', async ($, on) => {
   mock.clock(on, { now: NOW_LIMITS })
   seed(on as never, {
@@ -3389,8 +3269,8 @@ test('every new row is as wide as the pane at 36, 50, 56 and 60 columns', async 
     expect([columns, texts.filter(text => cells(text) > columns)]).toEqual([columns, []])
     const lines = await linesOf(ui, columns)
     const holds = (pattern: RegExp) => lines.some(line => pattern.test(line))
-    expect([columns, holds(/^ {2}5h .*┃/), holds(/^ {4}━+ {2}$/), holds(/^ {4}wait /), holds(/register\.tsx +\+128 −14 {2}━/), holds(/✗⊘/), holds(/⇣334k ┤/)])
-      .toEqual([columns, true, true, true, columns >= 56, columns >= 50, true])
+    expect([columns, holds(/^ {4}━+ {2}$/), holds(/^ {4}wait /), holds(/register\.tsx +\+128 −14 {2}━/), holds(/✗⊘/), holds(/⇣334k ┤/)])
+      .toEqual([columns, true, true, columns >= 56, columns >= 50, true])
     // the open turn outlives the pane: closed again for the next width
     await ui.press({ key: 'turn:1' })
     await ui.unmount()
@@ -3413,18 +3293,6 @@ test('a part of a turn that would read 0.0s is neither in its bar nor named', as
   await ui.unmount()
 })
 
-test('a reached window says so whole at every width, its short word fitting beside its reset', async ($, on) => {
-  mock.clock(on, { now: NOW_LIMITS })
-  seed(on as never, { ...storedActivity([]), billing: 'plan', rateLimits: [{ kind: 'five_hour', percentUsed: 100, resetsAt: NOW_LIMITS + 150 * MINUTE }] })
-  for (const columns of [36, 50, 56, 60]) {
-    const ui = await $.ui.mount(pane(columns, 40))
-    const row = await lineWith(ui, /^ {2}5h /, columns)
-    expect([columns, row]).toEqual([columns, columns < 56 ? expect.stringMatching(/^ {2}5h ━{10} 100% {2}full +2h30m {2}$/) : expect.stringMatching(/ 100% {2}reached +resets 2h30m {2}$/)])
-    expect(cells(row!)).toBe(columns)
-    await ui.unmount()
-  }
-})
-
 test('with more than one repository a name row has its branch only where the name stays whole', async ($, on) => {
   mock.clock(on)
   const other = { ...repository([fileRow('core.py', 'M', 1, 0, 50)], { root: '/work/silica-wt/core-index-image', isStart: false }), branch: { name: 'feature/very-long-branch-name-here', ahead: 12, behind: 3 } }
@@ -3437,44 +3305,6 @@ test('with more than one repository a name row has its branch only where the nam
 })
 
 // ── spec 1 review fixes ─────────────────────────────────────────────────────
-
-test('a window about to fill says under a minute with no tilde', async ($, on) => {
-  mock.clock(on, { now: NOW_LIMITS })
-  // 4 h gone at 99.9%: full in about 14 s, and not full yet: 99%
-  seed(on as never, { ...storedActivity([]), billing: 'plan', rateLimits: [{ kind: 'five_hour', percentUsed: 99.9, resetsAt: NOW_LIMITS + HOUR }] })
-  const wide = await $.ui.mount(pane(WIDTH, 40))
-  expect(await lineWith(wide, /^ {2}5h /)).toMatch(/ 99% {2}full in <1m +resets 1h0m {2}$/)
-  await wide.unmount()
-  const narrow = await $.ui.mount(pane(36, 40))
-  expect(await lineWith(narrow, /^ {2}5h /, 36)).toMatch(/ 99% {2}<1m +1h0m {2}$/)
-  await narrow.unmount()
-})
-
-test('with the pane closed the minute redraw rests after one more tick', { timeoutMs: 30_000 }, async ($, on) => {
-  const clock = mock.clock(on, { now: NOW_LIMITS })
-  let tickWrites = 0
-  ;(on as unknown as StateOn)('state.set', (_, e, next) => {
-    if (e.key === 'tick') tickWrites += 1
-    return next(e)
-  })
-  on('command.register', () => ({ value: { command: 'loopscope' } }))
-  on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.measure', () => ({ changed: ['rateLimits'] }))
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  await $.session.measure({
-    changed: ['rateLimits'], context: { window: 200_000 },
-    rateLimits: [{ kind: 'five_hour', percentUsed: 34, resetsAt: new Date(NOW_LIMITS + 2 * HOUR).toISOString() }],
-  } as never)
-  const ui = await $.ui.mount(pane())
-  expect(await lineWith(ui, /^ {2}5h /)).toMatch(/resets 2h0m {2}$/)
-  await clock.advance(60_000)
-  expect(await lineWith(ui, /^ {2}5h /)).toMatch(/resets 1h59m {2}$/)
-  await ui.unmount()
-  const closedAt = tickWrites
-  await clock.advance(5 * 60_000)
-  expect(tickWrites - closedAt).toBeLessThanOrEqual(1)
-})
 
 test("the branch is read from git's header lines alone, never from a file's name", () => {
   const rename = '2 R. N... 100644 100644 100644 aaaaaaa aaaaaaa R100 new.ts\0# branch.head x\0'
@@ -3992,39 +3822,6 @@ test('pure: an ISO timestamp is masked whole, so the hour makes no new kind', ()
 
 // ── review of specs 1 and 2 ─────────────────────────────────────────────────
 
-test('a 7d window in its last day keeps its words whole at 36 columns: both bars give up the cells', async ($, on) => {
-  mock.clock(on, { now: NOW_LIMITS })
-  seed(on as never, { ...storedActivity([], [turnSeed(1)]), billing: 'plan', rateLimits: [
-    { kind: 'five_hour', percentUsed: 70, resetsAt: NOW_LIMITS + 2 * HOUR },
-    { kind: 'seven_day', percentUsed: 90, resetsAt: NOW_LIMITS + 21 * HOUR + 36 * MINUTE },
-  ] })
-  const ui = await $.ui.mount(pane(36, 40))
-  const rows = [await lineWith(ui, /^ {2}5h /, 36), await lineWith(ui, /^ {2}7d /, 36)]
-  expect(rows).toEqual([
-    expect.stringMatching(/^ {2}5h [━╌┃]{8} {2}70% {2}~1h17m +2h0m {2}$/),
-    expect.stringMatching(/^ {2}7d [━╌┃]{8} {2}90% {2}~16h15m 21h36m {2}$/),
-  ])
-  await ui.unmount()
-})
-
-test('at 32 columns, framed, the widest short row fits with bars of 4; at 31 it does not', async ($, on) => {
-  mock.clock(on, { now: NOW_LIMITS })
-  // full in ~17h49m, resets in 23h50m: the longest short words a row can have
-  seed(on as never, { ...storedActivity([], [turnSeed(1)]), billing: 'plan', rateLimits: [
-    { kind: 'five_hour', percentUsed: 70, resetsAt: NOW_LIMITS + 2 * HOUR },
-    { kind: 'seven_day', percentUsed: 89, resetsAt: NOW_LIMITS + 23 * HOUR + 50 * MINUTE },
-  ] })
-  const fits = await $.ui.mount(pane(32, 40))
-  expect([await lineWith(fits, /^ {2}5h /, 32), await lineWith(fits, /^ {2}7d /, 32)]).toEqual([
-    expect.stringMatching(/^ {2}5h [━╌┃]{4} {2}70% {2}~1h17m +2h0m {2}$/),
-    expect.stringMatching(/^ {2}7d [━╌┃]{4} {2}89% {2}~17h49m 23h50m {2}$/),
-  ])
-  await fits.unmount()
-  const cut = await $.ui.mount(pane(31, 40))
-  expect(await lineWith(cut, /^ {2}7d /, 31)).toMatch(/…/)
-  await cut.unmount()
-})
-
 test('a pressed slowest call stays under the press when slower calls end', async ($, on) => {
   const clock = mock.clock(on, { now: at(9, 0) })
   quietTools(on as never)
@@ -4051,21 +3848,6 @@ test('a pressed slowest call stays under the press when slower calls end', async
   await ui.unmount()
 })
 
-test('a window not yet full never reads 100%: in Limits and in Turns\' header', async ($, on) => {
-  mock.clock(on, { now: NOW_LIMITS })
-  const stored = { ...storedActivity([], [turnSeed(1)]), billing: 'plan' }
-  let rateLimits: unknown[] = [{ kind: 'five_hour', percentUsed: 99.6, resetsAt: NOW_LIMITS + 2 * HOUR }]
-  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-17', value: { ...stored, rateLimits } }, version: 1 } } : next(e)))
-  const roomy = await $.ui.mount(pane(WIDTH, 40))
-  expect(await lineWith(roomy, /^ {2}5h /)).toMatch(/ 99% {2}full in <1m /)
-  await roomy.unmount()
-  // no reset known: not drawn in a tighter pane, so the header has the window
-  rateLimits = [{ kind: 'five_hour', percentUsed: 99.6 }]
-  const tight = await $.ui.mount(pane(WIDTH, 24))
-  expect(await lineWith(tight, /Turns/)).toMatch(/5h 99%/)
-  await tight.unmount()
-})
-
 test('a window not yet full never reads 100% in the footer', { options: { footer: true } }, async ($, on) => {
   mock.clock(on, { now: NOW_LIMITS })
   on('session.measure', () => ({ changed: ['rateLimits'] }))
@@ -4087,20 +3869,21 @@ const linesBelow = (element: string | DrawnElement): number => typeof element ==
 const heightOf = async (ui: { findAll: (query: { type: string }) => Promise<unknown[]> }) =>
   linesBelow((await ui.findAll({ type: 'Box' }))[0] as DrawnElement)
 const FAILED_KIND = 'AssertionError: # != #'
-// Limits filling (or not), Context, Permissions with failures of four kinds, two shell runs, one turn, three files:
+// Context, Permissions with failures of four kinds, two shell runs, one turn, three files:
 // footer off. No call at work: an open station stays listed in a tight pane as it is open.
-const fullState = (percentUsed: number) => {
+const fullState = () => {
   const failed = (i: number) => ({ ...endedCall(10 + i, i < 3 ? 'Bash' : 'Edit', `x ${i}`, 'err'), errorKind: i < 3 ? FAILED_KIND : `kind ${i}`, error: 'x' })
   return {
     ...contextOf(Array.from({ length: 30 }, (_, i) => 60_000 + i * 8_000), { compactAt: 334_000 }),
     billing: 'plan',
-    rateLimits: [{ kind: 'five_hour', percentUsed, resetsAt: NOW_LIMITS + 113 * MINUTE }, { kind: 'seven_day', percentUsed: 34, resetsAt: NOW_LIMITS + 50 * HOUR }],
+    rateLimits: [{ kind: 'five_hour', percentUsed: 30, resetsAt: NOW_LIMITS + 113 * MINUTE }, { kind: 'seven_day', percentUsed: 34, resetsAt: NOW_LIMITS + 50 * HOUR }],
     tools: [
       ...['ok', 'err', 'deny', 'ok', 'ok'].map((status, i) => endedCall(i, 'Bash', 'npm test', status)), ...[0, 1, 2, 3, 4, 5].map(failed),
       shellCall('build', 'npm run build', 'ok', NOW_LIMITS - 20 * MINUTE, 108_000), shellCall('test', 'npm test', 'ok', NOW_LIMITS - 10 * MINUTE, 52_000),
     ],
     stations: { shell: { calls: 11, failed: 4, ranMs: 169_000 }, files: { calls: 3, failed: 3, ranMs: 0 } },
     outcomes: { ok: 5, err: 7, deny: 1 },
+    spend: { spent: { base: 900_000, model: 80_000, files: 60_000, shell: 300_000, browser: 20_000, web: 10_000, mcp: 30_000, agents: 200_000, skills: 9_000, other: 4_000 }, carried: {} },
     steps: [40, 60, 20, 80].map((rate, i) => timedStep(i + 1, rate * 10)), reqCounts: { main: 4 },
     turn: 1, turns: [timedTurn(1, { wait: 74, think: 772, write: 212, tools: 701, you: 288, hooks: 120 }, { requests: 4, tokensIn: 10_000, cacheReadTokens: 9_100 })],
     files: [{ ...repository([fileRow('hooks/register.tsx', 'M', 128, 14, 40), fileRow('hooks/limits.ts', 'A', 96, 0, 30), fileRow('docs/reference.md', 'M', 17, 31, 10)]), branch: { name: 'main', ahead: 1, behind: 0 } }],
@@ -4119,19 +3902,6 @@ const PRESS_PATHS: [string[], RegExp, number][] = [
   [['station/shell', 'station/shell/build'], /1m48s {2}✓ Bash npm/, 16],
   [['turn:1'], /1 {2}turn 1/, 14],
 ]
-test('under title rules Limits goes where Turns would keep under three rows, and Turns\' header has the windows', async ($, on) => {
-  mock.clock(on, { now: NOW_LIMITS })
-  seed(on as never, fullState(78))
-  const fits = await $.ui.mount(pane(WIDTH, 18))
-  expect((await linesOf(fits)).some(line => /^─ Limits /.test(line))).toBe(true)
-  expect(await lineWith(fits, /^─ Turns /)).toMatch(/ 1 turn ─$/)
-  await fits.unmount()
-  const gone = await $.ui.mount(pane(WIDTH, 17))
-  expect((await linesOf(gone)).some(line => /Limits/.test(line))).toBe(false)
-  expect(await lineWith(gone, /^─ Turns /)).toMatch(/ 5h 78% · 7d 34% ─$/)
-  await gone.unmount()
-})
-
 // Every press path opened in a pane tall enough for each row, then the pane drawn at every height from 14 rows: never taller than its
 // height, the row pressed last still drawn.
 const sweepHeights = async ($: Body[0], paths = PRESS_PATHS) => {
@@ -4159,15 +3929,9 @@ const sweepHeights = async ($: Body[0], paths = PRESS_PATHS) => {
   return wrong
 }
 
-test('the pane is never taller than its height from 14 to 40 rows (an open station from 16), Limits filling, with every press path', { timeoutMs: 240_000 }, async ($, on) => {
+test('the pane is never taller than its height from 14 to 40 rows (an open station from 16), with every press path', { timeoutMs: 240_000 }, async ($, on) => {
   mock.clock(on, { now: NOW_LIMITS })
-  seed(on as never, fullState(78))
-  expect(await sweepHeights($)).toEqual([])
-})
-
-test('the pane is never taller than its height from 14 to 40 rows (an open station from 16), no window filling, with every press path', { timeoutMs: 240_000 }, async ($, on) => {
-  mock.clock(on, { now: NOW_LIMITS })
-  seed(on as never, fullState(30))
+  seed(on as never, fullState())
   expect(await sweepHeights($)).toEqual([])
 })
 
@@ -4182,40 +3946,6 @@ const runsOf = async (ui: { findAll: (query: { type: string }) => Promise<unknow
   return line.children.flatMap(child => (typeof child === 'string' ? [] : [{ text: textOf(child), color: child.props?.color as string | undefined, isDim: child.props?.dimColor === true }]))
     .filter(run => run.text !== '')
 }
-// A Limits row's bar: the colors of its filled runs before `┃`, and after it.
-const barColors = (runs: Run[]) => {
-  const mark = runs.findIndex(run => run.text === '┃')
-  const filled = (list: Run[]) => list.filter(run => run.text.includes('━')).map(run => run.color ?? (run.isDim ? 'dim' : 'none'))
-  return mark === -1 ? { before: filled(runs), after: [] } : { before: filled(runs.slice(0, mark)), after: filled(runs.slice(mark + 1)) }
-}
-
-test("colors: Limits' bar by state, the color past its mark only while it fills", async ($, on) => {
-  mock.clock(on, { now: NOW_LIMITS })
-  let rateLimits: unknown[] = [
-    { kind: 'five_hour', percentUsed: 78, resetsAt: NOW_LIMITS + 113 * MINUTE },
-    { kind: 'seven_day', percentUsed: 34, resetsAt: NOW_LIMITS + 50 * HOUR },
-  ]
-  const stored = { ...storedActivity([], [turnSeed(1)]), billing: 'plan' }
-  on('state.get', (_, e, next) => (e.key === 'activity' ? { value: { value: { shape: 'activity-17', value: { ...stored, rateLimits } }, version: 1 } } : next(e)))
-  const first = await $.ui.mount(pane(WIDTH, 40))
-  expect(barColors(await runsOf(first, /^ {2}5h /))).toEqual({ before: ['warning'], after: ['warning'] })
-  expect(barColors(await runsOf(first, /^ {2}7d /))).toEqual({ before: ['success'], after: [] })
-  await first.unmount()
-  rateLimits = [{ kind: 'five_hour', percentUsed: 100, resetsAt: NOW_LIMITS + HOUR }, { kind: 'seven_day', percentUsed: 34, resetsAt: NOW_LIMITS - MINUTE }]
-  const second = await $.ui.mount(pane(WIDTH, 40))
-  const reached = await runsOf(second, /^ {2}5h /)
-  expect(barColors(reached)).toEqual({ before: ['error'], after: [] })
-  expect(reached.find(run => run.text === 'reached')?.color).toBe('error')
-  expect(barColors(await runsOf(second, /^ {2}7d /))).toEqual({ before: ['dim'], after: [] })
-  await second.unmount()
-  // no reset known; a week an hour old, measuring
-  rateLimits = [{ kind: 'five_hour', percentUsed: 50 }, { kind: 'seven_day', percentUsed: 10, resetsAt: NOW_LIMITS + 7 * 24 * HOUR - HOUR }]
-  const third = await $.ui.mount(pane(WIDTH, 40))
-  expect(barColors(await runsOf(third, /^ {2}5h /))).toEqual({ before: ['success'], after: [] })
-  expect(barColors(await runsOf(third, /^ {2}7d /))).toEqual({ before: ['success'], after: [] })
-  await third.unmount()
-})
-
 test("colors: a turn's bar part by part", async ($, on) => {
   mock.clock(on, { now: NOW_LIMITS })
   seed(on as never, { ...storedActivity([], [timedTurn(1, { wait: 74, think: 772, write: 212, tools: 701, you: 288, hooks: 120 })]) })
@@ -4521,7 +4251,7 @@ test('a lane that cannot be painted costs no count: the call ends, the request i
 
 const SAMPLE_START = NOW_LANES - 252_000
 const laneLoop = (agentId: string, input: number) =>
-  ({ agentId, requests: 1, input, output: 0, cacheRead: 0, cacheWrite: 0, tools: 0, toolErrors: 0, lastPromptTokens: 0, lastOutputTokens: 0, thinkMs: 0, writeMs: 0, toolsMs: 0 })
+  ({ agentId, requests: 1, input, output: 0, cacheRead: 0, cacheWrite: 0, tools: 0, toolErrors: 0, lastPromptTokens: 0, lastOutputTokens: 0 })
 const laneAgent = (toolUseId: string, agentId: string, type: string, fromS: number, forS: number | undefined, more: Record<string, unknown> = {}) => ({
   toolUseId, agentId, type, description: `${type} ${agentId}`, isBackground: false, turn: 1, startedAt: SAMPLE_START + fromS * 1000,
   durationMs: forS === undefined ? undefined : forS * 1000, status: forS === undefined ? 'run' : 'completed', ...more,
@@ -5010,4 +4740,112 @@ test("main's request still streaming at its turn's end paints main only to the e
   await rest
   const t = stateOf().turns[0]!
   expect(t.lanes!.rows[0]!.samples.length).toBeLessThanOrEqual(Math.ceil(t.durationMs! / t.lanes!.stepMs))
+})
+
+// ── the session's tokens by kind of work ────────────────────────────────────
+
+const NO_SPEND = { spent: {}, carried: {} }
+const totalOf = (tokens: Record<string, number>) => Object.values(tokens).reduce((n, part) => n + part, 0)
+
+test('pure: what a call left in the prompt is paid again at every request that carries it, and the kinds add up', () => {
+  let spend = spendRequest(NO_SPEND, 10_000, 500, undefined, {})
+  expect(spend).toEqual({ spent: { base: 10_000, model: 500 }, carried: {} })
+  // a file read: 2000 tokens; the 500 written before are in the prompt now
+  spend = spendRequest(spend, 12_500, 100, { prompt: 10_000, output: 500 }, { files: 2000 })
+  expect(spend).toEqual({ spent: { base: 20_000, model: 1100, files: 2000 }, carried: { model: 500, files: 2000 } })
+  // the person writes 400 tokens: base
+  spend = spendRequest(spend, 13_000, 0, { prompt: 12_500, output: 100 }, {})
+  expect(spend.spent).toEqual({ base: 30_400, model: 1700, files: 4000 })
+  spend = spendAgentRequest(spend, 7000)
+  expect(spend.spent.agents).toBe(7000)
+  expect(totalOf(spend.spent)).toBe(10_500 + 12_600 + 13_000 + 7000)
+})
+
+test('pure: a prompt that shrinks takes from each kind its share, and the kinds still add up', () => {
+  const full = { spent: {}, carried: { files: 6000, shell: 2000 } }
+  const half = spendRequest(full, 14_000, 0, { prompt: 18_000, output: 0 }, {})
+  expect(half.carried).toEqual({ files: 3000, shell: 1000 })
+  expect(half.spent).toEqual({ base: 10_000, files: 3000, shell: 1000 })
+  // more gone than was carried, as after a compaction
+  const gone = spendRequest(full, 3000, 10, { prompt: 18_000, output: 0 }, {})
+  expect(totalOf(gone.carried)).toBe(0)
+  expect(totalOf(gone.spent)).toBe(3010)
+})
+
+test("the kinds add up to the turns' tokens, a subagent's requests being the agents', and a compaction starts over", { timeoutMs: 20_000 }, async ($, on) => {
+  mock.clock(on, { now: NOW_LIMITS })
+  const stateOf = watchState(on as never)
+  quietTools(on as never)
+  on('tool.call', () => ({ result: {} }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('session.compact', (_, e) => ({ messages: e.messages, tokensBefore: 12_000, tokensAfter: 3000 }))
+  const prompts = [10_000, 12_500, 4000, 3000]
+  on('turn.step', async function* (_, e) {
+    yield { kind: 'text', index: 0, text: 'ok' }
+    return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: usage(0, 500, prompts[e.index]!, 0) }
+  })
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await runStep($, 0)
+  await callTool($, { tool: 'Bash', command: 'npm test' }, { response: 'x'.repeat(400) })
+  await runStep($, 1)
+  expect(stateOf().spend.carried).toEqual({ model: 500, shell: 2000 })
+  await runStep($, 2, 'agent-aaaa')
+  await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'hello', toolUses: [] }] } as never)
+  expect(stateOf().spend.carried).toEqual({})
+  await runStep($, 3)
+  const { spend, turns } = stateOf()
+  expect(spend.spent).toEqual({ base: 23_000, model: 2000, shell: 2000, agents: 4500 })
+  expect(totalOf(spend.spent)).toBe(turns[0]!.tokensIn + turns[0]!.tokensOut)
+})
+
+const SESSION_SPEND = { spent: { base: 19_348_000, model: 3_519_000, files: 275_000, shell: 10_378_000, mcp: 300_000, agents: 236_000 }, carried: {} }
+const usedStations = { stations: { shell: { calls: 90, failed: 0, ranMs: 0 } } }
+
+test("Now begins with the session's tokens, its rows naming the bar's segments in their colors", async ($, on) => {
+  mock.clock(on, { now: NOW_LIMITS })
+  const tools = [endedCall(1, 'Read', 'a.ts', 'ok'), endedCall(2, 'Bash', 'npm test', 'ok')]
+  const stations = { files: { calls: 12, failed: 0, ranMs: 0 }, shell: { calls: 90, failed: 0, ranMs: 0 } }
+  seed(on as never, { ...storedActivity(tools), stations, spend: SESSION_SPEND })
+  const wide = await $.ui.mount(pane(WIDTH, 40))
+  const lines = await linesOf(wide)
+  const top = lines.findIndex(line => /^╭─ Now/.test(line))
+  expect(lines[top + 1]).toMatch(/^ {2}━+ +base 19\.3M of 34\.1M {2}$/)
+  // only the kinds with no row of their own are named beneath the bar
+  expect(lines[top + 2]).toMatch(/^ {2}model 3\.5M {2}mcp 300k {2}agents 236k +$/)
+  expect(lines[top + 3]).toMatch(/files +Read a\.ts +▪ +12 +275k +0\.0s {2}$/)
+  expect(lines[top + 4]).toMatch(/shell +Bash npm test +▪ +90 +10\.4M +0\.0s {2}$/)
+  const bar = (await runsOf(wide, /━ +base 19/)).filter(run => /^━+$/.test(run.text))
+  expect(bar.map(run => run.color ?? (run.isDim ? 'dim' : 'none'))).toEqual(['dim', 'claude', 'success', 'suggestion', 'bashBorder', 'merged'])
+  expect((await runsOf(wide, /Read a\.ts/)).find(run => /files/.test(run.text))?.color).toBe('success')
+  expect((await runsOf(wide, /Bash npm test/)).find(run => /shell/.test(run.text))?.color).toBe('suggestion')
+  await wide.unmount()
+  const narrow = await $.ui.mount(pane(36, 40))
+  const short = await linesOf(narrow, 36)
+  expect(short.some(line => /^ {2}━+ +34\.1M {2}$/.test(line))).toBe(true)
+  expect(short.some(line => /^ {2}base 19\.3M {2}model 3\.5M/.test(line))).toBe(true)
+  for (const line of short) expect(cells(line)).toBeLessThanOrEqual(36)
+  await narrow.unmount()
+})
+
+test("the session's tokens stay in a busy pane", { timeoutMs: 30_000 }, async ($, on) => {
+  mock.clock(on, { now: NOW_LIMITS })
+  const tools = ['Read', 'Bash', 'mcp__claude-in-chrome__navigate', 'WebSearch', 'mcp__docs__search', 'Agent', 'Skill', 'ToolSearch'].map((tool, i) => endedCall(i, tool, `call ${i}`, 'ok'))
+  seed(on as never, {
+    ...fullState(), tools,
+    stations: Object.fromEntries(['files', 'shell', 'browser', 'web', 'mcp', 'agents', 'skills', 'other'].map(name => [name, { calls: 1, failed: 0, ranMs: 10 }])),
+    turn: 12, turns: Array.from({ length: 12 }, (_, i) => turnSeed(i + 1)),
+  })
+  // Turns keeps three rows beside it, and the idle stations go before it
+  for (const [rows, isDrawn, areStationsDrawn] of [[29, false, false], [30, true, false], [38, true, false], [39, true, true], [60, true, true]] as const) {
+    const ui = await $.ui.mount(pane(WIDTH, rows))
+    const lines = await linesOf(ui)
+    expect([rows, lines.some(line => / of 1\.6M {2}$/.test(line)), lines.some(line => /· skills /.test(line))]).toEqual([rows, isDrawn, areStationsDrawn])
+    expect(lines.filter(line => / turn \d+ /.test(line)).length).toBeGreaterThanOrEqual(3)
+    expect(await heightOf(ui as never)).toBeLessThanOrEqual(rows)
+    if (rows === 60) {
+      const bar = (await runsOf(ui, /━ +base 900k/)).filter(run => /^━+$/.test(run.text))
+      expect(bar.map(run => run.color ?? (run.isDim ? 'dim' : 'none'))).toEqual(['dim', 'claude', 'success', 'suggestion', 'planMode', 'ide', 'bashBorder', 'merged', 'none', 'subtle'])
+    }
+    await ui.unmount()
+  }
 })

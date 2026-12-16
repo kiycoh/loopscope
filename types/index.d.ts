@@ -112,6 +112,12 @@ export type ToolRow = {
 /** A station's main-thread calls of the whole session: how many, how many failed, the tools' run in all. */
 export type StationTotals = { calls: number; failed: number; ranMs: number }
 
+/**
+ * The tokens of every request of the session, by the kind of work they went to: `base`, `model` or a station (stationOf).
+ * `carried` is what the main conversation's prompt holds of each kind now, `base` aside.
+ */
+export type Spend = { spent: Record<string, number>; carried: Record<string, number> }
+
 /** What one agent loop (the main thread, a subagent, an engine fork) has spent. */
 export type Totals = {
   requests: number
@@ -129,10 +135,6 @@ export type Totals = {
   lastOutputTokens: number
   /** The loop's share of the session's estimated cost when its last request began or ended. */
   pricedUsd?: number
-  /** Its requests' time thinking, and writing text or tool calls; its tools' time running (the main thread's only). */
-  thinkMs: number
-  writeMs: number
-  toolsMs: number
 }
 
 export type LoopTotals = Totals & { agentId: string }
@@ -330,6 +332,7 @@ export type Activity = {
   tools: ToolRow[]
   /** The main thread's calls of the whole session by station (stationOf), past the rows kept in `tools`. */
   stations: Record<string, StationTotals>
+  spend: Spend
   /** How the session's calls ended, past the rows kept in `tools`: ran fine, ran and errored, never ran. */
   outcomes: { ok: number; err: number; deny: number }
   agents: AgentRow[]
