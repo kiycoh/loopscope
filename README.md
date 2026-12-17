@@ -11,7 +11,7 @@ loopscope adds a live pane beside the chat: which tool Claude is calling, what e
 It makes no network requests and changes nothing Claude does. It writes one small file under `~/.claude`, and it runs read-only `git` commands to list the files that changed ([details](#privacy-and-side-effects)). It is a [mod](https://code.claude.com/docs/en/plugins/mods/overview), a plugin whose code runs inside Claude Code.
 
 <p align="center">
-  <img src=".github/assets/demo.gif" alt="A 31-second tour of loopscope: the same failing npm test runs three times and the pane says STUCK ×3, with a desktop notification; then the pane's Now, Sessions, Context, Permissions, Turns and Files sections, one by one, with a folder of sessions opened to show each agent by name; then the two install commands">
+  <img src=".github/assets/demo.gif" alt="A 42-second tour of loopscope: the same failing npm test runs three times and the pane says STUCK ×3, with a desktop notification; then the pane's Now, Sessions, Context, Permissions, Turns and Files sections, one by one: the session's tokens by kind of work, a station opened to its slowest calls, a folder of sessions opened to show each agent by name, the failed calls by kind of error, a lane for each agent in a turn; then the two install commands">
 </p>
 
 ## Install
