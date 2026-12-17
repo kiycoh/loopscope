@@ -18,12 +18,24 @@ It makes no network requests and changes nothing Claude does. It writes one smal
 
 Requires Claude Code v2.1.346 or later.
 
+### In a terminal
+
 ```bash
 claude plugin marketplace add kiycoh/loopscope
 claude plugin install loopscope@kiycoh
 ```
 
 Inside a session, use the same commands with `/plugin` in place of `claude plugin`.
+
+### In the desktop app
+
+`/plugin` does not run in the desktop app. In the Code tab, in a local session:
+
+1. Click **+** next to the prompt box, then **Plugins**.
+2. **Add marketplace**: `kiycoh/loopscope`.
+3. **Add plugin**: `loopscope`.
+
+A plugin installed from a terminal also loads in the desktop app's local sessions, so you need only one of the two. If the pane does not open by itself, run `/loopscope`. The pane has not been tried in the app yet ([what is unverified](docs/known-issues.md#not-verified-live)).
 
 The install says that four options are not set yet. Each has a default, so you can leave them (see [Options](#options)).
 
@@ -99,7 +111,7 @@ Set these in `/config` or in your settings file:
 
 | Option | Default | What it does |
 | --- | --- | --- |
-| `footer` | `false` | Show the model, context, plan limits (with when a window will be full, if that comes before its reset), cache and the session's time under the prompt. |
+| `footer` | `false` | Show the model, context, plan limits (with when a window will be full, if that comes before its reset), cache and the session's time under the prompt. In the terminal only: the desktop app draws no status line. |
 | `notify` | `true` | Send a desktop notification when a loop gets stuck or a subagent passes its limit. |
 | `agentLimitUsd` | `0` (off) | With an API key: mark a subagent whose estimated cost passes this many dollars. |
 | `agentLimitTokens` | `0` (off) | On a subscription: mark a subagent that passes this many tokens, as Claude Code's own row counts them (its latest request's input and all its output). |

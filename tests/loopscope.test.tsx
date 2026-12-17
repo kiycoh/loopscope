@@ -14,11 +14,11 @@ import type { Activity, TurnLanes } from '../types'
 declare const console: { log: (text: string) => void }
 
 const WIDTH = 60
-const pane = (columns = WIDTH, rows = 40, placement: 'dock' | 'inline' | 'full' = 'dock') => ({
+const pane = (columns = WIDTH, rows = 40, placement: 'dock' | 'inline' | 'full' | 'widget' = 'dock', surface: 'terminal' | 'desktop' = 'terminal') => ({
   plugin: 'loopscope',
   component: 'Pane',
   requestId: 'loopscope',
-  surface: 'terminal',
+  surface,
   props: { title: 'loopscope', isFocused: false, bodyColumns: columns, placement, scroll: { offset: 0, bodyRows: rows }, view: {} },
 } as const)
 
@@ -267,6 +267,43 @@ test('with the footer on, the main row leaves the model to the footer', { option
   expect(await lineWith(ui, /● model/)).toMatch(/^ {2}● model {3}thinking \d+ +1 {3}0\.0s {2}$/)
   await ui.unmount()
   while (!(await stream.next()).done) {}
+})
+
+test('on the desktop the pane is in the monospaced cell and a pressable row is as wide as the frame', async ($, on) => {
+  mock.clock(on, { now: 1_000_000 })
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: usage(10, 5, 0, 900) }
+  })
+  await $.turn.start({ text: 'fix the auth tests', turnId: 't1' })
+  const stream = $.turn.step({ turnId: 't1', index: 0, model: 'claude-opus-5-5', messageCount: 1 })
+  while (!(await stream.next()).done) {}
+  // The terminal keeps a pressable row's first column for its focus bar; the desktop keeps none.
+  for (const [surface, rowCells, mono] of [['terminal', WIDTH - 1, undefined], ['desktop', WIDTH, true]] as const) {
+    const ui = await $.ui.mount(pane(WIDTH, 40, 'dock', surface))
+    expect((await ui.findAll({ type: 'Box' }))[0]?.props.mono).toBe(mono)
+    // The card inside the row's Button, which keeps its own measure.
+    expect((await ui.find({ type: 'Box', key: 'turn:1' }))?.props.mono).toBe(mono)
+    expect(await ui.find({ type: 'Button', key: 'turn:1' })).toBeDefined()
+    expect(cells((await lineWith(ui, /fix the auth tests/)) ?? '')).toBe(rowCells)
+    await ui.unmount()
+  }
+  // The other surfaces take the same tree.
+  for (const surface of ['vscode', 'mobile'] as const) {
+    const ui = await $.ui.mount({ ...pane(), surface })
+    expect(await ui.find({ type: 'Text', text: /fix the auth tests/ })).toBeDefined()
+    await ui.unmount()
+  }
+})
+
+test('a desktop widget shows the state alone, with nothing to press', async ($, on) => {
+  mock.clock(on)
+  const ui = await $.ui.mount(pane(20, 4, 'widget', 'desktop'))
+  const texts = await ui.findAll({ type: 'Text' })
+  expect(texts[0]?.text).toBe(' IDLE ')
+  expect(await ui.findAll({ type: 'Text', text: /Turns/ })).toHaveLength(0)
+  expect(await ui.findAll({ type: 'Button' })).toHaveLength(0)
+  await ui.unmount()
 })
 
 test('parallel tool calls each keep their row and finish', async ($, on) => {

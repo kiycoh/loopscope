@@ -2784,7 +2784,7 @@ export const register: Register = (on, options) => {
   on('command.run', { command: 'loopscope' }, async $ => {
     const opened = await $.ui.open({ id: PANE, title: 'loopscope' })
     return {
-      text: opened.isPlaced ? 'loopscope pane opened.' : 'No room for the pane: widen the terminal.',
+      text: opened.isPlaced ? 'loopscope pane opened.' : 'No room for the pane: widen the window.',
     }
   })
 
@@ -3192,6 +3192,18 @@ export const register: Register = (on, options) => {
     const canFrame = height >= FRAMED_ROWS && e.props.placement !== 'inline'
     const { agentById, who } = whoIn(a)
     const stalls = activeStalls(a)
+    // The pane is art in characters: off the terminal, which is monospaced already, it needs the monospaced cell.
+    // Left off the terminal's tree, so an older build that lacks the prop still draws the pane there.
+    const monospaced = e.surface === 'terminal' ? {} : { mono: true as const }
+    // Only the terminal keeps a column at a pressable row's left for its focus bar.
+    const isFocusColumnKept = e.surface === 'terminal'
+    const lineElement = (line: Line, key: number) => (
+      <Text key={`line${key}`}>{line.map((s, i) => <Text key={`seg${i}`} color={s.color} dimColor={s.dim} bold={s.bold} inverse={s.inverse}>{s.text}</Text>)}</Text>
+    )
+    // The desktop's minimized pane is read at a glance and may not take a click: the state alone, unpadded.
+    if (e.props.placement === 'widget') {
+      return <Box {...monospaced}>{lineElement(stateLine(a, now, sessionState(a, stalls)).left, -1)}</Box>
+    }
     // Churn is counted within the turn, and anew after a compaction: the loop no longer holds what it read before.
     // A stall already says its call repeats.
     const churn = findChurn(a.tools, Math.max(a.turns.find(t => t.turn === a.turn)?.startedAt ?? 0, ...a.compactions.map(c => c.at)))
@@ -3231,9 +3243,6 @@ export const register: Register = (on, options) => {
       if (fits) break
     }
 
-    const lineElement = (line: Line, key: number) => (
-      <Text key={`line${key}`}>{line.map((s, i) => <Text key={`seg${i}`} color={s.color} dimColor={s.dim} bold={s.bold} inverse={s.inverse}>{s.text}</Text>)}</Text>
-    )
     const press = (row: Row, isOpen: boolean) => () => {
       if (row.diffOf !== undefined) {
         // Opened in the press itself, as the person's own, and filled once git has answered.
@@ -3263,12 +3272,14 @@ export const register: Register = (on, options) => {
           && ((row.details?.length ?? 0) > 0 || row.target !== undefined || row.opens === true || row.viewAgentId !== undefined || row.diffOf !== undefined)
         const isOpen = isButton && row.key === open
         const details = isOpen ? row.details ?? [] : []
+        const isInButton = isButton && isFocusColumnKept
         const lines = [
-          bodyLine(row.line, row.right ?? [], width, isFramed, isButton),
-          ...(row.notes ?? []).map(note => bodyLine(note, [], width, isFramed, isButton)),
-          ...details.map((d, j) => bodyLine([dim(j === details.length - 1 ? '  └ ' : '  ├ '), ...d], [], width, isFramed, isButton)),
+          bodyLine(row.line, row.right ?? [], width, isFramed, isInButton),
+          ...(row.notes ?? []).map(note => bodyLine(note, [], width, isFramed, isInButton)),
+          ...details.map((d, j) => bodyLine([dim(j === details.length - 1 ? '  └ ' : '  ├ '), ...d], [], width, isFramed, isInButton)),
         ]
-        const drawn = <Box key={row.key ?? `row${i}`} flexDirection="column">{lines.map(lineElement)}</Box>
+        // A Button keeps its own measure under a mono Box: the card it holds asks for the monospaced cell again.
+        const drawn = <Box key={row.key ?? `row${i}`} flexDirection="column" {...monospaced}>{lines.map(lineElement)}</Box>
         const gap = section.isSpaced && i > 0 ? [<Text key={`gap${i}`}>{' '.repeat(width)}</Text>] : []
         return [...gap, isButton ? <Button key={row.key} plain onPress={press(row, isOpen)}>{drawn}</Button> : drawn]
       })
@@ -3282,7 +3293,7 @@ export const register: Register = (on, options) => {
     }
     const state = stateLine(a, now, sessionState(a, stalls))
     return (
-      <Box flexDirection="column">
+      <Box flexDirection="column" {...monospaced}>
         {lineElement(bodyLine(state.left, state.right, width, false, false), -1)}
         {sections.map(drawSection)}
       </Box>

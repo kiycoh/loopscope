@@ -28,6 +28,9 @@ From the owner's notes of 2026-12-09; the code has changed since (0.5, 0.6), so 
 - `rateLimits` with an API key (billing read as `api` from the types alone).
 - `classic.Interrupt` on a rewind or a denied permission (only Esc seen).
 - A desktop notification (tmux shows none).
+- The desktop app, checked only as the test kit hands it the tree: the pane in the app's monospaced cell (and whether
+  that font has the `▁…█` the Context curve draws), a pressable row as wide as the frame, the minimized pane showing
+  the state alone, the pane opening by itself, the notification.
 - The footer's row count when its boxes wrap on a narrow terminal (`shortcut:` in `register.tsx`).
 
 - Files: a repository past 500 changed files (the `not read:` row was drawn in tests only); a folder with no
